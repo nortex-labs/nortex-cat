@@ -1,0 +1,43 @@
+#![windows_subsystem = "windows"]
+
+use claudecat::win::wide;
+use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
+
+fn report(result: Result<String, String>) {
+    let quiet = std::env::args().any(|a| a == "--quiet");
+    if quiet || std::env::var_os("CLAUDECAT_TEST").is_some() {
+        match &result {
+            Ok(m) => println!("{m}"),
+            Err(e) => eprintln!("{e}"),
+        }
+        return;
+    }
+    let (text, icon) = match result {
+        Ok(m) => (m, MB_ICONINFORMATION),
+        Err(e) => (e, MB_ICONERROR),
+    };
+    let (t, c) = (wide(&text), wide("Nortex Cat"));
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | icon) };
+}
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("hook") => claudecat::hook::run(),
+        Some("--demo") => claudecat::app::run(true),
+        Some("home") => claudecat::app::run_with(false, true),
+        Some("install") => report(claudecat::install::install()),
+        Some("uninstall") => report(claudecat::install::uninstall()),
+        // какое окно котик считает окном этого Claude Code
+        Some("where") => {
+            let h = claudecat::win::host_window();
+            report(if h.is_null() {
+                Err("Окно не найдено".into())
+            } else {
+                Ok(format!("{:?} «{}»", h, claudecat::win::window_title(h)))
+            })
+        }
+        // скачанный exe: сначала предложить установку
+        _ if claudecat::install::offer() => report(claudecat::install::install()),
+        _ => claudecat::app::run(false),
+    }
+}

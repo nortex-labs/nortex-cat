@@ -1,0 +1,34 @@
+//! Nortex Cat — котик на панели задач Windows 11: следит за компьютером и показывает, чем занят Claude Code.
+
+pub mod alarm;
+pub mod app;
+pub mod audio;
+pub mod autorun;
+pub mod art;
+pub mod canvas;
+pub mod config;
+pub mod event;
+pub mod fleas;
+pub mod litter;
+pub mod hook;
+pub mod keys;
+pub mod home;
+pub mod install;
+pub mod menu;
+pub mod meow;
+pub mod modes;
+pub mod mood;
+pub mod net;
+pub mod overlay;
+pub mod ring;
+pub mod scene;
+pub mod sensors;
+pub mod sprites;
+pub mod telegram;
+pub mod state;
+pub mod switcher;
+pub mod text;
+pub mod watch;
+pub mod weather;
+pub mod voice;
+pub mod win;

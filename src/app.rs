@@ -1,0 +1,2204 @@
+//! Окно котика на панели задач и всплывающее уведомление.
+
+use crate::art::Anim;
+use crate::menu;
+use crate::config::{parse_hotkey, Config};
+use crate::home;
+use crate::mood::{self, Clock, Mood};
+use crate::overlay;
+use crate::sensors::Sensors;
+use crate::event::Ev;
+use crate::hook::{self, COPYDATA_MAGIC, WIDGET_CLASS};
+use crate::scene::{self, art_size, px, Face};
+use crate::sprites::Sprites;
+use crate::state::{fmt_secs, Display, Notice, State};
+use crate::text::{Fonts, TextCache};
+use crate::win::{
+    ensure_surface, Surface, autostart_enabled, focus_window, light_taskbar, pick_folder, play_sound, set_autostart, short_path, spawn, trim_memory, wide,
+};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, CREATE_NEW_CONSOLE};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetDoubleClickTime, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, GetAsyncKeyState,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const BUBBLE_CLASS: &str = "ClaudeCatBubble";
+const T_FRAME: usize = 1;
+/// Шире этого (логические пиксели) котик под длинную фразу не растягивается.
+const MAX_WIDTH: i32 = 420;
+const T_BUBBLE: usize = 2;
+const WM_APP_FG: u32 = WM_APP + 1;
+/// Снять показания датчиков прямо сейчас (окно открылось, настройки поменялись).
+const WM_APP_SENSORS: u32 = WM_APP + 2;
+const T_SENSORS: usize = 3;
+/// Ждём, будет ли после двойного клика третий.
+const T_DBL: usize = 4;
+/// Открыть «Кошкин дом» (`claudecat.exe home`).
+const WM_APP_HOME: u32 = WM_APP + 3;
+/// Горячая клавиша Котоглаза.
+const HOTKEY_EYE: i32 = 1;
+/// Голос: Ctrl+Alt+Пробел, проверка «отпустил ли» и готовый текст (в коробке).
+const HOTKEY_VOICE: i32 = 2;
+/// Проба: свободно ли сочетание (сразу отпускаем).
+const HOTKEY_PROBE: i32 = 3;
+const T_VOICE: usize = 5;
+const WM_APP_VOICE: u32 = WM_APP + 4;
+/// Пришло из Telegram (в коробке `telegram::Incoming`).
+const WM_APP_TG: u32 = WM_APP + 5;
+/// Мяу-свитчер: лапка появилась (1) или текст исправлен (2).
+const WM_APP_SWITCH: u32 = WM_APP + 6;
+
+/// Что сейчас с голосом.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VoicePhase {
+    Idle,
+    Listening,
+    Thinking,
+}
+
+const IDM_OPEN: usize = 1;
+const IDM_NOTIFY: usize = 2;
+const IDM_AUTOSTART: usize = 3;
+const IDM_RESET: usize = 4;
+const IDM_DEMO: usize = 5;
+const IDM_EXIT: usize = 6;
+const IDM_HOME: usize = 7;
+const IDM_EYE: usize = 8;
+const IDM_CHATTY: usize = 9;
+const IDM_MODES: usize = 10;
+const IDM_MODES_SET: usize = 11;
+const IDM_CAT_VOICE: usize = 12;
+/// Режимы в меню: 300 + номер.
+const IDM_MODE: usize = 300;
+// меню терминалов (двойной клик)
+const IDM_TERM_HOME: usize = 20;
+const IDM_TERM_ADD: usize = 21;
+const IDM_TERM_REMOVE: usize = 22;
+/// Проекты: IDM_PROJECT + номер в списке.
+const IDM_PROJECT: usize = 100;
+
+const DEMO_STEP: Duration = Duration::from_millis(3000);
+/// Пока котик спрятан вместе с панелью задач, проверяем её 10 раз в секунду,
+/// чтобы котик появлялся одновременно с ней.
+const HIDDEN_CHECK_MS: u32 = 100;
+/// Сколько проверок подряд панель должна быть закрыта, чтобы котик спрятался
+/// (короткие всплывашки поверх панели не в счёт).
+const COVERED_CHECKS: u8 = 2;
+/// Через сколько секунд в спрятанном виде отдать картинки и память.
+const FREE_AFTER_HIDDEN: Duration = Duration::from_secs(30);
+/// Через сколько секунд сна отдать неиспользуемую память.
+const TRIM_AFTER_SLEEP: Duration = Duration::from_secs(30);
+const ANIM_HOLD: Duration = Duration::from_millis(1200);
+
+static MAIN: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Даёт доступ к приложению. Если оно уже занято (повторный вход в оконную
+/// процедуру во время SetWindowPos, меню и т.п.), просто ничего не делает.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+// ---------------------------------------------------------------- геометрия
+
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dpi: u32,
+    /// Панель задач сверху экрана — тогда уведомление выезжает вниз.
+    top_edge: bool,
+    tb_top: i32,
+    tb_bottom: i32,
+    tb_left: i32,
+    tb_right: i32,
+    /// Насколько далеко влево можно утащить котика (логические пиксели).
+    max_off: i32,
+}
+
+fn rect_of(h: HWND) -> Option<RECT> {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    (!h.is_null() && unsafe { GetWindowRect(h, &mut r) } != 0 && r.right > r.left).then_some(r)
+}
+
+fn child(parent: HWND, class: &str) -> HWND {
+    let c = wide(class);
+    unsafe { FindWindowExW(parent, null_mut(), c.as_ptr(), null()) }
+}
+
+/// `grow` — на сколько (логических пикселей) расширить котика влево,
+/// чтобы фраза влезла целиком.
+fn compute_layout(cfg: &Config, grow: i32) -> Option<Layout> {
+    unsafe {
+        let cls = wide("Shell_TrayWnd");
+        let tb = FindWindowW(cls.as_ptr(), null());
+        if tb.is_null() || IsWindowVisible(tb) == 0 {
+            return None;
+        }
+        let r = rect_of(tb)?;
+        let (tw, th) = (r.right - r.left, r.bottom - r.top);
+        if tw <= th {
+            return None; // вертикальная панель — не поддерживаем
+        }
+        // Панель целиком на своём мониторе? Автоскрытая панель уезжает за край.
+        let mon = MonitorFromWindow(tb, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if mon.is_null() || GetMonitorInfoW(mon, &mut mi) == 0 {
+            return None;
+        }
+        let m = mi.rcMonitor;
+        if r.top < m.top - 1 || r.bottom > m.bottom + 1 {
+            return None; // панель спрятана или выезжает
+        }
+        let sh = m.bottom;
+        let dpi = GetDpiForWindow(tb).max(96);
+        let tray_left = rect_of(child(tb, "TrayNotifyWnd"))
+            .map(|t| t.left)
+            .filter(|&l| l > r.left)
+            .unwrap_or(r.right - px(260, dpi));
+        let min_x = rect_of(child(tb, "ReBarWindow32"))
+            .map(|t| t.right + px(8, dpi))
+            .unwrap_or(r.left + px(8, dpi));
+        let base_w = px(cfg.width, dpi);
+        let width = px(cfg.width + grow, dpi);
+        let base_right = tray_left - px(2, dpi);
+        // Слева от значков (в Windows 11 они по центру) тоже есть место.
+        // Котик перепрыгивает значки, а не ложится поверх них.
+        let left_lo = r.left + px(8, dpi);
+        let left_hi = [child(tb, "Start"), child(tb, "ReBarWindow32")]
+            .into_iter()
+            .filter_map(rect_of)
+            .map(|t| t.left)
+            .filter(|&l| l > r.left)
+            .min()
+            .map(|l| l - px(8, dpi))
+            .filter(|&hi| hi - left_lo >= base_w);
+        let want = base_right - px(cfg.offset, dpi);
+        // (левый край зоны, правый край зоны, правый край котика)
+        let (lo, hi, right) = match left_hi {
+            Some(hi) if want - base_w < min_x => {
+                if want - base_w / 2 > (hi + min_x) / 2 {
+                    (min_x, base_right, min_x + base_w)
+                } else {
+                    (left_lo, hi, want.clamp(left_lo + base_w, hi))
+                }
+            }
+            _ => (min_x, base_right, want),
+        };
+        // фразе не хватает места — котик отодвигается, сколько позволяет зона
+        let mut x = (right - width).max(lo);
+        if x + width > hi {
+            x = (hi - width).max(lo);
+        }
+        let w = width.min(hi - x);
+        if w < art_size(th).1 + px(4, dpi) {
+            return None;
+        }
+        let far = if left_hi.is_some() { left_lo } else { min_x };
+        let max_off = ((base_right - base_w - far).max(0) * 96) / dpi as i32;
+        Some(Layout {
+            x,
+            y: r.top,
+            w,
+            h: th,
+            dpi,
+            top_edge: r.top <= 0 && r.bottom < sh / 2,
+            tb_top: r.top,
+            tb_bottom: r.bottom,
+            tb_left: r.left,
+            tb_right: r.right,
+            max_off,
+        })
+    }
+}
+
+/// Закрыта ли панель другим окном (игра, видео во весь экран и т.п.).
+/// Смотрим, чьё окно видно в нескольких точках панели: если хоть в одной
+/// видна сама панель — она на экране. Свои окна (котик, меню) не считаем.
+fn taskbar_covered(l: &Layout, me: u32) -> bool {
+    let y = (l.tb_top + l.tb_bottom) / 2;
+    let xs = [
+        l.tb_left + px(8, l.dpi),
+        l.tb_left + (l.tb_right - l.tb_left) / 3,
+        l.tb_right - px(4, l.dpi),
+    ];
+    let mut others = 0;
+    for x in xs {
+        if x >= l.x && x < l.x + l.w {
+            continue; // под котиком
+        }
+        unsafe {
+            let h = WindowFromPoint(POINT { x, y });
+            if h.is_null() {
+                continue;
+            }
+            let root = GetAncestor(h, GA_ROOT);
+            let mut pid = 0;
+            GetWindowThreadProcessId(root, &mut pid);
+            if pid == me {
+                continue;
+            }
+            let mut cls = [0u16; 32];
+            let n = GetClassNameW(root, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+            if String::from_utf16_lossy(&cls[..n]) == "Shell_TrayWnd" {
+                return false;
+            }
+        }
+        others += 1;
+    }
+    others > 0
+}
+
+fn cursor() -> POINT {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut p) };
+    p
+}
+
+// ---------------------------------------------------------------- приложение
+
+struct Drag {
+    start_x: i32,
+    start_off: i32,
+    moved: bool,
+    /// Когда нажали: держат дольше 0,6 с на месте — гладят.
+    since: Instant,
+    petted: bool,
+}
+
+struct Bubble {
+    x: i32,
+    y: i32,
+    born: Instant,
+    life: Duration,
+    steady: bool,
+}
+
+struct App {
+    hwnd: HWND,
+    bubble_hwnd: HWND,
+    state: State,
+    cfg: Config,
+    layout: Option<Layout>,
+    visible: bool,
+    light: bool,
+    fonts: Option<Fonts>,
+    cache: TextCache,
+    anim: Anim,
+    anim_since: Instant,
+    tick: u32,
+    interval: u32,
+    surface: Option<Surface>,
+    last_hash: u64,
+    last_house: Instant,
+    last_top: Instant,
+    top_again: u8,
+    drag: Option<Drag>,
+    bubble: Option<Bubble>,
+    bubble_surface: Option<Surface>,
+    demo: Option<Instant>,
+    trimmed: bool,
+    /// Сколько проверок подряд панель задач закрыта другим окном.
+    covered: u8,
+    hidden_since: Instant,
+    pid: u32,
+    sprites: Option<Sprites>,
+    /// Датчики живут, только пока открыт «Кошкин дом» или включён Котоглаз.
+    sensors: Option<Sensors>,
+    watcher: crate::watch::Watcher,
+    weather: crate::weather::Service,
+    /// Какая горячая клавиша Котоглаза занята нами (пусто — никакая).
+    hotkey: String,
+    hotkey_ok: bool,
+    /// Голос: запись, что сейчас происходит, удалось ли занять Ctrl+Alt+Пробел.
+    rec: Option<crate::voice::Recorder>,
+    voice: VoicePhase,
+    voice_key: Option<bool>,
+    /// Какое сочетание сейчас должно быть занято (None — никакое) и меняют ли его на странице.
+    voice_want: Option<crate::keys::Combo>,
+    voice_capture: bool,
+    /// Реакции на компьютер, время и на тебя.
+    mood: Mood,
+    /// Был двойной клик: меню терминалов откроется, если не будет третьего.
+    menu_pending: bool,
+    /// Счётчик секунд: датчики для настроения меряем раз в 5 секунд.
+    sense_tick: u32,
+    /// Уведомление про Claude (клик ведёт к нему) или от котика.
+    bubble_claude: bool,
+    /// Насколько котик сейчас расширен влево под длинную фразу (лог. пиксели).
+    grow: i32,
+    /// Последняя измеренная фраза: (текст, dpi, ширина).
+    fit_w: (String, u32, i32),
+    /// Telegram: про какой звонок пишем, сколько раз написали и когда последний раз.
+    tg_ring: Option<(u64, u32, Option<Instant>)>,
+}
+
+impl App {
+    /// Занимает горячую клавишу Котоглаза. Если её держит другая программа,
+    /// пробуем снова раз в секунду.
+    fn try_hotkey(&mut self) {
+        let want = self.cfg.overlay.hotkey.clone();
+        if self.hotkey_ok && self.hotkey == want {
+            return;
+        }
+        unsafe {
+            if self.hotkey_ok {
+                UnregisterHotKey(self.hwnd, HOTKEY_EYE);
+            }
+            self.hotkey_ok = parse_hotkey(&want).is_some_and(|(mods, vk)| {
+                RegisterHotKey(self.hwnd, HOTKEY_EYE, mods as HOT_KEY_MODIFIERS | MOD_NOREPEAT, vk) != 0
+            });
+        }
+        self.hotkey = want;
+    }
+
+    /// Ctrl+Alt+Пробел занят, только пока голос включён и модель скачана.
+    fn voice_combo(&self) -> crate::keys::Combo {
+        crate::keys::Combo::parse(&self.cfg.voice_hotkey)
+            .or_else(|| crate::keys::Combo::parse(crate::config::DEFAULT_VOICE_KEY))
+            .expect("клавиша по умолчанию разбирается")
+    }
+
+    /// Клавиша голоса занята, только пока голос включён, модель скачана и
+    /// сочетание сейчас не меняют на странице.
+    fn sync_voice_key(&mut self) {
+        // голос включён, а модели нет (перезапуск посреди скачивания) — докачиваем
+        if self.cfg.voice_on && crate::voice::model_state() == crate::voice::Model::Missing {
+            crate::voice::download();
+        }
+        let want = (self.cfg.voice_on && crate::voice::model_ready() && !self.voice_capture).then(|| self.voice_combo());
+        if want == self.voice_want {
+            return;
+        }
+        self.voice_want = want;
+        unsafe {
+            if self.voice_key == Some(true) {
+                UnregisterHotKey(self.hwnd, HOTKEY_VOICE);
+            }
+            self.voice_key = want.map(|c| RegisterHotKey(self.hwnd, HOTKEY_VOICE, c.mods | MOD_NOREPEAT, c.vk) != 0);
+        }
+        if let (Some(c), Some(ok)) = (want, self.voice_key) {
+            crate::mood::note(&format!("голос: {} {}", c.text(), if ok { "занят котиком" } else { "занят другой программой" }));
+        }
+    }
+
+    /// Зажали клавишу голоса — слушаем, пока не отпустят.
+    fn voice_start(&mut self) {
+        if self.voice != VoicePhase::Idle {
+            return;
+        }
+        match crate::voice::Recorder::start() {
+            Ok(r) => {
+                self.rec = Some(r);
+                self.voice = VoicePhase::Listening;
+                unsafe { SetTimer(self.hwnd, T_VOICE, crate::voice::POLL.as_millis() as u32, None) };
+            }
+            Err(e) => self.show_bubble("Не слышу", &e, Face::Sad, 6),
+        }
+        self.render(Instant::now());
+    }
+
+    fn voice_tick(&mut self) {
+        let vk = self.voice_combo().vk;
+        let Some(rec) = self.rec.as_mut() else {
+            unsafe { KillTimer(self.hwnd, T_VOICE) };
+            return;
+        };
+        rec.poll();
+        let held = unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+        let long = rec.started.elapsed() >= Duration::from_secs(crate::voice::MAX_SECS);
+        if held && !long {
+            return;
+        }
+        unsafe { KillTimer(self.hwnd, T_VOICE) };
+        let samples = self.rec.take().map(|r| r.finish()).unwrap_or_default();
+        self.voice_recognize(samples);
+    }
+
+    /// Звук записан — распознать в фоне, ответ придёт в WM_APP_VOICE.
+    fn voice_recognize(&mut self, samples: Vec<f32>) {
+        let prepared = match crate::voice::prepare(samples) {
+            Ok(s) => s,
+            Err(e) => {
+                self.voice = VoicePhase::Idle;
+                self.show_bubble("Не расслышал", &e, Face::Sad, 6);
+                self.render(Instant::now());
+                return;
+            }
+        };
+        self.voice = VoicePhase::Thinking;
+        self.render(Instant::now());
+        let hwnd = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let r = crate::voice::transcribe(&prepared);
+            crate::mood::note(&format!("голос: {:?} за {:.1} с", r, t.elapsed().as_secs_f32()));
+            unsafe { PostMessageW(hwnd as HWND, WM_APP_VOICE, 0, Box::into_raw(Box::new(r)) as isize) };
+        });
+    }
+
+    /// Распознано: это фраза для Будильника.
+    fn voice_done(&mut self, r: Result<String, String>) {
+        self.voice = VoicePhase::Idle;
+        match r {
+            Ok(text) => match add_alarm_here(self, &text) {
+                Ok(it) => {
+                    let now = crate::alarm::local_now();
+                    let title = format!("{}: {}", it.kind.title(), it.label);
+                    self.show_bubble(&title, &it.when(now), Face::Happy, 7);
+                }
+                Err(e) => self.show_bubble(&format!("«{text}»"), &e, Face::Alert, 8),
+            },
+            Err(e) => self.show_bubble("Не расслышал", &e, Face::Sad, 6),
+        }
+        self.render(Instant::now());
+        home::alarms_changed();
+    }
+
+    fn set_interval(&mut self, ms: u32) {
+        if self.interval != ms {
+            self.interval = ms;
+            unsafe { SetTimer(self.hwnd, T_FRAME, ms, None) };
+        }
+    }
+
+    fn raise(&mut self) {
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            if self.bubble.is_some() {
+                SetWindowPos(self.bubble_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            }
+        }
+        self.last_top = Instant::now();
+    }
+
+    /// Котик виден ровно тогда, когда видна панель задач: прячется вместе
+    /// с автоскрытой панелью и под полноэкранными окнами. Зовётся каждый кадр.
+    fn check_taskbar(&mut self, now: Instant) {
+        let layout = compute_layout(&self.cfg, self.grow);
+        let covered = layout.as_ref().is_some_and(|l| taskbar_covered(l, self.pid));
+        self.covered = if covered { self.covered.saturating_add(1) } else { 0 };
+        let show = layout.is_some() && self.covered < COVERED_CHECKS;
+        if let (Some(l), true) = (&layout, show) {
+            if self.fonts.as_ref().is_none_or(|f| f.dpi != l.dpi) {
+                self.fonts = Some(Fonts::new(l.dpi));
+                self.cache.clear();
+            }
+        }
+        if layout != self.layout {
+            self.last_hash = 0;
+        }
+        self.layout = layout;
+        if show != self.visible {
+            self.visible = show;
+            self.last_hash = 0;
+            unsafe { ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+            if show {
+                self.raise();
+                self.render(now);
+            } else {
+                self.hide_bubble();
+                // котика не видно (игра, кино на весь экран) — новости ждут
+                self.mood.set_free(false, now);
+                self.hidden_since = now;
+                self.set_interval(HIDDEN_CHECK_MS);
+            }
+        }
+    }
+
+    fn housekeeping(&mut self, now: Instant) {
+        self.last_house = now;
+        self.light = light_taskbar();
+        let show = self.visible;
+        if !show && self.sprites.is_some() && now.duration_since(self.hidden_since) >= FREE_AFTER_HIDDEN {
+            // Котика давно не видно — освобождаем картинки, шрифты и лишнюю память.
+            self.surface = None;
+            self.bubble_surface = None;
+            self.fonts = None;
+            self.sprites = None;
+            self.cache.clear();
+            trim_memory();
+            self.trimmed = true;
+        } else if show
+            && self.anim == Anim::Sleep
+            && !self.trimmed
+            && now.duration_since(self.anim_since) > TRIM_AFTER_SLEEP
+        {
+            self.cache.clear();
+            trim_memory();
+            self.trimmed = true;
+        }
+        self.state.check_interrupts(now);
+        self.state.update_tokens(now);
+        self.try_hotkey();
+        if show && now.duration_since(self.last_top) >= Duration::from_secs(2) {
+            self.raise();
+        }
+    }
+
+    /// Реакция котика поверх того, что показывает Claude.
+    fn with_mood(&mut self, mut d: Display, now: Instant) -> Display {
+        // пока Claude работает, котик новости откладывает (жесты — сразу)
+        let free = matches!(d.anim, Anim::Idle | Anim::Sleep | Anim::Wake);
+        self.mood.set_free(free, now);
+        if let Some(r) = self.mood.current(now) {
+            if r.user || free {
+                d.anim = r.anim;
+                d.line1 = r.line1.clone();
+                d.line2 = r.line2.clone();
+                d.accent = false;
+                d.progress = None;
+                d.fit = true;
+                return d;
+            }
+        }
+        // в простое котик иногда оглядывается
+        if d.anim == Anim::Idle {
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+            if secs / 40 % 3 == 2 {
+                d.anim = Anim::Idle2;
+            }
+        }
+        d
+    }
+
+    fn display(&mut self, now: Instant) -> Display {
+        if let Some(start) = self.demo {
+            let i = (now.duration_since(start).as_millis() / DEMO_STEP.as_millis()) as usize;
+            if let Some(&anim) = Anim::ALL.get(i) {
+                return Display {
+                    anim,
+                    line1: anim.name().to_string(),
+                    line2: format!("Демо {}/{}", i + 1, Anim::ALL.len()),
+                    accent: anim == Anim::Alert,
+                    progress: (anim == Anim::Plan).then_some((2, 5)),
+                    fit: true,
+                };
+            }
+            self.demo = None;
+        }
+        let d = self.state.display(now);
+        let d = self.with_mood(d, now);
+        self.with_ring(d)
+    }
+
+    /// Пока звенит будильник, котик на панели занят им.
+    fn with_ring(&self, mut d: Display) -> Display {
+        let listen = match self.voice {
+            VoicePhase::Listening => Some((Anim::Headphones, "Слушаю…", "отпусти, когда скажешь")),
+            VoicePhase::Thinking => Some((Anim::Think, "Разбираю…", "секунду")),
+            VoicePhase::Idle => None,
+        };
+        if let Some((anim, l1, l2)) = listen {
+            d.anim = anim;
+            d.line1 = l1.into();
+            d.line2 = l2.into();
+            d.accent = true;
+            d.progress = None;
+            d.fit = true;
+            return d;
+        }
+        let Some((_, kind, mode, title)) = crate::ring::status() else { return d };
+        let (anim, line2) = match (kind, mode) {
+            (_, crate::ring::Mode::Walk | crate::ring::Mode::Sit) => (Anim::Away, "Ушёл к тебе"),
+            (crate::alarm::Kind::Timer, _) => (Anim::Angry, "Время вышло!"),
+            (crate::alarm::Kind::Alarm, _) => (Anim::Alarm, "Будильник!"),
+            (crate::alarm::Kind::Remind, _) => (Anim::Meow, "Не забудь!"),
+        };
+        d.anim = anim;
+        d.line1 = title;
+        d.line2 = line2.into();
+        d.accent = true;
+        d.progress = None;
+        d.fit = false;
+        d
+    }
+
+    /// Раз в секунду: не пора ли звенеть. Звенит по одному; разовое остаётся
+    /// в списке, пока не нажмёшь «Сделал» (выключил компьютер — прозвенит потом).
+    fn alarm_tick(&mut self) {
+        if crate::ring::status().is_some() {
+            return;
+        }
+        let now = crate::alarm::local_now();
+        let Some(i) = self.cfg.alarms.iter().enumerate().filter(|(_, a)| a.at <= now).min_by_key(|(_, a)| a.at).map(|(i, _)| i) else {
+            return;
+        };
+        let item = self.cfg.alarms[i].clone();
+        if item.every > 0 {
+            self.cfg.alarms[i].advance(now);
+            self.cfg.save();
+        }
+        crate::mood::note(&format!("будильник: {} «{}»", item.kind.title(), item.label));
+        self.ring(&item);
+        home::alarms_changed();
+    }
+
+    fn ring(&mut self, item: &crate::alarm::Item) {
+        let sound = self.cfg.alarm_sound && !self.mood.dnd();
+        let anchor = match self.layout {
+            Some(l) => crate::ring::Anchor { x: l.x, y: l.y, w: l.w, h: l.h, top_edge: l.top_edge, dpi: l.dpi, light: self.light },
+            None => {
+                let mut r = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+                unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut RECT as _, 0) };
+                crate::ring::Anchor { x: r.right - 200, y: r.bottom, w: 190, h: 40, top_edge: false, dpi: 96, light: self.light }
+            }
+        };
+        crate::ring::start(crate::ring::Spec {
+            id: item.id,
+            kind: item.kind,
+            title: item.label.clone(),
+            sub: item.ring_sub(),
+            sound,
+            anchor,
+        });
+        self.render(Instant::now());
+    }
+
+    /// Раз в секунду: звенит — пишем в Telegram (сразу, потом каждые 5 минут,
+    /// до 6 раз). Звонок кончился без ответа (убрали, перебил другой) — убираем кнопки.
+    /// Писать в Telegram сейчас: подключён, и (если просили) тебя нет за компьютером.
+    fn tg_can(&self) -> bool {
+        crate::telegram::ready() && (!self.cfg.tg_away || mood::idle_secs() >= 60)
+    }
+
+    /// Claude закончил или ждёт тебя — в Telegram, с последним ответом и кнопкой «Ответить».
+    fn tg_claude(&self, n: &Notice) {
+        let (want, mut from) = match n {
+            Notice::Done { from, .. } => (self.cfg.tg_done, from.clone()),
+            Notice::Need { from, .. } => (self.cfg.tg_need, from.clone()),
+        };
+        // «ждёт тебя» без подробностей — не подставлять старый ответ из журнала
+        if matches!(n, Notice::Need { .. }) && from.ask.is_empty() {
+            from.transcript.clear();
+        }
+        if !want || !self.tg_can() {
+            return;
+        }
+        let (head, project) = match n {
+            Notice::Done { project, failed: true, .. } => (format!("⚠️ Claude остановился с ошибкой · {project}"), project.clone()),
+            Notice::Done { project, secs, .. } => (format!("✅ Claude закончил · {project} · {}", fmt_secs(*secs)), project.clone()),
+            Notice::Need { project, text, .. } => (format!("⏳ {text} · {project}"), project.clone()),
+        };
+        let can_reply = self.cfg.tg_reply && from.pid != 0;
+        // журнал дописывается чуть позже хука — ждём секунду в своём потоке
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            // ждёт тебя — что спрашивает; закончил — его последний ответ
+            let mut body = if from.ask.is_empty() { crate::event::last_reply(&from.transcript) } else { from.ask.clone() };
+            if body.chars().count() > 3000 {
+                body = body.chars().take(3000).collect::<String>() + "…";
+            }
+            let text = if body.is_empty() { head } else { format!("{head}\n\n{body}") };
+            if can_reply {
+                crate::telegram::send_tagged(&text, crate::telegram::Kb::Claude, &format!("{}|{project}", from.pid));
+            } else {
+                crate::telegram::send(&text, crate::telegram::Kb::None);
+            }
+        });
+    }
+
+    /// Важное о компьютере (батарея, диск, блоха, лоток) — в Telegram.
+    fn tg_pc(&mut self) {
+        let said = std::mem::take(&mut self.mood.said_now);
+        if said.iter().any(|s| s.0 == "flea") && self.cfg.notify && self.cfg.cat_voice && !self.mood.dnd() {
+            crate::meow::play(crate::meow::Voice::Alert);
+        }
+        if !self.cfg.tg_pc || !self.tg_can() {
+            return;
+        }
+        for (key, phrase, line2) in said {
+            let icon = match key {
+                "battery" => "🔋",
+                "disk" => "💾",
+                "flea" => "🐛",
+                "litter" => "🧹",
+                _ => continue,
+            };
+            let text = if line2.is_empty() { format!("{icon} {phrase}") } else { format!("{icon} {phrase}\n{line2}") };
+            crate::telegram::send(&text, crate::telegram::Kb::None);
+        }
+    }
+
+    /// Передать настройки Мяу-свитчера его потокам.
+    fn sync_switcher(&self) {
+        let combo = crate::keys::Combo::parse(&self.cfg.sw_hotkey);
+        crate::switcher::configure(self.cfg.sw_on, &self.cfg.sw_skip, combo);
+    }
+
+    fn tg_tick(&mut self) {
+        self.tg_pc();
+        let ringing = crate::ring::status().filter(|s| s.0 != 0);
+        if let Some((id, ..)) = self.tg_ring {
+            if ringing.as_ref().map(|s| s.0) != Some(id) {
+                self.tg_ring = None;
+                crate::telegram::close(id, "Звонок убран");
+            }
+        }
+        let Some((id, kind, _, title)) = ringing else { return };
+        if !self.cfg.tg_on || !crate::telegram::ready() {
+            return;
+        }
+        let st = self.tg_ring.get_or_insert((id, 0, None));
+        if st.1 >= crate::telegram::REPEATS || st.2.is_some_and(|t| t.elapsed() < crate::telegram::REPEAT_EVERY) {
+            return;
+        }
+        // «только когда меня нет»: минута без мыши и клавиатуры
+        if self.cfg.tg_away && mood::idle_secs() < 60 {
+            return;
+        }
+        let Some(item) = self.cfg.alarms.iter().find(|x| x.id == id) else { return };
+        let icon = match kind {
+            crate::alarm::Kind::Timer => "⏲",
+            crate::alarm::Kind::Alarm => "⏰",
+            crate::alarm::Kind::Remind => "🔔",
+        };
+        let again = if st.1 > 0 { "\n(напоминаю ещё раз)" } else { "" };
+        let text = format!("{icon} {title}\n{}{again}", item.ring_sub());
+        st.1 += 1;
+        st.2 = Some(Instant::now());
+        crate::telegram::ring(id, &text);
+    }
+
+    fn on_frame(&mut self) {
+        let now = Instant::now();
+        // кнопку держат на котике — гладят
+        if let Some(d) = self.drag.as_mut() {
+            if !d.moved && now.duration_since(d.since) >= Duration::from_millis(600) {
+                d.petted = true;
+                self.mood.stroke(now);
+            }
+        }
+        self.check_taskbar(now);
+        if now.duration_since(self.last_house) >= Duration::from_secs(1) {
+            self.housekeeping(now);
+        }
+        if self.top_again > 0 && self.visible {
+            self.top_again -= 1;
+            self.raise();
+        }
+        if !self.visible {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.render(now);
+    }
+
+    fn render(&mut self, now: Instant) {
+        let Some(l) = self.layout else { return };
+        if !self.visible {
+            return;
+        }
+        let d = self.display(now);
+        if d.anim != self.anim {
+            let urgent = matches!(d.anim, Anim::Alert | Anim::Happy | Anim::Sad | Anim::Meow | Anim::Wake)
+                || self.mood.current(now).is_some()
+                || matches!(self.anim, Anim::Sleep | Anim::Wake | Anim::Meow)
+                || self.demo.is_some();
+            if urgent || now.duration_since(self.anim_since) >= ANIM_HOLD {
+                self.anim = d.anim;
+                self.anim_since = now;
+                self.tick = 0;
+                self.trimmed = false;
+            }
+        }
+        self.set_interval(self.anim.frame_ms());
+        self.ensure_sprites(&l);
+        let grow = self.grow_for(&d, &l);
+        if grow != self.grow {
+            self.grow = grow;
+            self.layout = compute_layout(&self.cfg, grow);
+        }
+        let Some(l) = self.layout else { return };
+        let (Some(fonts), Some(sprites)) = (self.fonts.as_ref(), self.sprites.as_ref()) else { return };
+        let canvas = scene::widget(&d, self.anim, self.tick, l.w, l.h, self.light, fonts, &mut self.cache, sprites);
+        let hash = canvas.hash() ^ ((l.x as u64) << 40) ^ ((l.y as u64) << 20);
+        if hash == self.last_hash {
+            return;
+        }
+        self.last_hash = hash;
+        let hwnd = self.hwnd;
+        if let Some(s) = ensure_surface(&mut self.surface, l.w, l.h) {
+            s.load(&canvas);
+            s.present(hwnd, l.x, l.y, 255);
+        }
+    }
+
+    /// Сколько добавить к ширине котика, чтобы заготовленная фраза влезла.
+    fn grow_for(&mut self, d: &Display, l: &Layout) -> i32 {
+        let (Some(fonts), Some(sprites)) = (self.fonts.as_ref(), self.sprites.as_ref()) else { return 0 };
+        if !d.fit || d.line1.is_empty() {
+            return 0;
+        }
+        if self.fit_w.0 != d.line1 || self.fit_w.1 != l.dpi {
+            self.fit_w = (d.line1.clone(), l.dpi, fonts.width(&d.line1, true));
+        }
+        // как в scene::widget: отступ, котик, зазор, текст, поле справа
+        let need = px(2, l.dpi) + sprites.box_w + px(3, l.dpi) + self.fit_w.2 + px(4, l.dpi);
+        let extra = need - px(self.cfg.width, l.dpi);
+        if extra <= 0 {
+            return 0;
+        }
+        let grow = (extra * 96 + l.dpi as i32 - 1) / l.dpi as i32;
+        grow.min(MAX_WIDTH - self.cfg.width).max(0)
+    }
+
+    fn on_event(&mut self, raw: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return };
+        let now = Instant::now();
+        if v["e"] == "__demo" {
+            self.demo = Some(now);
+        } else if v["e"] == "__home" {
+            let page = page_code(v["p"].as_str().unwrap_or(""));
+            unsafe { PostMessageW(self.hwnd, WM_APP_HOME, page, 0) };
+        } else if v["e"] == "__voicewav" && std::env::var_os("CLAUDECAT_DATA_DIR").is_some() {
+            // только у тестового котика: распознать WAV вместо микрофона
+            let b = std::fs::read(v["p"].as_str().unwrap_or("")).unwrap_or_default();
+            let s: Vec<f32> = b.get(44..).unwrap_or(&[]).chunks(2).filter(|c| c.len() == 2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+            self.voice_recognize(s);
+        } else {
+            let ev = Ev::from_json(&v);
+            if let Some(n) = self.state.apply(&ev, now) {
+                self.notify(n);
+            }
+        }
+        self.render(now);
+    }
+
+    fn notify(&mut self, n: Notice) {
+        self.tg_claude(&n);
+        if !self.cfg.notify {
+            return;
+        }
+        // во время звонка — без звука, только облачко
+        let quiet = self.mood.in_call();
+        let cat = self.cfg.cat_voice;
+        // котик мяукает сам или, если голос выключен, звучит сигнал Windows
+        let play_sound = |voice: crate::meow::Voice, f: &str| {
+            if quiet {
+            } else if cat {
+                crate::meow::play(voice);
+            } else {
+                play_sound(f);
+            }
+        };
+        self.bubble_claude = true;
+        match n {
+            Notice::Done { project, secs, failed, .. } => {
+                if failed {
+                    play_sound(crate::meow::Voice::Sad, "Windows Notify Messaging.wav");
+                    self.show_bubble("Claude остановился с ошибкой", &project, Face::Sad, 8);
+                } else {
+                    play_sound(crate::meow::Voice::Happy, "Windows Notify System Generic.wav");
+                    let sub = format!("{project} · {}", fmt_secs(secs));
+                    self.show_bubble("Claude закончил ✓", &sub, Face::Happy, 6);
+                }
+            }
+            Notice::Need { project, text, .. } => {
+                play_sound(crate::meow::Voice::Need, "Windows Notify Messaging.wav");
+                let sub = format!("{project} · Claude ждёт тебя");
+                self.show_bubble(&text, &sub, Face::Alert, 12);
+            }
+        }
+    }
+
+    /// Кадры котика под текущую высоту панели (пересобираются при смене DPI).
+    fn ensure_sprites(&mut self, l: &Layout) {
+        let unit = art_size(l.h).0;
+        let fh = scene::face_h(l.dpi);
+        if self.sprites.as_ref().is_none_or(|s| s.unit != unit || s.face_h != fh) {
+            self.sprites = Some(Sprites::new(unit, fh));
+        }
+    }
+
+    fn show_bubble(&mut self, title: &str, sub: &str, face: Face, secs: u64) {
+        let (Some(l), true) = (self.layout, self.visible) else { return };
+        self.ensure_sprites(&l);
+        let (Some(fonts), Some(sprites)) = (self.fonts.as_ref(), self.sprites.as_ref()) else { return };
+        // заголовок целиком: облачко расширяется под него (до 480)
+        let face_w = sprites.frame(face.key(), 0).map_or(0, |i| i.w);
+        let need = px(24, l.dpi) + face_w + fonts.width(title, true) + px(12, l.dpi);
+        let w = need.clamp(px(260, l.dpi), px(480, l.dpi));
+        let h = px(56, l.dpi);
+        let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let x = (l.x + l.w - w).min(sw - w - px(8, l.dpi)).max(px(8, l.dpi));
+        let y = if l.top_edge { l.tb_bottom + px(10, l.dpi) } else { l.tb_top - h - px(10, l.dpi) };
+        let canvas = scene::bubble(title, sub, face, w, h, self.light, fonts, &mut self.cache, sprites);
+        if let Some(s) = ensure_surface(&mut self.bubble_surface, w, h) {
+            s.load(&canvas);
+        } else {
+            return;
+        }
+        self.bubble = Some(Bubble { x, y, born: Instant::now(), life: Duration::from_secs(secs), steady: false });
+        unsafe {
+            ShowWindow(self.bubble_hwnd, SW_SHOWNOACTIVATE);
+            SetTimer(self.hwnd, T_BUBBLE, 15, None);
+        }
+        self.on_bubble_tick();
+        self.raise();
+    }
+
+    fn hide_bubble(&mut self) {
+        if self.bubble.take().is_some() {
+            unsafe {
+                ShowWindow(self.bubble_hwnd, SW_HIDE);
+                KillTimer(self.hwnd, T_BUBBLE);
+            }
+        }
+    }
+
+    fn on_bubble_tick(&mut self) {
+        let Some(b) = self.bubble.as_mut() else {
+            unsafe { KillTimer(self.hwnd, T_BUBBLE) };
+            return;
+        };
+        let slide = Duration::from_millis(240);
+        let age = b.born.elapsed();
+        let k = if age < slide {
+            age.as_secs_f32() / slide.as_secs_f32()
+        } else if age < b.life {
+            1.0
+        } else if age < b.life + slide {
+            1.0 - (age - b.life).as_secs_f32() / slide.as_secs_f32()
+        } else {
+            self.hide_bubble();
+            return;
+        };
+        let steady = k >= 1.0;
+        if steady != b.steady {
+            b.steady = steady;
+            unsafe { SetTimer(self.hwnd, T_BUBBLE, if steady { 250 } else { 15 }, None) };
+        }
+        let e = 1.0 - (1.0 - k).powi(3);
+        let Some(l) = self.layout else { return };
+        let shift = ((1.0 - e) * px(18, l.dpi) as f32) as i32;
+        let y = if l.top_edge { b.y - shift } else { b.y + shift };
+        if let Some(s) = &self.bubble_surface {
+            s.present(self.bubble_hwnd, b.x, y, (e * 255.0) as u8);
+        }
+    }
+
+    /// Открывает cmd с Claude Code в папке `dir` (None — обычный терминал).
+    fn open_claude(&self, dir: Option<&str>) {
+        let dir = match dir {
+            Some(d) => d.to_string(),
+            None if self.cfg.start_dir.is_empty() => std::env::var("USERPROFILE").unwrap_or_default(),
+            None => self.cfg.start_dir.clone(),
+        };
+        crate::win::refresh_path();
+        // «claude» → полный путь к exe: не зависим от PATH консоли.
+        let command = match self.cfg.command.trim().split_once(' ') {
+            _ if self.cfg.command.trim().eq_ignore_ascii_case("claude") => crate::win::find_claude()
+                .map(|p| format!("\"{}\"", p.display()))
+                .unwrap_or_else(|| self.cfg.command.clone()),
+            Some((first, rest)) if first.eq_ignore_ascii_case("claude") => crate::win::find_claude()
+                .map(|p| format!("\"{}\" {}", p.display(), rest))
+                .unwrap_or_else(|| self.cfg.command.clone()),
+            _ => self.cfg.command.clone(),
+        };
+        let cmd = format!("cmd.exe /k {}", command);
+        spawn(&cmd, (!dir.is_empty()).then_some(dir.as_str()), CREATE_NEW_CONSOLE);
+    }
+
+    fn relayout(&mut self) {
+        self.layout = compute_layout(&self.cfg, self.grow);
+        self.last_hash = 0;
+        self.render(Instant::now());
+    }
+
+    fn drag_start(&mut self) {
+        // третий клик сразу после двойного — это тычки, а не меню терминалов
+        if self.menu_pending {
+            self.menu_pending = false;
+            unsafe { KillTimer(self.hwnd, T_DBL) };
+        }
+        self.drag = Some(Drag { start_x: cursor().x, start_off: self.cfg.offset, moved: false, since: Instant::now(), petted: false });
+        unsafe { SetCapture(self.hwnd) };
+    }
+
+    fn drag_move(&mut self) {
+        let Some(l) = self.layout else { return };
+        let Some(d) = self.drag.as_mut() else {
+            // мышь водит над котиком — гладит
+            let now = Instant::now();
+            let c = cursor();
+            self.mood.on_hover(c.x, c.y, art_size(l.h).1, now);
+            if self.mood.current(now).is_some() {
+                self.render(now);
+            }
+            return;
+        };
+        let dx = cursor().x - d.start_x;
+        if dx.abs() > px(4, l.dpi) && !d.moved {
+            d.moved = true;
+            let now = Instant::now();
+            self.mood.on_drag(now);
+            self.render(now);
+            return;
+        }
+        if d.moved {
+            let off = (d.start_off - dx * 96 / l.dpi as i32).clamp(0, l.max_off.max(0));
+            if off != self.cfg.offset {
+                self.cfg.offset = off;
+                self.relayout();
+            }
+        }
+    }
+
+    fn drag_end(&mut self) {
+        if let Some(d) = self.drag.take() {
+            if d.moved {
+                self.mood.on_drop(Instant::now());
+                self.cfg.save();
+            } else if d.petted {
+                // гладили — никуда не переключаемся
+            } else {
+                // Клик по котику — к окну Claude, которое ждёт тебя (или последнему).
+                let now = Instant::now();
+                if let Some(h) = self.claude_window() {
+                    focus_window(h);
+                }
+                if !self.mood.on_poke(now) {
+                    self.state.meow(now);
+                }
+                self.render(now);
+            }
+        }
+    }
+
+    /// Окно самой важной живой сессии Claude Code.
+    fn claude_window(&self) -> Option<HWND> {
+        self.state
+            .windows(Instant::now())
+            .into_iter()
+            .map(|h| h as HWND)
+            .find(|&h| unsafe { IsWindow(h) != 0 })
+    }
+
+    fn menu_command(&mut self, cmd: usize) {
+        match cmd {
+            IDM_NOTIFY => {
+                self.cfg.notify = !self.cfg.notify;
+                self.cfg.save();
+            }
+            IDM_CAT_VOICE => {
+                self.cfg.cat_voice = !self.cfg.cat_voice;
+                self.cfg.save();
+                if self.cfg.cat_voice {
+                    crate::meow::play(crate::meow::Voice::Happy);
+                }
+            }
+            IDM_AUTOSTART => set_autostart(!autostart_enabled()),
+            IDM_CHATTY => {
+                self.cfg.chatty = (self.cfg.chatty + 1) % 3;
+                self.mood.chatty = self.cfg.chatty;
+                self.cfg.save();
+            }
+            IDM_RESET => {
+                self.cfg.offset = 0;
+                self.cfg.save();
+                self.relayout();
+            }
+            IDM_DEMO => {
+                self.demo = Some(Instant::now());
+                self.render(Instant::now());
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- WinAPI
+
+unsafe fn show_menu(hwnd: HWND) {
+    let Some(notify) = with_app(|a| a.cfg.notify) else {
+        return;
+    };
+    let auto = autostart_enabled();
+    let (place, dpi) = menu_place();
+    let (eye_on, eye_key, chatty, cat_voice) =
+        with_app(|a| (a.cfg.overlay.on, a.cfg.overlay.hotkey.clone(), a.cfg.chatty, a.cfg.cat_voice)).unwrap_or_default();
+    let chatty_name = ["молчун", "иногда", "болтун"][chatty.min(2) as usize];
+    let items = vec![
+        menu::Item::new(IDM_HOME, "Кошкин дом").hint("Мурометр, Блохи, Уши"),
+        menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key),
+        menu::Item::new(IDM_OPEN, "Открыть терминал…").hint("2× клик"),
+        menu::Item::new(IDM_MODES, "Режимы…").hint("Работа, Игры, Стрим"),
+        menu::Item::sep(),
+        menu::Item::new(IDM_NOTIFY, "Звук и уведомления").checked(notify),
+        menu::Item::new(IDM_CAT_VOICE, "Голос котика").checked(cat_voice).hint("мяу вместо сигналов").enabled(notify),
+        menu::Item::new(IDM_CHATTY, "Болтливость").hint(chatty_name),
+        menu::Item::new(IDM_AUTOSTART, "Запускать вместе с Windows").checked(auto),
+        menu::Item::new(IDM_DEMO, "Показать все анимации"),
+        menu::Item::new(IDM_RESET, "Вернуть на место"),
+        menu::Item::sep(),
+        menu::Item::new(IDM_EXIT, "Выход"),
+    ];
+    let Some(cmd) = menu::show(items, place, dpi) else { return };
+    if cmd == IDM_EXIT {
+        DestroyWindow(hwnd);
+    } else if cmd == IDM_OPEN {
+        show_terminals();
+    } else if cmd == IDM_HOME {
+        home::open(None);
+    } else if cmd == IDM_MODES {
+        show_modes();
+    } else if cmd == IDM_EYE {
+        change_overlay(|o| o.on = !o.on);
+    } else {
+        with_app(|a| a.menu_command(cmd));
+    }
+}
+
+/// Меню режимов: включить один или открыть настройки.
+unsafe fn show_modes() {
+    let modes = with_app(|a| a.cfg.modes.clone()).unwrap_or_default();
+    let (place, dpi) = menu_place();
+    let mut items: Vec<menu::Item> = modes.iter().enumerate().map(|(i, m)| menu::Item::new(IDM_MODE + i, &m.name).hint(&m.summary())).collect();
+    if !items.is_empty() {
+        items.push(menu::Item::sep());
+    }
+    items.push(menu::Item::new(IDM_MODES_SET, "Настроить режимы…"));
+    match menu::show(items, place, dpi) {
+        Some(IDM_MODES_SET) => home::open(Some(home::Page::Modes)),
+        Some(c) if c >= IDM_MODE => run_mode(c - IDM_MODE),
+        _ => {}
+    }
+}
+
+/// Последний включённый режим: (название, что получилось, когда) — для страницы.
+pub(crate) static LAST_MODE: std::sync::Mutex<Option<(String, String, String)>> = std::sync::Mutex::new(None);
+
+/// Включить режим: закрыть лишнее, переключить звук, запустить программы.
+pub(crate) fn run_mode(i: usize) {
+    let Some(m) = with_app(|a| a.cfg.modes.get(i).cloned()).flatten() else { return };
+    let result = crate::modes::run(&m);
+    crate::mood::note(&format!("режим «{}»: {result}", m.name));
+    let time = crate::alarm::hm(crate::alarm::local_now());
+    if let Ok(mut l) = LAST_MODE.lock() {
+        *l = Some((m.name.clone(), result.clone(), time));
+    }
+    with_app(|a| {
+        a.bubble_claude = false;
+        a.show_bubble(&format!("Режим «{}»", m.name), &result, Face::Happy, 6);
+        a.render(Instant::now());
+    });
+}
+
+pub(crate) fn modes() -> Vec<crate::modes::Mode> {
+    with_app(|a| a.cfg.modes.clone()).unwrap_or_default()
+}
+
+pub(crate) fn set_modes(list: Vec<crate::modes::Mode>) {
+    with_app(|a| {
+        a.cfg.modes = list;
+        a.cfg.save();
+    });
+}
+
+/// Меню котика — облачко-мысль над его головой, выше панели задач
+/// (так оно не перекрывает котика). Если котик сейчас не на панели — у курсора.
+fn menu_place() -> (menu::Place, u32) {
+    let l = with_app(|a| a.layout).flatten();
+    match l {
+        Some(l) => {
+            let cat_x = l.x + px(2, l.dpi) + art_size(l.h).1 / 2;
+            let edge = if l.top_edge { l.tb_bottom } else { l.tb_top };
+            (menu::Place::Thought { cat_x, edge, top_edge: l.top_edge }, l.dpi)
+        }
+        None => {
+            let pt = cursor();
+            (menu::Place::At(pt.x, pt.y), 96)
+        }
+    }
+}
+
+/// Меню двойного клика: обычный терминал или терминал одного из проектов.
+unsafe fn show_terminals() {
+    // список перечитываем с диска: его можно поправить в config.json, не перезапуская котика
+    let projects = Config::load().projects;
+    let Some(start_dir) = with_app(|a| {
+        a.cfg.projects = projects.clone();
+        a.cfg.start_dir.clone()
+    }) else {
+        return;
+    };
+    let home = if start_dir.is_empty() { "домашняя папка".to_string() } else { short_path(&start_dir, 34) };
+    let mut items = vec![menu::Item::new(IDM_TERM_HOME, "Обычный терминал").hint(&home)];
+    if !projects.is_empty() {
+        items.push(menu::Item::sep());
+        for (i, p) in projects.iter().enumerate() {
+            let exists = std::path::Path::new(&p.path).is_dir();
+            let hint = if exists { short_path(&p.path, 34) } else { "папки нет".to_string() };
+            items.push(menu::Item::new(IDM_PROJECT + i, &p.name).hint(&hint).enabled(exists));
+        }
+    }
+    items.push(menu::Item::sep());
+    items.push(menu::Item::new(IDM_TERM_ADD, "Добавить проект…"));
+    if !projects.is_empty() {
+        items.push(menu::Item::new(IDM_TERM_REMOVE, "Убрать проект…"));
+    }
+    let (place, dpi) = menu_place();
+    let Some(cmd) = menu::show(items, place, dpi) else { return };
+    match cmd {
+        IDM_TERM_HOME => {
+            with_app(|a| a.open_claude(None));
+        }
+        IDM_TERM_ADD => add_project(projects.last().map(|p| p.path.as_str())),
+        IDM_TERM_REMOVE => remove_project(&projects),
+        c if c >= IDM_PROJECT => {
+            if let Some(p) = projects.get(c - IDM_PROJECT) {
+                with_app(|a| a.open_claude(Some(&p.path)));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Выбор папки → проект в списке → сразу открываем его терминал.
+fn add_project(near: Option<&str>) {
+    // диалог открываем рядом с последним проектом (обычно все проекты в одной папке)
+    let parent = near.and_then(|p| std::path::Path::new(p).parent()).and_then(|p| p.to_str());
+    // вне with_app: пока открыт диалог, котик продолжает жить
+    let Some(path) = pick_folder("Папка проекта", "Добавить", parent) else { return };
+    with_app(|a| {
+        a.cfg.projects = Config::load().projects;
+        if a.cfg.add_project(&path) {
+            a.cfg.save();
+        }
+        a.open_claude(Some(&path));
+    });
+}
+
+unsafe fn remove_project(projects: &[crate::config::Project]) {
+    let mut items = vec![menu::Item::new(1, "Какой проект убрать из списка?").enabled(false), menu::Item::sep()];
+    for (i, p) in projects.iter().enumerate() {
+        items.push(menu::Item::new(IDM_PROJECT + i, &p.name).hint(&short_path(&p.path, 34)));
+    }
+    let (place, dpi) = menu_place();
+    let Some(cmd) = menu::show(items, place, dpi) else { return };
+    let Some(gone) = cmd.checked_sub(IDM_PROJECT).and_then(|i| projects.get(i)) else { return };
+    // сама папка проекта не трогается, только запись в config.json
+    with_app(|a| {
+        a.cfg.projects = Config::load().projects;
+        a.cfg.projects.retain(|p| !p.path.eq_ignore_ascii_case(&gone.path));
+        a.cfg.save();
+    });
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let main = MAIN.load(Ordering::Relaxed) as HWND;
+    let is_bubble = hwnd != main;
+    match msg {
+        WM_TIMER => {
+            match wp {
+                T_FRAME => with_app(|a| a.on_frame()),
+                T_BUBBLE => with_app(|a| a.on_bubble_tick()),
+                T_SENSORS => {
+                    sensors_tick();
+                    None
+                }
+                T_VOICE => with_app(|a| a.voice_tick()),
+                T_DBL => {
+                    KillTimer(hwnd, T_DBL);
+                    if with_app(|a| std::mem::take(&mut a.menu_pending)).unwrap_or(false) {
+                        show_terminals();
+                    }
+                    None
+                }
+                _ => None,
+            };
+            return 0;
+        }
+        WM_COPYDATA => {
+            let cds = &*(lp as *const COPYDATASTRUCT);
+            if cds.dwData == COPYDATA_MAGIC && !cds.lpData.is_null() {
+                let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                let s = String::from_utf8_lossy(bytes).into_owned();
+                with_app(|a| a.on_event(&s));
+            }
+            return 1;
+        }
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_LBUTTONDOWN => {
+            if is_bubble {
+                // клик по уведомлению — переходим к этому Claude
+                if let Some(h) = with_app(|a| {
+                    a.hide_bubble();
+                    if a.bubble_claude { a.claude_window() } else { None }
+                })
+                .flatten()
+                {
+                    focus_window(h);
+                }
+            } else {
+                with_app(|a| a.drag_start());
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            with_app(|a| a.drag_move());
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+            with_app(|a| a.drag_end());
+            return 0;
+        }
+        WM_LBUTTONDBLCLK if !is_bubble => {
+            // второй клик тоже тычок; меню — если третьего не будет
+            with_app(|a| {
+                let now = Instant::now();
+                if a.mood.on_poke(now) {
+                    a.render(now);
+                } else {
+                    a.menu_pending = true;
+                    SetTimer(hwnd, T_DBL, GetDoubleClickTime(), None);
+                }
+            });
+            return 0;
+        }
+        WM_RBUTTONUP if !is_bubble => {
+            show_menu(hwnd);
+            return 0;
+        }
+        WM_APP_HOME => {
+            home::open(match wp {
+                1 => Some(home::Page::Ears),
+                2 => Some(home::Page::Cat),
+                3 => Some(home::Page::Fleas),
+                4 => Some(home::Page::Litter),
+                5 => Some(home::Page::Alarm),
+                6 => Some(home::Page::Tg),
+                7 => Some(home::Page::Switch),
+                8 => Some(home::Page::Modes),
+                _ => None,
+            });
+            return 0;
+        }
+        // вставили или вынули флешку, подключили или отключили зарядку — смотрим сразу
+        0x0219 /* WM_DEVICECHANGE */ if !is_bubble && (wp == 0x8000 || wp == 0x8004) => {
+            with_app(|a| {
+                if let Some(s) = a.sensors.as_mut() {
+                    s.refresh_disks();
+                }
+                a.sense_tick = 4;
+            });
+            sensors_now();
+            return 1;
+        }
+        0x0218 /* WM_POWERBROADCAST */ if !is_bubble && wp == 0x000A => {
+            with_app(|a| a.sense_tick = 4);
+            sensors_now();
+            return 1;
+        }
+        WM_APP_SENSORS => {
+            sensors_tick();
+            return 0;
+        }
+        WM_HOTKEY if wp as i32 == HOTKEY_VOICE => {
+            with_app(|a| a.voice_start());
+            return 0;
+        }
+        WM_APP_SWITCH => {
+            with_app(|a| {
+                let now = Instant::now();
+                if wp == crate::switcher::NOTE_PAW {
+                    a.mood.fire("layout", "Tab — исправлю".into(), now);
+                } else {
+                    a.mood.fire("layoutfix", String::new(), now);
+                }
+                a.render(now);
+            });
+            return 0;
+        }
+        WM_APP_TG => {
+            let inc = Box::from_raw(lp as *mut crate::telegram::Incoming);
+            tg_incoming(*inc);
+            return 0;
+        }
+        WM_APP_VOICE => {
+            let r = Box::from_raw(lp as *mut Result<String, String>);
+            with_app(|a| a.voice_done(*r));
+            return 0;
+        }
+        WM_HOTKEY if wp as i32 == HOTKEY_EYE => {
+            change_overlay(|o| o.on = !o.on);
+            return 0;
+        }
+        WM_APP_FG => {
+            with_app(|a| {
+                a.check_taskbar(Instant::now());
+                if a.visible {
+                    a.raise();
+                    a.top_again = 2;
+                }
+            });
+            return 0;
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+            with_app(|a| a.last_house = Instant::now() - Duration::from_secs(5));
+        }
+        WM_DESTROY if !is_bubble => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        m if m != 0 && m == TASKBAR_MSG.load(Ordering::Relaxed) => {
+            // Проводник перезапустился — пересчитываем положение.
+            with_app(|a| a.last_house = Instant::now() - Duration::from_secs(5));
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+unsafe extern "system" fn on_foreground(
+    _h: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _obj: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let main = MAIN.load(Ordering::Relaxed) as HWND;
+    if !main.is_null() {
+        PostMessageW(main, WM_APP_FG, 0, 0);
+    }
+}
+
+/// Раз в секунду: замер датчиков для «Кошкина дома» и Котоглаза.
+/// Если ни то ни другое не нужно, датчики выключены и ничего не меряется.
+fn sensors_tick() {
+    let open = home::is_open();
+    let got = with_app(|a| {
+        let now = Instant::now();
+        a.sense_tick = a.sense_tick.wrapping_add(1);
+        let slow = a.sense_tick % 5 == 0;
+        let live = open || a.cfg.overlay.on;
+        // часы и «ты здесь?» — каждую секунду, это почти бесплатно
+        let (clock, idle, online) = (Clock::now(), mood::idle_secs(), mood::online());
+        a.alarm_tick();
+        a.tg_tick();
+        // в игре и в кино на весь экран лапка не нужна
+        crate::switcher::set_game(a.mood.dnd() && !a.mood.in_call());
+        // модель докачалась — занимаем клавишу
+        a.sync_voice_key();
+        let mut alerts = vec![a.mood.on_clock(clock, idle, now), a.mood.on_net(online, now)];
+        // лоток: итог уборки — в счётчик и «Чистота!»
+        if let Some(d) = crate::litter::take_news() {
+            a.cfg.litter_total += d.bytes;
+            a.cfg.save();
+            if d.bytes > 0 {
+                alerts.push(a.mood.fire("cleaned", crate::sensors::fmt_bytes(d.bytes), now));
+            }
+        }
+        // погода: спрашиваем раз в полчаса в фоне, смотрим на неё раз в 5 секунд
+        if slow {
+            a.weather.tick(a.cfg.city.as_ref(), online);
+            if let (Some(w), Some(c)) = (a.weather.latest(), a.cfg.city.as_ref()) {
+                alerts.push(a.mood.on_weather(&w, &c.name, clock, idle, now));
+            }
+            // «блохи»: фоновый осмотр раз в минуту
+            if let Some(r) = crate::fleas::latest() {
+                let sus: Vec<(String, String)> = r.progs.iter().filter(|p| p.suspicious).map(|p| (p.path.clone(), p.name.clone())).collect();
+                alerts.push(a.mood.on_fleas(&sus, now));
+            }
+            // «Лоток переполнен!»: от 1 ГБ — раз в неделю, от 5 ГБ — раз в день; только когда ты здесь
+            if let Some(r) = crate::litter::latest() {
+                let junk = r.junk();
+                let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                if crate::litter::nag_due(junk, unix.saturating_sub(a.cfg.litter_nag)) && idle < 60 && !a.mood.dnd() && !home::is_open() {
+                    a.cfg.litter_nag = unix;
+                    a.cfg.save();
+                    alerts.push(a.mood.fire("litter", format!("{} мусора", crate::sensors::fmt_bytes(junk)), now));
+                }
+            }
+        }
+        // игра, звонок, зависание, установка, кино — раз в 2 секунды
+        if a.sense_tick % 2 == 0 {
+            let world = a.watcher.look();
+            alerts.push(a.mood.on_world(&world, now));
+        }
+        let mut out = None;
+        if live || slow {
+            let s = a.sensors.get_or_insert_with(Sensors::new);
+            s.sample();
+            if slow {
+                let snap = s.snap.clone();
+                alerts.push(a.mood.on_snapshot(&snap, now));
+                alerts.push(a.mood.on_download(mood::newest_download(), now));
+            }
+            let s = a.sensors.as_ref().unwrap();
+            out = Some((s.snap.clone(), s.history.clone(), a.cfg.overlay.clone(), live));
+        }
+        if let Some(al) = alerts.into_iter().flatten().next() {
+            let claude_bubble = a.bubble.is_some() && a.bubble_claude;
+            if a.cfg.notify && !claude_bubble {
+                a.bubble_claude = false;
+                let face = if al.sad { Face::Sad } else { Face::Alert };
+                if !a.mood.dnd() {
+                    if a.cfg.cat_voice {
+                        let birthday = al.title.contains("рожден") || al.title.contains("Праздник") || al.title.contains("Ура");
+                        crate::meow::play(if birthday {
+                            crate::meow::Voice::Happy
+                        } else if al.sad {
+                            crate::meow::Voice::Sad
+                        } else {
+                            crate::meow::Voice::Alert
+                        });
+                    } else {
+                        play_sound("Windows Notify Messaging.wav");
+                    }
+                }
+                a.show_bubble(&al.title, &al.sub, face, 8);
+            }
+        }
+        if a.mood.current(now).is_some() {
+            a.render(now);
+        }
+        out
+    })
+    .flatten();
+    match got {
+        Some((snap, hist, eye, true)) => {
+            overlay::update(&eye, &snap);
+            if open {
+                home::update(&snap, &hist);
+            }
+        }
+        Some((_, _, eye, false)) if !eye.on => overlay::hide(),
+        _ => {}
+    }
+}
+
+/// Ответ на звонок: «Сделал» или «Отложить на 10 минут».
+pub(crate) fn alarm_answer(id: u64, ans: crate::ring::Answer) {
+    with_app(|a| {
+        let now = crate::alarm::local_now();
+        if let Some(i) = a.cfg.alarms.iter().position(|x| x.id == id) {
+            let it = a.cfg.alarms[i].clone();
+            match (ans, it.every > 0) {
+                (crate::ring::Answer::Done, false) => {
+                    a.cfg.alarms.remove(i);
+                }
+                (crate::ring::Answer::Done, true) => {}
+                // разовое — просто позже; повтор — отдельной разовой копией
+                (crate::ring::Answer::Snooze, false) => {
+                    a.cfg.alarms[i].at = now + 600;
+                    a.cfg.alarms[i].span = 600;
+                }
+                (crate::ring::Answer::Snooze, true) => {
+                    let id = next_alarm_id(&a.cfg.alarms);
+                    a.cfg.alarms.push(crate::alarm::Item { id, kind: it.kind, label: it.label, at: now + 600, every: 0, span: 600 });
+                }
+            }
+            a.cfg.save();
+        }
+        if a.tg_ring.is_some_and(|r| r.0 == id) {
+            a.tg_ring = None;
+            let note = match ans {
+                crate::ring::Answer::Done => "✅ Сделал".to_string(),
+                crate::ring::Answer::Snooze => format!("💤 Отложил до {}", crate::alarm::hm(now + 600)),
+            };
+            crate::telegram::close(id, &note);
+        }
+        crate::mood::note(&format!("будильник: ответ {ans:?}"));
+        a.render(Instant::now());
+    });
+    home::alarms_changed();
+}
+
+fn next_alarm_id(list: &[crate::alarm::Item]) -> u64 {
+    list.iter().map(|x| x.id).max().unwrap_or(0) + 1
+}
+
+/// Будильники и звенеть ли со звуком (для страницы «Будильник»).
+pub(crate) fn alarm_state() -> Option<(Vec<crate::alarm::Item>, bool)> {
+    with_app(|a| (a.cfg.alarms.clone(), a.cfg.alarm_sound))
+}
+
+/// Добавить по фразе. Возвращает, что получилось, или почему не понял.
+pub(crate) fn add_alarm(text: &str) -> Result<crate::alarm::Item, String> {
+    with_app(|a| add_alarm_here(a, text)).unwrap_or_else(|| Err("Котик не запущен".to_string()))
+}
+
+fn add_alarm_here(a: &mut App, text: &str) -> Result<crate::alarm::Item, String> {
+    let p = crate::alarm::parse(text, crate::alarm::local_now())?;
+    let item = crate::alarm::Item { id: next_alarm_id(&a.cfg.alarms), kind: p.kind, label: p.label, at: p.at, every: p.every, span: p.span };
+    a.cfg.alarms.push(item.clone());
+    a.cfg.save();
+    crate::mood::note(&format!("будильник: добавлен «{text}» → {:?}", item.kind));
+    Ok(item)
+}
+
+/// Голос для страницы «Будильник»: включён ли и удалось ли занять клавишу.
+pub(crate) fn voice_state() -> Option<(bool, Option<bool>, crate::keys::Combo)> {
+    with_app(|a| (a.cfg.voice_on, a.voice_key, a.voice_combo()))
+}
+
+/// Страница меняет сочетание: пока ждём новое, своё отпускаем (иначе нажатие запустит запись).
+pub(crate) fn voice_capture(on: bool) {
+    with_app(|a| {
+        a.voice_capture = on;
+        a.sync_voice_key();
+    });
+}
+
+/// Новое сочетание для голоса. Проверяем, что Windows даст его занять;
+/// не дала — остаётся старое.
+pub(crate) fn set_voice_hotkey(c: crate::keys::Combo) -> Result<(), String> {
+    with_app(|a| {
+        // это сочетание котик и так уже держит
+        let mine = a.voice_want == Some(c) && a.voice_key == Some(true);
+        let ok = mine || unsafe {
+            if RegisterHotKey(a.hwnd, HOTKEY_PROBE, c.mods | MOD_NOREPEAT, c.vk) != 0 {
+                UnregisterHotKey(a.hwnd, HOTKEY_PROBE);
+                true
+            } else {
+                false
+            }
+        };
+        if !ok {
+            return Err(format!("{} уже занято другой программой — выбери другое", c.text()));
+        }
+        a.cfg.voice_hotkey = c.code();
+        a.cfg.save();
+        // отпустить старое и занять новое (если голос включён)
+        if a.voice_key == Some(true) {
+            unsafe { UnregisterHotKey(a.hwnd, HOTKEY_VOICE) };
+        }
+        a.voice_key = None;
+        a.voice_want = None;
+        a.sync_voice_key();
+        crate::mood::note(&format!("голос: новое сочетание {}", c.text()));
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("Котик не запущен".into()))
+}
+
+/// Сочетание Котоглаза — чтобы голос его не занял.
+pub(crate) fn eye_combo() -> Option<crate::keys::Combo> {
+    with_app(|a| crate::keys::Combo::parse(&a.cfg.overlay.hotkey)).flatten()
+}
+
+/// Включить или выключить голос. Включили, а модели нет — качаем.
+pub(crate) fn set_voice(on: bool) {
+    with_app(|a| {
+        a.cfg.voice_on = on;
+        a.cfg.save();
+        if on {
+            crate::voice::download();
+        }
+        a.sync_voice_key();
+    });
+}
+
+pub(crate) fn remove_alarm(id: u64) {
+    with_app(|a| {
+        a.cfg.alarms.retain(|x| x.id != id);
+        a.cfg.save();
+        if crate::ring::status().is_some_and(|s| s.0 == id) {
+            crate::ring::stop();
+            a.render(Instant::now());
+        }
+    });
+}
+
+pub(crate) fn set_alarm_sound(on: bool) {
+    with_app(|a| {
+        a.cfg.alarm_sound = on;
+        a.cfg.save();
+    });
+}
+
+/// «Проба»: позвонить прямо сейчас, ничего не добавляя в список.
+pub(crate) fn test_ring(kind: crate::alarm::Kind) {
+    with_app(|a| {
+        let now = crate::alarm::local_now();
+        let (label, span, every) = match kind {
+            crate::alarm::Kind::Timer => ("Чай заварился", 300, 0),
+            crate::alarm::Kind::Alarm => ("Созвон", 0, 0),
+            crate::alarm::Kind::Remind => ("Попить воды", 0, 3600),
+        };
+        // id 0 — пробный, ответ на него ничего не меняет
+        a.ring(&crate::alarm::Item { id: 0, kind, label: label.into(), at: now, every, span });
+    });
+}
+
+// ---------------------------------------------------------------- Telegram
+
+const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\n/list — что стоит.";
+
+/// Пришло из Telegram. Слушаем только свой чат; /start запоминает чат, если он ещё не выбран.
+fn tg_incoming(inc: crate::telegram::Incoming) {
+    use crate::telegram::{self as tg, Incoming, Kb};
+    let Some(mine) = with_app(|a| a.cfg.tg_chat) else { return };
+    match inc {
+        Incoming::Start { chat, name } if mine == 0 || chat == mine => {
+            if mine == 0 {
+                tg::set_chat(chat);
+                with_app(|a| {
+                    a.cfg.tg_chat = chat;
+                    a.cfg.tg_name = name.clone();
+                    a.cfg.save();
+                    a.show_bubble("Telegram подключён", &format!("Буду писать: {name}"), Face::Happy, 6);
+                    a.render(Instant::now());
+                });
+                crate::mood::note("telegram: чат запомнен");
+                home::alarms_changed();
+            }
+            tg::send(TG_HELLO, Kb::None);
+        }
+        Incoming::Text { chat, text, reply } if chat == mine && reply != 0 && tg::tag_of(reply).is_some() => {
+            let tag = tg::tag_of(reply).unwrap_or_default();
+            tg_to_claude(&tag, &text);
+        }
+        Incoming::Text { chat, text, .. } if chat == mine => {
+            let cmd = text.split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("").to_lowercase();
+            let reply = match cmd.as_str() {
+                "/list" | "список" | "/список" => tg_list(),
+                "/help" | "помощь" => TG_HELLO.to_string(),
+                _ => match with_app(|a| add_alarm_here(a, &text)) {
+                    Some(Ok(it)) => {
+                        home::alarms_changed();
+                        format!("✅ {} «{}» — {}", it.kind.title(), it.label, it.when(crate::alarm::local_now()))
+                    }
+                    Some(Err(e)) if e.to_lowercase().contains("например") => format!("🤔 {e}"),
+                    Some(Err(e)) => format!("🤔 {e}\n\nНапример: {}", crate::alarm::EXAMPLES),
+                    None => return,
+                },
+            };
+            tg::send(&reply, Kb::None);
+        }
+        Incoming::Other { chat } if chat == mine => {
+            tg::send("Голосовые и картинки пока не разбираю — напиши фразой, например «через 20 мин чай».", Kb::None);
+        }
+        Incoming::Button { chat, query, data, msg } if chat == mine => {
+            if data == "r" {
+                tg::answer(&query, "");
+                match tg::tag_of(msg) {
+                    Some(tag) => {
+                        let project = tag.split_once('|').map_or("", |t| t.1).to_string();
+                        tg::send_tagged(&format!("✍️ Что сделать дальше в «{project}»? Напиши ответом на это сообщение."), Kb::Force("Например: теперь добавь тесты"), &tag);
+                    }
+                    None => tg::send("Не помню, из какого терминала было это сообщение (котик перезапускался). Ответь на свежее.", Kb::None),
+                }
+                return;
+            }
+            if data == "t" {
+                tg::answer(&query, "Работает!");
+                tg::edit(msg, "✅ Связь есть: кнопки работают. Когда зазвонит, нажимай «Сделал» прямо здесь.");
+                return;
+            }
+            let ans = match data.split_once(':') {
+                Some(("d", _)) => crate::ring::Answer::Done,
+                Some(("s", _)) => crate::ring::Answer::Snooze,
+                _ => return,
+            };
+            let id: u64 = data[2..].parse().unwrap_or(0);
+            if id != 0 && crate::ring::status().is_some_and(|s| s.0 == id) {
+                crate::ring::stop();
+                alarm_answer(id, ans);
+                tg::answer(&query, if ans == crate::ring::Answer::Done { "Молодец!" } else { "Напомню через 10 минут" });
+            } else {
+                tg::answer(&query, "Уже не звенит");
+                tg::strip(msg);
+            }
+        }
+        // чужие чаты — молчим
+        _ => {}
+    }
+}
+
+/// Напечатать ответ из Telegram в терминал Claude (метка «pid|проект»).
+fn tg_to_claude(tag: &str, text: &str) {
+    use crate::telegram::{self as tg, Kb};
+    let on = with_app(|a| a.cfg.tg_reply).unwrap_or(false);
+    if !on {
+        tg::send("Ответы для Claude выключены — включи на странице «Telegram» в Кошкином доме.", Kb::None);
+        return;
+    }
+    let (pid, project) = tag.split_once('|').map_or((0, ""), |(p, n)| (p.parse::<u32>().unwrap_or(0), n));
+    let project = project.to_string();
+    // процесс с этим номером должен быть всё ещё Claude: иначе текст уйдёт в обычную командную строку
+    if pid == 0 || !crate::win::is_claude_exe(&crate::win::process_name(pid)) {
+        tg::send(&format!("Claude в «{project}» уже закрыт — некуда отправить."), Kb::None);
+        return;
+    }
+    let text = text.to_string();
+    crate::mood::note(&format!("telegram: ответ для Claude ({project})"));
+    let tag = tag.to_string();
+    std::thread::spawn(move || match crate::win::type_into_console(pid, &text) {
+        Ok(()) => tg::send_tagged(&format!("📨 Отправил в «{project}». Напишу, когда Claude закончит."), Kb::None, &tag),
+        Err(e) => tg::send(&format!("Не получилось отправить в «{project}»: {e}"), Kb::None),
+    });
+}
+
+/// Что стоит — для /list.
+fn tg_list() -> String {
+    let now = crate::alarm::local_now();
+    let mut list = with_app(|a| a.cfg.alarms.clone()).unwrap_or_default();
+    if list.is_empty() {
+        return "Пока ничего. Котик свободен.".into();
+    }
+    list.sort_by_key(|x| x.at);
+    let lines: Vec<String> = list.iter().map(|x| format!("• {} — {}", x.label, x.when(now))).collect();
+    format!("Скоро:\n{}", lines.join("\n"))
+}
+
+/// Для страницы: (токен есть, чат, чьё имя, писать ли, только когда нет).
+/// Для страницы: (токен есть, чат, чьё имя, переключатели — см. `tg_set`).
+pub(crate) fn tg_state() -> Option<(bool, i64, String, [bool; 6])> {
+    with_app(|a| {
+        let c = &a.cfg;
+        (!c.tg_token.is_empty(), c.tg_chat, c.tg_name.clone(), [c.tg_on, c.tg_done, c.tg_need, c.tg_pc, c.tg_reply, c.tg_away])
+    })
+}
+
+/// Вставили токен (пустой — отключить Telegram).
+pub(crate) fn tg_connect(token: &str) {
+    with_app(|a| {
+        a.cfg.tg_token = token.to_string();
+        a.cfg.tg_chat = 0;
+        a.cfg.tg_name.clear();
+        a.cfg.tg_on = true;
+        a.cfg.save();
+        a.tg_ring = None;
+    });
+    crate::telegram::connect(token, 0);
+    crate::mood::note(if token.is_empty() { "telegram: отключён" } else { "telegram: новый токен" });
+}
+
+/// Переключатель: 0 — будильник, 1 — Claude закончил, 2 — Claude ждёт, 3 — важное о ПК,
+/// 4 — ответы в терминал, 5 — только когда тебя нет.
+pub(crate) fn tg_set(i: usize, v: bool) {
+    with_app(|a| {
+        let c = &mut a.cfg;
+        *[&mut c.tg_on, &mut c.tg_done, &mut c.tg_need, &mut c.tg_pc, &mut c.tg_reply, &mut c.tg_away][i.min(5)] = v;
+        a.cfg.save();
+    });
+}
+
+/// «Проверить»: сообщение с кнопкой.
+pub(crate) fn tg_test() {
+    crate::telegram::send("Мяу! Проверка связи с компьютера. Нажми кнопку — котик узнает, что кнопки доходят.", crate::telegram::Kb::Test);
+}
+
+// ---------------------------------------------------------------- Мяу-свитчер
+
+/// Для страницы: включён ли, исключения, сочетание для выделенного.
+pub(crate) fn sw_state() -> Option<(bool, Vec<String>, crate::keys::Combo)> {
+    with_app(|a| {
+        let combo = crate::keys::Combo::parse(&a.cfg.sw_hotkey)
+            .or_else(|| crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY))
+            .expect("сочетание по умолчанию разбирается");
+        (a.cfg.sw_on, a.cfg.sw_skip.clone(), combo)
+    })
+}
+
+pub(crate) fn sw_set_on(on: bool) {
+    with_app(|a| {
+        a.cfg.sw_on = on;
+        a.cfg.save();
+        a.sync_switcher();
+    });
+}
+
+/// Исключить программу или вернуть её.
+pub(crate) fn sw_toggle_skip(exe: &str) {
+    with_app(|a| {
+        let exe = exe.to_lowercase();
+        if a.cfg.sw_skip.contains(&exe) {
+            a.cfg.sw_skip.retain(|s| *s != exe);
+        } else {
+            a.cfg.sw_skip.push(exe);
+        }
+        a.cfg.save();
+        a.sync_switcher();
+    });
+}
+
+/// Новое сочетание для выделенного текста. Занятое другой программой не ставим.
+pub(crate) fn set_switch_hotkey(c: crate::keys::Combo) -> Result<(), String> {
+    with_app(|a| {
+        let mine = crate::keys::Combo::parse(&a.cfg.sw_hotkey) == Some(c) && crate::switcher::hotkey_ok() == Some(true);
+        let ok = mine || unsafe {
+            if RegisterHotKey(a.hwnd, HOTKEY_PROBE, c.mods | MOD_NOREPEAT, c.vk) != 0 {
+                UnregisterHotKey(a.hwnd, HOTKEY_PROBE);
+                true
+            } else {
+                false
+            }
+        };
+        if !ok {
+            return Err(format!("{} уже занято другой программой — выбери другое", c.text()));
+        }
+        a.cfg.sw_hotkey = c.code();
+        a.cfg.save();
+        a.sync_switcher();
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("Котик не запущен".into()))
+}
+
+/// Сколько котик убрал за всё время (для страницы «Лоток»).
+pub(crate) fn litter_total() -> Option<u64> {
+    with_app(|a| a.cfg.litter_total)
+}
+
+/// Попросить котика снять показания, не дожидаясь таймера.
+pub(crate) fn sensors_now() {
+    let main = MAIN.load(Ordering::Relaxed) as HWND;
+    if !main.is_null() {
+        unsafe { PostMessageW(main, WM_APP_SENSORS, 0, 0) };
+    }
+}
+
+/// Для страницы «Котик»: настройки и погода сейчас.
+#[derive(Clone, Default)]
+pub struct CatState {
+    pub city: Option<crate::config::City>,
+    pub weather: Option<crate::weather::Weather>,
+    pub birthday: Option<(u8, u8)>,
+    pub born: u32,
+    pub chatty: u8,
+}
+
+pub fn cat_state() -> Option<CatState> {
+    with_app(|a| CatState {
+        city: a.cfg.city.clone(),
+        weather: a.weather.latest(),
+        birthday: a.cfg.birthday,
+        born: a.cfg.born,
+        chatty: a.cfg.chatty,
+    })
+}
+
+/// Меняет настройки котика со страницы «Котик» и сохраняет их.
+pub(crate) fn change_cat(f: impl FnOnce(&mut Config)) {
+    with_app(|a| {
+        f(&mut a.cfg);
+        a.cfg.save();
+        a.mood.chatty = a.cfg.chatty;
+        a.mood.set_birthday(a.cfg.birthday, Instant::now());
+        a.weather.tick(a.cfg.city.as_ref(), true);
+    });
+}
+
+/// Настройки Котоглаза и удалось ли занять его горячую клавишу.
+pub(crate) fn overlay_state() -> Option<(crate::config::Overlay, bool)> {
+    with_app(|a| (a.cfg.overlay.clone(), a.hotkey_ok))
+}
+
+/// Меняет настройки Котоглаза, сохраняет их и сразу перерисовывает плашку.
+pub(crate) fn change_overlay(f: impl FnOnce(&mut crate::config::Overlay)) {
+    with_app(|a| {
+        f(&mut a.cfg.overlay);
+        a.cfg.save();
+        a.try_hotkey();
+    });
+    home::eye_changed();
+    sensors_now();
+}
+
+unsafe fn register(class: &str, hinst: HINSTANCE) {
+    let name = wide(class);
+    let wc = WNDCLASSW {
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: null_mut(),
+        hCursor: LoadCursorW(null_mut(), IDC_HAND),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: name.as_ptr(),
+    };
+    RegisterClassW(&wc);
+}
+
+/// `claudecat.exe home ears` или `home cat` — открыть сразу нужную страницу.
+fn page_arg() -> String {
+    std::env::args().nth(2).unwrap_or_default()
+}
+
+fn page_code(p: &str) -> usize {
+    match p {
+        "ears" => 1,
+        "cat" => 2,
+        "fleas" => 3,
+        "litter" => 4,
+        "alarm" => 5,
+        "tg" | "telegram" => 6,
+        "switch" => 7,
+        "modes" => 8,
+        _ => 0,
+    }
+}
+
+pub fn run(demo: bool) {
+    run_with(demo, false);
+}
+
+/// `open_home` — сразу открыть «Кошкин дом» (если котик уже запущен, попросить его).
+pub fn run_with(demo: bool, open_home: bool) {
+    // До создания потоков: чистим служебные переменные Claude Code.
+    crate::win::scrub_claude_env();
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Тестовый котик со своей папкой настроек не мешает настоящему.
+        let test = std::env::var_os("CLAUDECAT_DATA_DIR").is_some();
+        let mutex_name = wide(if test { "Local\\ClaudeCat.Widget.Test" } else { "Local\\ClaudeCat.Widget" });
+        let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if demo || open_home {
+                let h = hook::find_widget();
+                if !h.is_null() {
+                    let msg = if demo {
+                        r#"{"e":"__demo"}"#
+                    } else {
+                        &format!(r#"{{"e":"__home","p":"{}"}}"#, page_arg())
+                    };
+                    hook::send(h, msg);
+                }
+            }
+            return;
+        }
+        let hinst = GetModuleHandleW(null());
+        register(WIDGET_CLASS, hinst);
+        register(BUBBLE_CLASS, hinst);
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+        let (wc, bc, title) = (wide(WIDGET_CLASS), wide(BUBBLE_CLASS), wide("Nortex Cat"));
+        let hwnd = CreateWindowExW(
+            ex, wc.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let bubble = CreateWindowExW(
+            ex, bc.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 1, 1, hwnd, null_mut(), hinst, null(),
+        );
+        MAIN.store(hwnd as *mut c_void, Ordering::Relaxed);
+        let tb = wide("TaskbarCreated");
+        TASKBAR_MSG.store(RegisterWindowMessageW(tb.as_ptr()), Ordering::Relaxed);
+
+        let mut cfg = Config::load();
+        // день, когда котик поселился у тебя, — его день рождения
+        if cfg.born == 0 {
+            cfg.born = Clock::now().date();
+            cfg.save();
+        }
+        let (birthday, cat_born) = (cfg.birthday, cfg.born);
+        let chatty = cfg.chatty;
+        let mut state = State::new();
+        state.notify_min_secs = cfg.notify_min_secs;
+        let now = Instant::now();
+        let app = App {
+            hwnd,
+            bubble_hwnd: bubble,
+            state,
+            cfg,
+            layout: None,
+            grow: 0,
+            fit_w: (String::new(), 0, 0),
+            tg_ring: None,
+            visible: false,
+            light: false,
+            fonts: None,
+            cache: TextCache::default(),
+            anim: Anim::Sleep,
+            anim_since: now,
+            tick: 0,
+            interval: 0,
+            surface: None,
+            last_hash: 0,
+            last_house: now - Duration::from_secs(5),
+            last_top: now,
+            top_again: 0,
+            drag: None,
+            bubble: None,
+            bubble_surface: None,
+            demo: demo.then_some(now),
+            trimmed: false,
+            covered: 0,
+            hidden_since: now,
+            pid: std::process::id(),
+            sprites: None,
+            sensors: None,
+            watcher: crate::watch::Watcher::new(),
+            weather: crate::weather::Service::default(),
+            hotkey: String::new(),
+            hotkey_ok: false,
+            rec: None,
+            voice: VoicePhase::Idle,
+            voice_key: None,
+            voice_want: None,
+            voice_capture: false,
+            mood: Mood::new(chatty, now),
+            menu_pending: false,
+            sense_tick: 0,
+            bubble_claude: true,
+        };
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        with_app(|a| {
+            a.mood.birthday = birthday;
+            a.mood.cat_born = cat_born;
+            a.try_hotkey();
+            a.set_interval(125);
+            a.on_frame();
+        });
+        SetTimer(hwnd, T_SENSORS, 1000, None);
+        crate::fleas::start();
+        crate::litter::start();
+        with_app(|a| crate::telegram::start(hwnd as usize, WM_APP_TG, &a.cfg.tg_token, a.cfg.tg_chat));
+        with_app(|a| a.sync_switcher());
+        crate::switcher::start(hwnd as usize, WM_APP_SWITCH);
+        sensors_now();
+        if open_home {
+            PostMessageW(hwnd, WM_APP_HOME, page_code(&page_arg()), 0);
+        }
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if !hook.is_null() {
+            UnhookWinEvent(hook);
+        }
+        APP.with(|a| a.borrow_mut().take());
+        CloseHandle(mutex);
+    }
+}

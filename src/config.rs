@@ -1,0 +1,454 @@
+//! Настройки в %APPDATA%\ClaudeCat\config.json.
+//! Для тестов папку можно подменить переменной CLAUDECAT_DATA_DIR.
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+/// Проект, терминал которого открывается из меню двойного клика.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    pub name: String,
+    pub path: String,
+}
+
+impl Project {
+    /// Имя проекта — имя папки: «D:\Projects\Cat Game» → «Cat Game».
+    pub fn from_path(path: &str) -> Project {
+        let path = path.trim().trim_end_matches(['\\', '/']);
+        let name = path.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).unwrap_or(path);
+        Project { name: name.to_string(), path: path.to_string() }
+    }
+}
+
+pub struct Config {
+    /// Сдвиг влево от области трея, в логических пикселях (перетаскивание мышью).
+    pub offset: i32,
+    /// Ширина плашки в логических пикселях.
+    pub width: i32,
+    /// Звук и всплывающее окошко, когда Claude закончил или ждёт тебя.
+    pub notify: bool,
+    /// Сообщать о завершении, только если работа длилась хотя бы столько секунд.
+    pub notify_min_secs: u64,
+    /// Папка, в которой открывается Claude по двойному клику (пусто = домашняя).
+    pub start_dir: String,
+    /// Команда, которая запускается в cmd по двойному клику.
+    pub command: String,
+    /// Сохранённые проекты для меню двойного клика.
+    pub projects: Vec<Project>,
+    /// Котоглаз — плашка с цифрами поверх всех окон.
+    pub overlay: Overlay,
+    /// Болтливость котика: 0 — молчун, 1 — иногда, 2 — болтун.
+    pub chatty: u8,
+    /// Город для погоды. Нет города — котик за погодой в интернет не ходит.
+    pub city: Option<City>,
+    /// Твой день рождения: (день, месяц).
+    pub birthday: Option<(u8, u8)>,
+    /// Когда котик поселился у тебя (ГГГГММДД) — его день рождения.
+    pub born: u32,
+    /// Лоток: сколько убрано за всё время (байты) и когда котик последний раз жаловался (секунды Unix).
+    pub litter_total: u64,
+    pub litter_nag: u64,
+    /// Будильник: таймеры, будильники, напоминания — и звенеть ли со звуком.
+    pub alarms: Vec<crate::alarm::Item>,
+    pub alarm_sound: bool,
+    /// Голосовой ввод (Ctrl+Alt+Пробел). Включается на странице «Будильник».
+    pub voice_on: bool,
+    /// Клавиша голоса: «Ctrl+Alt+Space».
+    pub voice_hotkey: String,
+    /// Telegram: токен своего бота (в файле — зашифрован DPAPI), чат после /start
+    /// (0 — ещё не написали), чьё имя, писать ли про звонки, только когда тебя нет.
+    pub tg_token: String,
+    pub tg_chat: i64,
+    pub tg_name: String,
+    pub tg_on: bool,
+    pub tg_away: bool,
+    /// О чём ещё писать: Claude закончил, Claude ждёт тебя, важное о компьютере;
+    /// печатать ли ответы из Telegram в терминал Claude.
+    pub tg_done: bool,
+    pub tg_need: bool,
+    pub tg_pc: bool,
+    pub tg_reply: bool,
+    /// Мяу-свитчер: включён ли, программы-исключения (имя exe), сочетание для выделенного.
+    pub sw_on: bool,
+    pub sw_skip: Vec<String>,
+    pub sw_hotkey: String,
+    /// Режимы: «Работа», «Игры», «Стрим» и свои.
+    pub modes: Vec<crate::modes::Mode>,
+    /// Котик мяукает сам (Claude закончил, ждёт, ошибка, важное о ПК) вместо сигналов Windows.
+    pub cat_voice: bool,
+}
+
+/// Город из поиска Open-Meteo.
+#[derive(Clone, Debug, PartialEq)]
+pub struct City {
+    /// «Киев»
+    pub name: String,
+    /// «Киев, Украина»
+    pub full: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// Что умеет показывать Котоглаз (ключ, название в настройках).
+pub const OVERLAY_ITEMS: &[(&str, &str)] = &[
+    ("cpu", "Процессор"),
+    ("ram", "Память"),
+    ("gpu", "Видеокарта"),
+    ("gputemp", "Температура видеокарты"),
+    ("temp", "Температура ноутбука"),
+    ("net", "Сеть"),
+    ("disk", "Диск"),
+    ("battery", "Батарея"),
+    ("clock", "Часы"),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overlay {
+    pub on: bool,
+    /// Угол экрана: 0 — слева сверху, 1 — справа сверху, 2 — слева снизу, 3 — справа снизу.
+    pub corner: u8,
+    /// Отступ от края экрана, логические пиксели.
+    pub dx: i32,
+    pub dy: i32,
+    /// Ключи из OVERLAY_ITEMS по порядку.
+    pub items: Vec<String>,
+    /// В строку, а не столбиком.
+    pub row: bool,
+    /// Крупный шрифт.
+    pub big: bool,
+    /// Горячая клавиша «включить/выключить».
+    pub hotkey: String,
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Overlay {
+            on: false,
+            corner: 1,
+            dx: 16,
+            dy: 16,
+            items: ["cpu", "ram", "gpu", "gputemp", "net"].iter().map(|s| s.to_string()).collect(),
+            row: false,
+            big: false,
+            hotkey: "Ctrl+Alt+K".into(),
+        }
+    }
+}
+
+impl Overlay {
+    fn from_value(v: &Value) -> Overlay {
+        let d = Overlay::default();
+        if !v.is_object() {
+            return d;
+        }
+        let items = v["items"].as_array().map(|a| {
+            // только известные ключи, в порядке списка настроек
+            OVERLAY_ITEMS
+                .iter()
+                .filter(|(k, _)| a.iter().any(|x| x.as_str() == Some(k)))
+                .map(|(k, _)| k.to_string())
+                .collect()
+        });
+        Overlay {
+            on: v["on"].as_bool().unwrap_or(d.on),
+            corner: v["corner"].as_u64().map_or(d.corner, |c| c.min(3) as u8),
+            dx: v["dx"].as_i64().map_or(d.dx, |x| x.clamp(0, 2000) as i32),
+            dy: v["dy"].as_i64().map_or(d.dy, |x| x.clamp(0, 2000) as i32),
+            items: items.unwrap_or(d.items),
+            row: v["row"].as_bool().unwrap_or(d.row),
+            big: v["big"].as_bool().unwrap_or(d.big),
+            hotkey: v["hotkey"].as_str().map_or(d.hotkey, str::to_string),
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "on": self.on,
+            "corner": self.corner,
+            "dx": self.dx,
+            "dy": self.dy,
+            "items": self.items,
+            "row": self.row,
+            "big": self.big,
+            "hotkey": self.hotkey,
+        })
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.items.iter().any(|k| k == key)
+    }
+
+    /// Включает или выключает пункт, сохраняя порядок списка настроек.
+    pub fn toggle_item(&mut self, key: &str) {
+        let on = !self.has(key);
+        self.items = OVERLAY_ITEMS
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| if *k == key { on } else { self.has(k) })
+            .map(str::to_string)
+            .collect();
+    }
+}
+
+pub const DEFAULT_VOICE_KEY: &str = "Ctrl+Alt+Space";
+/// Мяу-свитчер: перевести выделенный текст в другую раскладку.
+pub const DEFAULT_SWITCH_KEY: &str = "Ctrl+Alt+X";
+
+/// «Ctrl+Alt+K» → (модификаторы MOD_*, код клавиши). Буквы, цифры, F1–F24, Space.
+pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+    let mut mods = 0u32;
+    let mut key = None;
+    for part in s.split('+').map(|p| p.trim().to_ascii_uppercase()) {
+        match part.as_str() {
+            "ALT" => mods |= 0x1,
+            "CTRL" | "CONTROL" => mods |= 0x2,
+            "SHIFT" => mods |= 0x4,
+            "WIN" => mods |= 0x8,
+            "SPACE" => key = Some(0x20),
+            p if p.len() == 1 && p.chars().all(|c| c.is_ascii_alphanumeric()) => key = Some(p.as_bytes()[0] as u32),
+            p if p.starts_with('F') && p[1..].parse::<u32>().is_ok_and(|n| (1..=24).contains(&n)) => {
+                key = Some(0x70 + p[1..].parse::<u32>().unwrap() - 1)
+            }
+            _ => return None,
+        }
+    }
+    if mods == 0 {
+        return None;
+    }
+    key.map(|k| (mods, k))
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("CLAUDECAT_DATA_DIR") {
+        return PathBuf::from(d);
+    }
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("ClaudeCat")
+}
+
+impl Config {
+    pub fn load() -> Config {
+        let v: Value = std::fs::read(data_dir().join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
+        Config::from_value(&v)
+    }
+
+    pub fn from_value(v: &Value) -> Config {
+        let i = |k: &str, d: i64| v[k].as_i64().unwrap_or(d);
+        let s = |k: &str, d: &str| v[k].as_str().unwrap_or(d).to_string();
+        Config {
+            offset: i("offset", 0).clamp(0, 4000) as i32,
+            width: i("width", 190).clamp(60, 600) as i32,
+            notify: v["notify"].as_bool().unwrap_or(true),
+            notify_min_secs: i("notify_min_secs", 10).max(0) as u64,
+            start_dir: s("start_dir", ""),
+            command: s("command", "claude"),
+            projects: v["projects"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|p| {
+                            let path = p["path"].as_str()?.trim();
+                            if path.is_empty() {
+                                return None;
+                            }
+                            let mut pr = Project::from_path(path);
+                            if let Some(n) = p["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+                                pr.name = n.to_string();
+                            }
+                            Some(pr)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            overlay: Overlay::from_value(&v["overlay"]),
+            chatty: i("chatty", 1).clamp(0, 2) as u8,
+            city: (|| {
+                let c = &v["city"];
+                Some(City {
+                    name: c["name"].as_str()?.to_string(),
+                    full: c["full"].as_str().unwrap_or("").to_string(),
+                    lat: c["lat"].as_f64()?,
+                    lon: c["lon"].as_f64()?,
+                })
+            })(),
+            birthday: (|| {
+                let b = v["birthday"].as_array()?;
+                let (d, m) = (b.first()?.as_u64()?, b.get(1)?.as_u64()?);
+                ((1..=31).contains(&d) && (1..=12).contains(&m)).then_some((d as u8, m as u8))
+            })(),
+            born: i("born", 0).clamp(0, 99991231) as u32,
+            litter_total: v["litter_total"].as_u64().unwrap_or(0),
+            litter_nag: v["litter_nag"].as_u64().unwrap_or(0),
+            alarms: v["alarms"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| {
+                            Some(crate::alarm::Item {
+                                id: x["id"].as_u64()?,
+                                kind: crate::alarm::Kind::from_code(x["kind"].as_str()?)?,
+                                label: x["label"].as_str().unwrap_or("").to_string(),
+                                at: x["at"].as_i64()?,
+                                every: x["every"].as_i64().unwrap_or(0).max(0),
+                                span: x["span"].as_i64().unwrap_or(0).max(0),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            alarm_sound: v["alarm_sound"].as_bool().unwrap_or(true),
+            voice_on: v["voice_on"].as_bool().unwrap_or(false),
+            voice_hotkey: v["voice_hotkey"]
+                .as_str()
+                .and_then(crate::keys::Combo::parse)
+                .map_or_else(|| DEFAULT_VOICE_KEY.to_string(), |c| c.code()),
+            tg_token: crate::telegram::unprotect(v["tg_token"].as_str().unwrap_or("")),
+            tg_chat: v["tg_chat"].as_i64().unwrap_or(0),
+            tg_name: v["tg_name"].as_str().unwrap_or("").to_string(),
+            tg_on: v["tg_on"].as_bool().unwrap_or(true),
+            tg_away: v["tg_away"].as_bool().unwrap_or(false),
+            tg_done: v["tg_done"].as_bool().unwrap_or(true),
+            tg_need: v["tg_need"].as_bool().unwrap_or(true),
+            tg_pc: v["tg_pc"].as_bool().unwrap_or(true),
+            tg_reply: v["tg_reply"].as_bool().unwrap_or(true),
+            sw_on: v["sw_on"].as_bool().unwrap_or(true),
+            sw_skip: v["sw_skip"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            sw_hotkey: v["sw_hotkey"]
+                .as_str()
+                .and_then(crate::keys::Combo::parse)
+                .map_or_else(|| DEFAULT_SWITCH_KEY.to_string(), |c| c.code()),
+            cat_voice: v["cat_voice"].as_bool().unwrap_or(true),
+            modes: match v["modes"].as_array() {
+                Some(a) => a.iter().filter_map(crate::modes::Mode::from_value).collect(),
+                None => crate::modes::Mode::presets(),
+            },
+        }
+    }
+
+    /// Добавляет проект, если этой папки ещё нет в списке. Возвращает true, если добавил.
+    pub fn add_project(&mut self, path: &str) -> bool {
+        let p = Project::from_path(path);
+        if p.path.is_empty() || self.projects.iter().any(|q| q.path.eq_ignore_ascii_case(&p.path)) {
+            return false;
+        }
+        self.projects.push(p);
+        true
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({
+            "offset": self.offset,
+            "width": self.width,
+            "notify": self.notify,
+            "notify_min_secs": self.notify_min_secs,
+            "start_dir": self.start_dir,
+            "command": self.command,
+            "projects": self.projects.iter().map(|p| json!({"name": p.name, "path": p.path})).collect::<Vec<_>>(),
+            "overlay": self.overlay.to_value(),
+            "chatty": self.chatty,
+            "city": self.city.as_ref().map(|c| json!({"name": c.name, "full": c.full, "lat": c.lat, "lon": c.lon})),
+            "birthday": self.birthday.map(|(d, m)| json!([d, m])),
+            "born": self.born,
+            "litter_total": self.litter_total,
+            "litter_nag": self.litter_nag,
+            "alarms": self.alarms.iter().map(|a| json!({
+                "id": a.id, "kind": a.kind.code(), "label": a.label, "at": a.at, "every": a.every, "span": a.span,
+            })).collect::<Vec<_>>(),
+            "alarm_sound": self.alarm_sound,
+            "voice_on": self.voice_on,
+            "voice_hotkey": self.voice_hotkey,
+            "tg_token": crate::telegram::protect(&self.tg_token),
+            "tg_chat": self.tg_chat,
+            "tg_name": self.tg_name,
+            "tg_on": self.tg_on,
+            "tg_away": self.tg_away,
+            "tg_done": self.tg_done,
+            "tg_need": self.tg_need,
+            "tg_pc": self.tg_pc,
+            "tg_reply": self.tg_reply,
+            "sw_on": self.sw_on,
+            "sw_skip": self.sw_skip,
+            "sw_hotkey": self.sw_hotkey,
+            "modes": self.modes.iter().map(|m| m.to_value()).collect::<Vec<_>>(),
+            "cat_voice": self.cat_voice,
+        })
+    }
+
+    pub fn save(&self) {
+        let v = self.to_value();
+        let dir = data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(text) = serde_json::to_string_pretty(&v) {
+            let _ = std::fs::write(dir.join("config.json"), text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_hotkey, Config, Overlay, Project};
+    use serde_json::json;
+
+    #[test]
+    fn project_name_from_folder() {
+        assert_eq!(Project::from_path(r"D:\Projects\Cat Game").name, "Cat Game");
+        assert_eq!(Project::from_path(r"D:\Projects\Cat Game\").path, r"D:\Projects\Cat Game");
+        assert_eq!(Project::from_path(r"D:\").name, "D:");
+    }
+
+    #[test]
+    fn projects_roundtrip() {
+        let mut c = Config::from_value(&json!({"projects": [
+            {"name": "Игра", "path": r"D:\Projects\Cat Game"},
+            {"path": r"C:\Work\Site"},
+            {"name": "пусто", "path": ""},
+        ]}));
+        assert_eq!(c.projects.len(), 2);
+        assert_eq!(c.projects[0].name, "Игра");
+        assert_eq!(c.projects[1].name, "Site");
+        assert!(!c.add_project(r"d:\projects\cat game\"), "дубликат");
+        assert!(c.add_project(r"E:\New"));
+        let again = Config::from_value(&c.to_value());
+        assert_eq!(again.projects, c.projects);
+        assert!(Config::from_value(&json!({})).projects.is_empty());
+    }
+
+    #[test]
+    fn city_and_birthdays_roundtrip() {
+        let mut c = Config::from_value(&json!({}));
+        assert!(c.city.is_none() && c.birthday.is_none() && c.born == 0);
+        c.city = Some(super::City { name: "Киев".into(), full: "Киев, Украина".into(), lat: 50.45, lon: 30.52 });
+        c.birthday = Some((14, 3));
+        c.born = 20261126;
+        let again = Config::from_value(&c.to_value());
+        assert_eq!((again.city, again.birthday, again.born), (c.city, c.birthday, c.born));
+        assert!(Config::from_value(&json!({"birthday": [32, 1]})).birthday.is_none());
+    }
+
+    #[test]
+    fn hotkeys() {
+        assert_eq!(parse_hotkey("Ctrl+Alt+K"), Some((0x3, b'K' as u32)));
+        assert_eq!(parse_hotkey("Win+Shift+F2"), Some((0xC, 0x71)));
+        assert_eq!(parse_hotkey("K"), None);
+        assert_eq!(parse_hotkey("Alt+Foo"), None);
+    }
+
+    #[test]
+    fn overlay_roundtrip() {
+        let mut c = Config::from_value(&json!({}));
+        assert_eq!(c.overlay, Overlay::default());
+        c.overlay.on = true;
+        c.overlay.corner = 2;
+        c.overlay.toggle_item("clock");
+        c.overlay.toggle_item("cpu");
+        let again = Config::from_value(&c.to_value());
+        assert_eq!(again.overlay, c.overlay);
+        assert_eq!(again.overlay.items, vec!["ram", "gpu", "gputemp", "net", "clock"]);
+        let bad = Config::from_value(&json!({"overlay": {"corner": 9, "items": ["clock", "nope", "cpu"]}}));
+        assert_eq!(bad.overlay.corner, 3);
+        assert_eq!(bad.overlay.items, vec!["cpu", "clock"]);
+    }
+}

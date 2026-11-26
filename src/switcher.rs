@@ -1,0 +1,1100 @@
+//! Мяу-свитчер: котик замечает текст в неправильной раскладке
+//! («ghbdtn» вместо «привет»), у курсора появляется лапка с «Tab».
+//! Tab, пока видна лапка, стирает неправильные слова, печатает правильные
+//! и переключает раскладку. В остальное время Tab работает как обычно.
+//! Выделенный текст переводится в другую раскладку своим сочетанием клавиш.
+//!
+//! Как узнаём: каждое законченное слово проверяем словарями проверки
+//! орфографии Windows. В своей раскладке не слово, а в другой — слово:
+//! значит, раскладка не та.
+//!
+//! Что помним: только нажатия в текущем поле — в памяти, до клика мышью,
+//! Enter, стрелок или смены окна. Ничего не пишем на диск и не отправляем.
+//! В полях паролей, играх и программах-исключениях лапка не появляется.
+//!
+//! Всё живёт в своём потоке: перехват клавиатуры не должен ждать котика,
+//! пока тот рисует или считает.
+
+use crate::canvas::Canvas;
+use crate::scene::px;
+use crate::text::{font_face, render};
+use crate::win::{ensure_surface, wide, Surface};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// ---------------------------------------------------------------- раскладки
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    En,
+    Ru,
+}
+
+impl Lang {
+    pub fn other(self) -> Lang {
+        match self {
+            Lang::En => Lang::Ru,
+            Lang::Ru => Lang::En,
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Lang::En => "en-US",
+            Lang::Ru => "ru-RU",
+        }
+    }
+
+    fn primary(self) -> usize {
+        match self {
+            Lang::En => 0x09,
+            Lang::Ru => 0x19,
+        }
+    }
+
+    fn from_hkl(hkl: usize) -> Option<Lang> {
+        match hkl & 0x3FF {
+            0x09 => Some(Lang::En),
+            0x19 => Some(Lang::Ru),
+            _ => None,
+        }
+    }
+}
+
+/// Клавиша → (английская, английская с Shift, русская, русская с Shift).
+/// Стандартные раскладки «США» и «Русская» (ЙЦУКЕН).
+const KEYS: &[(u8, char, char, char, char)] = &[
+    (b'Q', 'q', 'Q', 'й', 'Й'),
+    (b'W', 'w', 'W', 'ц', 'Ц'),
+    (b'E', 'e', 'E', 'у', 'У'),
+    (b'R', 'r', 'R', 'к', 'К'),
+    (b'T', 't', 'T', 'е', 'Е'),
+    (b'Y', 'y', 'Y', 'н', 'Н'),
+    (b'U', 'u', 'U', 'г', 'Г'),
+    (b'I', 'i', 'I', 'ш', 'Ш'),
+    (b'O', 'o', 'O', 'щ', 'Щ'),
+    (b'P', 'p', 'P', 'з', 'З'),
+    (b'A', 'a', 'A', 'ф', 'Ф'),
+    (b'S', 's', 'S', 'ы', 'Ы'),
+    (b'D', 'd', 'D', 'в', 'В'),
+    (b'F', 'f', 'F', 'а', 'А'),
+    (b'G', 'g', 'G', 'п', 'П'),
+    (b'H', 'h', 'H', 'р', 'Р'),
+    (b'J', 'j', 'J', 'о', 'О'),
+    (b'K', 'k', 'K', 'л', 'Л'),
+    (b'L', 'l', 'L', 'д', 'Д'),
+    (b'Z', 'z', 'Z', 'я', 'Я'),
+    (b'X', 'x', 'X', 'ч', 'Ч'),
+    (b'C', 'c', 'C', 'с', 'С'),
+    (b'V', 'v', 'V', 'м', 'М'),
+    (b'B', 'b', 'B', 'и', 'И'),
+    (b'N', 'n', 'N', 'т', 'Т'),
+    (b'M', 'm', 'M', 'ь', 'Ь'),
+    (0xBA, ';', ':', 'ж', 'Ж'),
+    (0xDE, '\'', '"', 'э', 'Э'),
+    (0xDB, '[', '{', 'х', 'Х'),
+    (0xDD, ']', '}', 'ъ', 'Ъ'),
+    (0xBC, ',', '<', 'б', 'Б'),
+    (0xBE, '.', '>', 'ю', 'Ю'),
+    (0xC0, '`', '~', 'ё', 'Ё'),
+    (0xBF, '/', '?', '.', ','),
+    (0xDC, '\\', '|', '\\', '/'),
+    (0xBD, '-', '_', '-', '_'),
+    (0xBB, '=', '+', '=', '+'),
+    (b'1', '1', '!', '1', '!'),
+    (b'2', '2', '@', '2', '"'),
+    (b'3', '3', '#', '3', '№'),
+    (b'4', '4', '$', '4', ';'),
+    (b'5', '5', '%', '5', '%'),
+    (b'6', '6', '^', '6', ':'),
+    (b'7', '7', '&', '7', '?'),
+    (b'8', '8', '*', '8', '*'),
+    (b'9', '9', '(', '9', '('),
+    (b'0', '0', ')', '0', ')'),
+    (b' ', ' ', ' ', ' ', ' '),
+];
+
+/// Что печатает клавиша в раскладке.
+pub fn key_char(vk: u8, shift: bool, lang: Lang) -> Option<char> {
+    let k = KEYS.iter().find(|k| k.0 == vk)?;
+    Some(match (lang, shift) {
+        (Lang::En, false) => k.1,
+        (Lang::En, true) => k.2,
+        (Lang::Ru, false) => k.3,
+        (Lang::Ru, true) => k.4,
+    })
+}
+
+/// Тот же знак, набранный в другой раскладке: «g» → «п».
+pub fn convert_char(c: char, from: Lang) -> char {
+    for k in KEYS {
+        let (lo, hi, to_lo, to_hi) = match from {
+            Lang::En => (k.1, k.2, k.3, k.4),
+            Lang::Ru => (k.3, k.4, k.1, k.2),
+        };
+        if c == lo {
+            return to_lo;
+        }
+        if c == hi {
+            return to_hi;
+        }
+    }
+    c
+}
+
+pub fn convert(s: &str, from: Lang) -> String {
+    s.chars().map(|c| convert_char(c, from)).collect()
+}
+
+/// В какой раскладке набран текст: кириллицы больше латиницы — русская.
+pub fn guess_lang(s: &str) -> Lang {
+    let ru = s.chars().filter(|c| ('а'..='я').contains(&c.to_lowercase().next().unwrap_or(*c)) || *c == 'ё' || *c == 'Ё').count();
+    let en = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    if ru > en {
+        Lang::Ru
+    } else {
+        Lang::En
+    }
+}
+
+/// Слово без знаков по краям («привет,» → «привет»).
+fn trim_word(s: &str) -> &str {
+    s.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// Годится для проверки: буквы (и дефис или апостроф внутри), без цифр.
+fn wordlike(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_alphabetic() || c == '-' || c == '\'') && s.chars().any(|c| c.is_alphabetic())
+}
+
+// ---------------------------------------------------------------- словари Windows
+
+type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+type IsSupported = unsafe extern "system" fn(*mut c_void, *const u16, *mut i32) -> i32;
+type CreateChecker = unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32;
+type Check = unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32;
+type Next = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+
+unsafe fn method<T: Copy>(obj: *mut c_void, slot: usize) -> T {
+    let vtbl = *(obj as *const *const usize);
+    std::mem::transmute_copy(&*vtbl.add(slot))
+}
+
+unsafe fn release(obj: *mut c_void) {
+    if !obj.is_null() {
+        method::<Release>(obj, 2)(obj);
+    }
+}
+
+/// Проверка орфографии Windows (ISpellChecker), русский и английский.
+struct Speller {
+    ru: *mut c_void,
+    en: *mut c_void,
+    used: Instant,
+}
+
+const CLSID_SPELL_FACTORY: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x7AB36653_1796_484B_BDFA_E74F1DB7C1DC);
+const IID_SPELL_FACTORY: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x8E018A9D_2415_4677_BF08_794EA61F94BB);
+
+impl Speller {
+    fn new() -> Option<Speller> {
+        use windows_sys::Win32::System::Com::*;
+        unsafe {
+            let mut f: *mut c_void = null_mut();
+            if CoCreateInstance(&CLSID_SPELL_FACTORY, null_mut(), CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, &IID_SPELL_FACTORY, &mut f) < 0 || f.is_null() {
+                return None;
+            }
+            let make = |lang: Lang| -> *mut c_void {
+                let tag = wide(lang.tag());
+                let mut ok = 0i32;
+                if method::<IsSupported>(f, 4)(f, tag.as_ptr(), &mut ok) < 0 || ok == 0 {
+                    return null_mut();
+                }
+                let mut c: *mut c_void = null_mut();
+                if method::<CreateChecker>(f, 5)(f, tag.as_ptr(), &mut c) < 0 {
+                    return null_mut();
+                }
+                c
+            };
+            let (ru, en) = (make(Lang::Ru), make(Lang::En));
+            release(f);
+            if ru.is_null() || en.is_null() {
+                release(ru);
+                release(en);
+                return None;
+            }
+            Some(Speller { ru, en, used: Instant::now() })
+        }
+    }
+
+    /// Слово правильное в этом языке.
+    fn ok(&mut self, lang: Lang, word: &str) -> bool {
+        self.used = Instant::now();
+        let c = match lang {
+            Lang::Ru => self.ru,
+            Lang::En => self.en,
+        };
+        let w = wide(word);
+        unsafe {
+            let mut errs: *mut c_void = null_mut();
+            if method::<Check>(c, 4)(c, w.as_ptr(), &mut errs) < 0 || errs.is_null() {
+                return false;
+            }
+            let mut e: *mut c_void = null_mut();
+            let hr = method::<Next>(errs, 3)(errs, &mut e);
+            release(e);
+            release(errs);
+            hr == 1 // S_FALSE — ошибок нет
+        }
+    }
+}
+
+impl Drop for Speller {
+    fn drop(&mut self) {
+        unsafe {
+            release(self.ru);
+            release(self.en);
+        }
+    }
+}
+
+/// Есть ли словари (для страницы). Проверяется один раз.
+pub fn dictionaries() -> Option<bool> {
+    match DICTS.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+static DICTS: AtomicU32 = AtomicU32::new(0);
+
+// ---------------------------------------------------------------- оценка слова
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    /// Слово в своей раскладке — всё хорошо.
+    Right,
+    /// В своей раскладке не слово, а в другой — слово.
+    Wrong(Lang),
+    /// Одна буква: не решает, но и не мешает.
+    Short,
+    /// Непонятно (имя, код, опечатка).
+    Unknown,
+}
+
+/// Слово, набранное в `lang`. `ok(язык, слово)` — проверка словарём.
+pub fn judge(typed: &str, lang: Lang, mut ok: impl FnMut(Lang, &str) -> bool) -> Verdict {
+    let orig = trim_word(typed);
+    let conv_full = convert(typed, lang);
+    let conv = trim_word(&conv_full);
+    if !wordlike(conv) {
+        // в другой раскладке это не похоже на слово (цифры, знаки)
+        return if wordlike(orig) && ok(lang, orig) { Verdict::Right } else { Verdict::Unknown };
+    }
+    if conv.chars().count() < 2 {
+        return Verdict::Short;
+    }
+    if wordlike(orig) && ok(lang, orig) {
+        return Verdict::Right;
+    }
+    if ok(lang.other(), conv) {
+        Verdict::Wrong(lang.other())
+    } else {
+        Verdict::Unknown
+    }
+}
+
+// ---------------------------------------------------------------- снаружи
+
+static ON: AtomicBool = AtomicBool::new(false);
+static PAW: AtomicBool = AtomicBool::new(false);
+static TAB_EATEN: AtomicBool = AtomicBool::new(false);
+static GAME: AtomicBool = AtomicBool::new(false);
+static TEST: AtomicBool = AtomicBool::new(false);
+/// Поток перехвата (только слушает клавиши) и рабочий поток (словари, лапка, исправление).
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+static WORK_THREAD: AtomicU32 = AtomicU32::new(0);
+static MAIN: AtomicUsize = AtomicUsize::new(0);
+static MAIN_MSG: AtomicU32 = AtomicU32::new(0);
+static SKIP: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static HOTKEY: Mutex<Option<crate::keys::Combo>> = Mutex::new(None);
+static HOTKEY_OK: AtomicU32 = AtomicU32::new(0);
+/// Где появлялась лапка: (exe, сколько раз).
+static SEEN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+/// Нажатия в текущем поле.
+static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, run: None, gen: 0 });
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const M_WORD: u32 = WM_APP + 40;
+const M_FIX: u32 = WM_APP + 41;
+const M_CONFIG: u32 = WM_APP + 42;
+const M_HIDE: u32 = WM_APP + 43;
+const T_HIDE: usize = 1;
+const T_IDLE: usize = 2;
+const HOTKEY_ID: i32 = 7;
+/// Лапка висит столько, если не нажать Tab.
+const PAW_FOR: u32 = 8000;
+/// Словари выгружаются, если долго не нужны.
+const SPELLER_IDLE: Duration = Duration::from_secs(180);
+
+/// Что сообщить котику: 1 — лапка появилась, 2 — исправил.
+pub const NOTE_PAW: usize = 1;
+pub const NOTE_FIXED: usize = 2;
+
+/// Запуск при старте котика.
+pub fn start(main: usize, msg: u32) {
+    MAIN.store(main, Ordering::Relaxed);
+    MAIN_MSG.store(msg, Ordering::Relaxed);
+    TEST.store(std::env::var_os("CLAUDECAT_DATA_DIR").is_some(), Ordering::Relaxed);
+    std::thread::spawn(work_main);
+    std::thread::spawn(hook_main);
+}
+
+/// Настройки: включён ли, программы-исключения, сочетание для выделенного.
+pub fn configure(on: bool, skip: &[String], hotkey: Option<crate::keys::Combo>) {
+    ON.store(on, Ordering::Relaxed);
+    *lock(&SKIP) = skip.iter().map(|s| s.to_lowercase()).collect();
+    *lock(&HOTKEY) = hotkey;
+    post(&HOOK_THREAD, M_CONFIG);
+    post(&WORK_THREAD, M_CONFIG);
+}
+
+/// Идёт игра или видео во весь экран — лапку не показываем.
+pub fn set_game(on: bool) {
+    GAME.store(on, Ordering::Relaxed);
+}
+
+/// Где появлялась лапка (для страницы).
+pub fn seen() -> Vec<(String, u32)> {
+    lock(&SEEN).clone()
+}
+
+/// Удалось ли занять сочетание для выделенного: None — ещё не пробовали.
+pub fn hotkey_ok() -> Option<bool> {
+    match HOTKEY_OK.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+fn post(thread: &AtomicU32, m: u32) {
+    let t = thread.load(Ordering::Relaxed);
+    if t != 0 {
+        unsafe { PostThreadMessageW(t, m, 0, 0) };
+    }
+}
+
+fn note_main(what: usize) {
+    let h = MAIN.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe { PostMessageW(h as HWND, MAIN_MSG.load(Ordering::Relaxed), what, 0) };
+    }
+}
+
+// ---------------------------------------------------------------- нажатия
+
+#[derive(Clone, Copy, Debug)]
+struct Key {
+    vk: u8,
+    shift: bool,
+    lang: Option<Lang>,
+}
+
+impl Key {
+    fn ch(&self) -> char {
+        key_char(self.vk, self.shift, self.lang.unwrap_or(Lang::En)).unwrap_or(' ')
+    }
+}
+
+/// Цепочка слов в неправильной раскладке: откуда, в какую раскладку надо, сколько букв, самое длинное слово.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    start: usize,
+    to: Lang,
+    letters: usize,
+    longest: usize,
+}
+
+struct Buf {
+    keys: Vec<Key>,
+    /// Активное окно (как число — чтобы жить в static).
+    fg: usize,
+    caps: bool,
+    run: Option<Run>,
+    /// Растёт при каждом сбросе: рабочий поток так видит, что его слово устарело.
+    gen: u64,
+}
+
+impl Buf {
+    fn reset(&mut self) {
+        self.keys.clear();
+        self.run = None;
+        self.gen += 1;
+        if PAW.load(Ordering::Relaxed) {
+            post(&WORK_THREAD, M_HIDE);
+        }
+    }
+
+    /// Нажатие (из перехвата — быстро, без словарей).
+    fn key(&mut self, vk: u32) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg as usize != self.fg {
+            self.fg = fg as usize;
+            self.reset();
+        }
+        if vk == VK_CAPITAL as u32 {
+            self.caps = !self.caps;
+            return;
+        }
+        // одни модификаторы ничего не меняют
+        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+            return;
+        }
+        let down = |k: u16| unsafe { GetAsyncKeyState(k as i32) } < 0;
+        if down(VK_CONTROL) || down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN) {
+            self.reset();
+            return;
+        }
+        if vk == VK_BACK as u32 {
+            self.keys.pop();
+            if self.run.is_some_and(|r| r.start > self.keys.len()) {
+                self.run = None;
+            }
+            return;
+        }
+        let vk8 = vk as u8;
+        if vk > 0xFF || key_char(vk8, false, Lang::En).is_none() {
+            // Enter, стрелки, Home, Esc, F-клавиши… — текст закончился или курсор ушёл
+            self.reset();
+            return;
+        }
+        let lang = unsafe {
+            let tid = GetWindowThreadProcessId(fg, null_mut());
+            Lang::from_hkl(GetKeyboardLayout(tid) as usize)
+        };
+        let letter = vk8.is_ascii_uppercase();
+        let shift = down(VK_SHIFT) ^ (letter && self.caps);
+        if self.keys.len() >= 300 {
+            self.keys.drain(..100);
+            self.run = None;
+        }
+        self.keys.push(Key { vk: vk8, shift, lang });
+        if vk8 == b' ' {
+            post(&WORK_THREAD, M_WORD);
+        }
+    }
+
+    /// Последнее законченное слово (перед пробелом в конце): (начало, текст, раскладка).
+    fn last_word(&self) -> Option<(usize, String, Lang)> {
+        let n = self.keys.len();
+        if n < 2 || self.keys[n - 1].vk != b' ' {
+            return None;
+        }
+        let end = n - 1;
+        let start = self.keys[..end].iter().rposition(|k| k.vk == b' ').map_or(0, |i| i + 1);
+        let word = &self.keys[start..end];
+        let lang = word.first()?.lang?;
+        if word.iter().any(|k| k.lang != Some(lang)) {
+            return None;
+        }
+        Some((start, word.iter().map(|k| k.ch()).collect(), lang))
+    }
+}
+
+// ---------------------------------------------------------------- рабочий поток
+
+struct Work {
+    speller: Option<Speller>,
+    paw: HWND,
+    surface: Option<Surface>,
+    hotkey: Option<crate::keys::Combo>,
+}
+
+thread_local! {
+    static WORK: RefCell<Option<Work>> = const { RefCell::new(None) };
+}
+
+fn with_work<R>(f: impl FnOnce(&mut Work) -> R) -> Option<R> {
+    WORK.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+impl Work {
+    /// Слово закончено — проверить словарём (без блокировки нажатий).
+    fn on_word(&mut self) {
+        let (gen, fg, word) = {
+            let b = lock(&BUF);
+            (b.gen, b.fg as HWND, b.last_word())
+        };
+        let Some((start, word, lang)) = word else { return };
+        if self.speller.is_none() {
+            self.speller = Speller::new();
+            DICTS.store(if self.speller.is_some() { 1 } else { 2 }, Ordering::Relaxed);
+        }
+        let Some(sp) = self.speller.as_mut() else { return };
+        let v = judge(&word, lang, |l, w| sp.ok(l, w));
+        let letters = trim_word(&word).chars().count();
+        let run = {
+            let mut b = lock(&BUF);
+            if b.gen != gen {
+                return; // пока проверяли, поле сменилось
+            }
+            match v {
+                Verdict::Wrong(to) => {
+                    let r = match b.run {
+                        Some(r) if r.to == to => r,
+                        _ => Run { start, to, letters: 0, longest: 0 },
+                    };
+                    b.run = Some(Run { letters: r.letters + letters, longest: r.longest.max(letters), ..r });
+                }
+                Verdict::Short => {}
+                Verdict::Right | Verdict::Unknown => b.run = None,
+            }
+            b.run
+        };
+        match run {
+            Some(r) if r.letters >= 4 && r.longest >= 3 => {
+                if may_show(fg) {
+                    self.show(fg);
+                }
+            }
+            None if PAW.load(Ordering::Relaxed) => self.hide(),
+            _ => {}
+        }
+    }
+
+    fn show(&mut self, fg: HWND) {
+        let was = PAW.swap(true, Ordering::Relaxed);
+        if !was {
+            let exe = fg_exe(fg);
+            let mut seen = lock(&SEEN);
+            match seen.iter_mut().find(|s| s.0 == exe) {
+                Some(s) => s.1 += 1,
+                None => seen.push((exe, 1)),
+            }
+            drop(seen);
+            note_main(NOTE_PAW);
+        }
+        self.draw_paw(fg);
+        unsafe { SetTimer(self.paw, T_HIDE, PAW_FOR, None) };
+    }
+
+    fn hide(&mut self) {
+        PAW.store(false, Ordering::Relaxed);
+        unsafe {
+            KillTimer(self.paw, T_HIDE);
+            ShowWindow(self.paw, SW_HIDE);
+        }
+    }
+
+    /// Tab при лапке: стереть неправильные слова, напечатать правильные, сменить раскладку.
+    fn fix(&mut self) {
+        self.hide();
+        let (seg, to, fg) = {
+            let mut b = lock(&BUF);
+            let Some(r) = b.run.take() else { return };
+            let seg: Vec<Key> = b.keys.get(r.start..).map(|s| s.to_vec()).unwrap_or_default();
+            let fg = b.fg as HWND;
+            b.keys.clear();
+            b.gen += 1;
+            (seg, r.to, fg)
+        };
+        if seg.is_empty() {
+            return;
+        }
+        let text = fixed_text(&seg, to);
+        let mut inputs: Vec<INPUT> = Vec::new();
+        for _ in 0..seg.len() {
+            inputs.push(vk_input(VK_BACK, false));
+            inputs.push(vk_input(VK_BACK, true));
+        }
+        push_text(&mut inputs, &text);
+        send(&inputs);
+        switch_layout(fg, to);
+        note_main(NOTE_FIXED);
+    }
+
+    fn draw_paw(&mut self, fg: HWND) {
+        let (x, y, dpi) = caret_pos(fg);
+        let p = |v: i32| px(v, dpi);
+        let (w, h) = (p(64), p(26));
+        let mut c = Canvas::new(w, h, 0);
+        c.round_rect(0, 0, w, h, (h / 2) as f32, 0xEE2B_2420);
+        c.paw(p(14) as f32, (h / 2 + p(1)) as f32, p(15) as f32, 0xFFF0_8A4B);
+        let f = font_face("Segoe UI Variable Text", p(13), 700, false);
+        let m = render("Tab", f, 1000);
+        unsafe { DeleteObject(f as _) };
+        c.mask(&m, p(26), (h - m.h) / 2, 0xFFFF_FFFF);
+        if let Some(s) = ensure_surface(&mut self.surface, w, h) {
+            s.load(&c);
+            s.present(self.paw, x, y, 255);
+        }
+        unsafe { ShowWindow(self.paw, SW_SHOWNOACTIVATE) };
+    }
+
+    /// Выключили — всё забыть; сочетание для выделенного занять или отпустить.
+    fn sync(&mut self) {
+        let on = ON.load(Ordering::Relaxed);
+        if !on {
+            self.hide();
+            self.speller = None;
+            lock(&BUF).reset();
+        }
+        let want = if on { *lock(&HOTKEY) } else { None };
+        if want != self.hotkey {
+            unsafe {
+                if self.hotkey.is_some() {
+                    UnregisterHotKey(null_mut(), HOTKEY_ID);
+                }
+                self.hotkey = None;
+                HOTKEY_OK.store(0, Ordering::Relaxed);
+                if let Some(c) = want {
+                    let ok = RegisterHotKey(null_mut(), HOTKEY_ID, c.mods | MOD_NOREPEAT, c.vk) != 0;
+                    HOTKEY_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+                    if ok {
+                        self.hotkey = Some(c);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Что напечатать вместо неправильного: клавиши из «чужой» раскладки — в нужную.
+fn fixed_text(seg: &[Key], to: Lang) -> String {
+    let from = to.other();
+    seg.iter()
+        .map(|k| match k.lang {
+            Some(l) if l == from => key_char(k.vk, k.shift, to).unwrap_or(' '),
+            _ => k.ch(),
+        })
+        .collect()
+}
+
+/// Здесь можно показывать лапку: не пароль, не игра, не исключение.
+fn may_show(fg: HWND) -> bool {
+    if GAME.load(Ordering::Relaxed) {
+        return false;
+    }
+    let exe = fg_exe(fg);
+    if lock(&SKIP).iter().any(|s| *s == exe) {
+        return false;
+    }
+    !focused_password(fg)
+}
+
+// ---------------------------------------------------------------- ввод
+
+/// Метка своих нажатий: их перехват пропускает.
+const OWN: usize = 0xC1A7_5317;
+
+fn vk_input(vk: u16, up: bool) -> INPUT {
+    let mut i: INPUT = unsafe { std::mem::zeroed() };
+    i.r#type = INPUT_KEYBOARD;
+    i.Anonymous.ki.dwExtraInfo = OWN;
+    i.Anonymous.ki.wVk = vk;
+    i.Anonymous.ki.dwFlags = if up { KEYEVENTF_KEYUP } else { 0 };
+    i
+}
+
+/// Текст «как есть», независимо от раскладки.
+fn push_text(out: &mut Vec<INPUT>, text: &str) {
+    for u in text.encode_utf16() {
+        for up in [false, true] {
+            let mut i: INPUT = unsafe { std::mem::zeroed() };
+            i.r#type = INPUT_KEYBOARD;
+            i.Anonymous.ki.dwExtraInfo = OWN;
+            i.Anonymous.ki.wScan = u;
+            i.Anonymous.ki.dwFlags = KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 };
+            out.push(i);
+        }
+    }
+}
+
+fn send(inputs: &[INPUT]) {
+    if !inputs.is_empty() {
+        unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    }
+}
+
+/// Переключить раскладку окна на нужный язык (если такая раскладка установлена).
+fn switch_layout(fg: HWND, to: Lang) {
+    unsafe {
+        let mut list = [null_mut(); 16];
+        let n = GetKeyboardLayoutList(list.len() as i32, list.as_mut_ptr()).max(0) as usize;
+        if let Some(hkl) = list[..n].iter().find(|h| (**h as usize) & 0x3FF == to.primary()) {
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            let tid = GetWindowThreadProcessId(fg, null_mut());
+            let target = if GetGUIThreadInfo(tid, &mut info) != 0 && !info.hwndFocus.is_null() { info.hwndFocus } else { fg };
+            PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, 0, *hkl as isize);
+        }
+    }
+}
+
+/// Где курсор ввода (экран) и DPI. Нет каретки — рядом с мышью.
+fn caret_pos(fg: HWND) -> (i32, i32, u32) {
+    unsafe {
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(fg).max(96);
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let tid = GetWindowThreadProcessId(fg, null_mut());
+        if GetGUIThreadInfo(tid, &mut info) != 0 && !info.hwndCaret.is_null() {
+            let r = info.rcCaret;
+            let mut pt = POINT { x: r.left, y: r.bottom };
+            ClientToScreen(info.hwndCaret, &mut pt);
+            if pt.x != 0 || pt.y != 0 {
+                return (pt.x, pt.y + px(4, dpi), dpi);
+            }
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        (pt.x + px(14, dpi), pt.y + px(18, dpi), dpi)
+    }
+}
+
+/// Имя exe активного окна (маленькими буквами).
+fn fg_exe(fg: HWND) -> String {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    if pid == std::process::id() {
+        return String::new();
+    }
+    crate::win::process_name(pid).to_lowercase()
+}
+
+const CLSID_CUIAUTOMATION: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0xff48dba4_60ef_4201_aa87_54103eef594e);
+const IID_IUIAUTOMATION: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x30cbe57d_d9d0_452a_ab13_7ac5ac4825ee);
+
+/// Сейчас в фокусе поле пароля: обычное поле Windows со звёздочками или
+/// (браузеры и прочие) по UI Automation.
+fn focused_password(fg: HWND) -> bool {
+    use windows_sys::Win32::System::Com::*;
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let tid = GetWindowThreadProcessId(fg, null_mut());
+        if GetGUIThreadInfo(tid, &mut info) != 0 && !info.hwndFocus.is_null() {
+            let style = GetWindowLongW(info.hwndFocus, GWL_STYLE) as u32;
+            let mut cls = [0u16; 32];
+            let n = GetClassNameW(info.hwndFocus, cls.as_mut_ptr(), 32);
+            let name = String::from_utf16_lossy(&cls[..n.max(0) as usize]).to_lowercase();
+            if name.contains("edit") && style & 0x20 /* ES_PASSWORD */ != 0 {
+                return true;
+            }
+        }
+        let mut ua: *mut c_void = null_mut();
+        if CoCreateInstance(&CLSID_CUIAUTOMATION, null_mut(), CLSCTX_INPROC_SERVER, &IID_IUIAUTOMATION, &mut ua) < 0 || ua.is_null() {
+            return false;
+        }
+        type GetFocused = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+        type GetProp = unsafe extern "system" fn(*mut c_void, i32, *mut [u64; 3]) -> i32;
+        let mut el: *mut c_void = null_mut();
+        let mut pass = false;
+        if method::<GetFocused>(ua, 8)(ua, &mut el) >= 0 && !el.is_null() {
+            let mut var = [0u64; 3];
+            // UIA_IsPasswordPropertyId; VARIANT: тип VT_BOOL (11), значение — на 8-м байте
+            if method::<GetProp>(el, 10)(el, 30019, &mut var) >= 0 {
+                let vt = (var[0] & 0xFFFF) as u16;
+                pass = vt == 11 && (var[1] & 0xFFFF) != 0;
+            }
+            release(el);
+        }
+        release(ua);
+        pass
+    }
+}
+
+// ---------------------------------------------------------------- выделенный текст
+
+fn clipboard_get() -> Option<String> {
+    crate::telegram::clipboard_text()
+}
+
+fn clipboard_set(text: &str) {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                GlobalUnlock(h);
+                SetClipboardData(13 /* CF_UNICODETEXT */, h as _);
+            }
+        }
+        CloseClipboard();
+    }
+}
+
+/// Сочетание для выделенного: копируем выделение, переводим, печатаем вместо него.
+fn convert_selection() {
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    let fg = unsafe { GetForegroundWindow() };
+    if GAME.load(Ordering::Relaxed) || focused_password(fg) {
+        return;
+    }
+    let saved = clipboard_get();
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    // отпустить то, что держит пользователь (иначе Ctrl+C станет Ctrl+Shift+C)
+    let mut inputs = Vec::new();
+    for vk in [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN] {
+        if unsafe { GetAsyncKeyState(vk as i32) } < 0 {
+            inputs.push(vk_input(vk, true));
+        }
+    }
+    inputs.push(vk_input(VK_CONTROL, false));
+    inputs.push(vk_input(b'C' as u16, false));
+    inputs.push(vk_input(b'C' as u16, true));
+    inputs.push(vk_input(VK_CONTROL, true));
+    send(&inputs);
+    let until = Instant::now() + Duration::from_millis(500);
+    while unsafe { GetClipboardSequenceNumber() } == seq && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if unsafe { GetClipboardSequenceNumber() } == seq {
+        return; // ничего не выделено
+    }
+    let text = clipboard_get().unwrap_or_default();
+    if !text.trim().is_empty() && text.chars().count() <= 2000 {
+        let from = guess_lang(&text);
+        let out = convert(&text, from);
+        let mut inputs = Vec::new();
+        push_text(&mut inputs, &out);
+        send(&inputs);
+        switch_layout(fg, from.other());
+        lock(&BUF).reset();
+        note_main(NOTE_FIXED);
+    }
+    // буфер обмена — как было
+    std::thread::sleep(Duration::from_millis(150));
+    match saved {
+        Some(t) => clipboard_set(&t),
+        None => unsafe {
+            use windows_sys::Win32::System::DataExchange::*;
+            if OpenClipboard(null_mut()) != 0 {
+                EmptyClipboard();
+                CloseClipboard();
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------- перехват
+
+unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let k = &*(lp as *const KBDLLHOOKSTRUCT);
+        // искусственные нажатия (свои, программ-автонаборщиков) не считаем;
+        // тестовому котику (своя папка настроек) чужие можно — так его проверяют
+        let injected = k.flags & LLKHF_INJECTED != 0 && (k.dwExtraInfo == OWN || !TEST.load(Ordering::Relaxed));
+        let down = wp as u32 == WM_KEYDOWN || wp as u32 == WM_SYSKEYDOWN;
+        if !injected {
+            if k.vkCode == VK_TAB as u32 {
+                let mods = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|v| GetAsyncKeyState(*v as i32) < 0);
+                if down && !mods && PAW.load(Ordering::Relaxed) {
+                    TAB_EATEN.store(true, Ordering::Relaxed);
+                    post(&WORK_THREAD, M_FIX);
+                    return 1;
+                }
+                if !down && TAB_EATEN.swap(false, Ordering::Relaxed) {
+                    return 1;
+                }
+            }
+            if down {
+                lock(&BUF).key(k.vkCode);
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        // клик переносит курсор ввода — прошлые нажатия уже не про это место
+        lock(&BUF).reset();
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
+/// Поток перехвата: только ставит перехват и крутит очередь сообщений —
+/// Windows отключает перехват, если поток долго не отвечает.
+fn hook_main() {
+    unsafe {
+        // очередь сообщений — до того, как другие узнают номер потока
+        let mut pm: MSG = std::mem::zeroed();
+        PeekMessageW(&mut pm, null_mut(), 0, 0, PM_NOREMOVE);
+        HOOK_THREAD.store(windows_sys::Win32::System::Threading::GetCurrentThreadId(), Ordering::Relaxed);
+        let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+        let (mut kb, mut mouse): (HHOOK, HHOOK) = (null_mut(), null_mut());
+        let sync = |kb: &mut HHOOK, mouse: &mut HHOOK, again: bool| {
+            let on = ON.load(Ordering::Relaxed);
+            if !kb.is_null() && (!on || again) {
+                UnhookWindowsHookEx(*kb);
+                UnhookWindowsHookEx(*mouse);
+                *kb = null_mut();
+                *mouse = null_mut();
+            }
+            if on && kb.is_null() {
+                *kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0);
+                *mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0);
+                lock(&BUF).caps = GetKeyState(VK_CAPITAL as i32) & 1 != 0;
+            }
+        };
+        sync(&mut kb, &mut mouse, false);
+        // раз в 10 минут ставим перехват заново: Windows могла его тихо снять
+        let timer = SetTimer(null_mut(), 0, 600_000, None);
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            match m.message {
+                M_CONFIG => sync(&mut kb, &mut mouse, false),
+                WM_TIMER if m.wParam == timer => sync(&mut kb, &mut mouse, true),
+                _ => {
+                    DispatchMessageW(&m);
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn paw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_TIMER {
+        if wp == T_HIDE {
+            with_work(|w| w.hide());
+        } else if wp == T_IDLE {
+            with_work(|w| {
+                if w.speller.as_ref().is_some_and(|sp| sp.used.elapsed() > SPELLER_IDLE) {
+                    w.speller = None;
+                }
+            });
+        }
+        return 0;
+    }
+    if msg == WM_MOUSEACTIVATE {
+        return MA_NOACTIVATE as LRESULT;
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// Рабочий поток: словари, лапка, исправление, выделенный текст.
+fn work_main() {
+    unsafe {
+        use windows_sys::Win32::System::Com::*;
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        // очередь сообщений — до того, как другие узнают номер потока
+        let mut pm: MSG = std::mem::zeroed();
+        PeekMessageW(&mut pm, null_mut(), 0, 0, PM_NOREMOVE);
+        WORK_THREAD.store(windows_sys::Win32::System::Threading::GetCurrentThreadId(), Ordering::Relaxed);
+        let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+        let cls = wide("ClaudeCatPaw");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(paw_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let title = wide("Лапка котика");
+        let paw = CreateWindowExW(ex, cls.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null());
+        SetTimer(paw, T_IDLE, 30_000, None);
+        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None }));
+        with_work(|w| w.sync());
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if m.hwnd.is_null() {
+                match m.message {
+                    M_WORD => {
+                        with_work(|w| w.on_word());
+                    }
+                    M_FIX => {
+                        with_work(|w| w.fix());
+                    }
+                    M_HIDE => {
+                        with_work(|w| w.hide());
+                    }
+                    M_CONFIG => {
+                        with_work(|w| w.sync());
+                    }
+                    WM_HOTKEY if m.wParam as i32 == HOTKEY_ID => convert_selection(),
+                    _ => {}
+                }
+                continue;
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_layouts() {
+        assert_eq!(convert("ghbdtn", Lang::En), "привет");
+        assert_eq!(convert("Ghbdtn, rfr ltkf?", Lang::En), "Привет, как дела?".replace(',', "б").replace('?', ","));
+        assert_eq!(convert("руддщ", Lang::Ru), "hello");
+        assert_eq!(convert("Ш дшлу ыщгз", Lang::Ru), "I like soup");
+        assert_eq!(convert("ytn", Lang::En), "нет");
+        assert_eq!(guess_lang("ghbdtn"), Lang::En);
+        assert_eq!(guess_lang("руддщ"), Lang::Ru);
+        assert_eq!(key_char(0xBC, false, Lang::Ru), Some('б'));
+        assert_eq!(key_char(b'2', true, Lang::Ru), Some('"'));
+    }
+
+    #[test]
+    fn judges_words() {
+        let dict = |l: Lang, w: &str| match l {
+            Lang::Ru => ["привет", "не", "вот", "как", "дела", "ты"].contains(&w.to_lowercase().as_str()),
+            Lang::En => ["hello", "the", "know", "i"].contains(&w.to_lowercase().as_str()),
+        };
+        assert_eq!(judge("ghbdtn", Lang::En, dict), Verdict::Wrong(Lang::Ru));
+        assert_eq!(judge("руддщ", Lang::Ru, dict), Verdict::Wrong(Lang::En));
+        assert_eq!(judge("hello", Lang::En, dict), Verdict::Right);
+        assert_eq!(judge("привет", Lang::Ru, dict), Verdict::Right);
+        assert_eq!(judge("qwzx", Lang::En, dict), Verdict::Unknown);
+        assert_eq!(judge("z", Lang::En, dict), Verdict::Short);
+        assert_eq!(judge("123", Lang::En, dict), Verdict::Unknown);
+        // «дела?» набрано в английской: «ltkf,» → «делаб»? нет: «,» — это «б». Знак на краю не мешает:
+        assert_eq!(judge("rfr", Lang::En, dict), Verdict::Wrong(Lang::Ru));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_windows_dictionaries() {
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
+        let mut sp = Speller::new().expect("словари Windows");
+        assert!(sp.ok(Lang::Ru, "привет"));
+        assert!(!sp.ok(Lang::Ru, "ghbdtn"));
+        assert!(sp.ok(Lang::En, "hello"));
+        assert!(!sp.ok(Lang::En, "ghbdtn"));
+        assert_eq!(judge("ghbdtn", Lang::En, |l, w| sp.ok(l, w)), Verdict::Wrong(Lang::Ru));
+        assert_eq!(judge("yt", Lang::En, |l, w| sp.ok(l, w)), Verdict::Wrong(Lang::Ru));
+    }
+}
