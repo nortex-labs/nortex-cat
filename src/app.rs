@@ -60,6 +60,10 @@ const WM_APP_VOICE: u32 = WM_APP + 4;
 const WM_APP_TG: u32 = WM_APP + 5;
 /// Мяу-свитчер: лапка появилась (1) или текст исправлен (2).
 const WM_APP_SWITCH: u32 = WM_APP + 6;
+/// «Файл занят»: кто держит файл (в коробке `inuse::Found`).
+const WM_APP_INUSE: u32 = WM_APP + 7;
+/// Показать фразу котика из другого потока (в коробке: заголовок и строка).
+const WM_APP_BUBBLE: u32 = WM_APP + 8;
 
 /// Что сейчас с голосом.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,11 +82,7 @@ const IDM_EXIT: usize = 6;
 const IDM_HOME: usize = 7;
 const IDM_EYE: usize = 8;
 const IDM_CHATTY: usize = 9;
-const IDM_MODES: usize = 10;
-const IDM_MODES_SET: usize = 11;
 const IDM_CAT_VOICE: usize = 12;
-/// Режимы в меню: 300 + номер.
-const IDM_MODE: usize = 300;
 // меню терминалов (двойной клик)
 const IDM_TERM_HOME: usize = 20;
 const IDM_TERM_ADD: usize = 21;
@@ -133,6 +133,9 @@ struct Layout {
     tb_right: i32,
     /// Насколько далеко влево можно утащить котика (логические пиксели).
     max_off: i32,
+    /// Куда котик может отойти сам, не уходя из своей зоны панели:
+    /// (min, max) сдвига от своего места, логические пиксели. None — некуда.
+    room: Option<(i32, i32)>,
 }
 
 fn rect_of(h: HWND) -> Option<RECT> {
@@ -147,7 +150,7 @@ fn child(parent: HWND, class: &str) -> HWND {
 
 /// `grow` — на сколько (логических пикселей) расширить котика влево,
 /// чтобы фраза влезла целиком.
-fn compute_layout(cfg: &Config, grow: i32) -> Option<Layout> {
+fn compute_layout(cfg: &Config, grow: i32, wander: i32) -> Option<Layout> {
     unsafe {
         let cls = wide("Shell_TrayWnd");
         let tb = FindWindowW(cls.as_ptr(), null());
@@ -193,7 +196,7 @@ fn compute_layout(cfg: &Config, grow: i32) -> Option<Layout> {
             .min()
             .map(|l| l - px(8, dpi))
             .filter(|&hi| hi - left_lo >= base_w);
-        let want = base_right - px(cfg.offset, dpi);
+        let want = base_right - px(cfg.offset + wander, dpi);
         // (левый край зоны, правый край зоны, правый край котика)
         let (lo, hi, right) = match left_hi {
             Some(hi) if want - base_w < min_x => {
@@ -204,6 +207,14 @@ fn compute_layout(cfg: &Config, grow: i32) -> Option<Layout> {
                 }
             }
             _ => (min_x, base_right, want),
+        };
+        // гулять можно в правой зоне, пока котик не упрётся в значки
+        let room = match left_hi {
+            Some(_) if want - base_w < min_x => None,
+            _ => {
+                let zone = ((base_right - base_w - min_x).max(0) * 96) / dpi as i32;
+                Some((-cfg.offset, zone - cfg.offset)).filter(|r| r.1 > r.0)
+            }
         };
         // фразе не хватает места — котик отодвигается, сколько позволяет зона
         let mut x = (right - width).max(lo);
@@ -228,6 +239,7 @@ fn compute_layout(cfg: &Config, grow: i32) -> Option<Layout> {
             tb_left: r.left,
             tb_right: r.right,
             max_off,
+            room,
         })
     }
 }
@@ -351,6 +363,12 @@ struct App {
     fit_w: (String, u32, i32),
     /// Telegram: про какой звонок пишем, сколько раз написали и когда последний раз.
     tg_ring: Option<(u64, u32, Option<Instant>)>,
+    /// Telegram, важное о ПК: уже написали про батарею и про какие диски
+    /// (снова — когда беда прошла и вернулась).
+    tg_pc_sent: (bool, Vec<String>),
+    /// Своя жизнь в простое и куда котик смотрит, пока идёт.
+    life: crate::life::Life,
+    flip: bool,
 }
 
 impl App {
@@ -496,7 +514,7 @@ impl App {
     /// Котик виден ровно тогда, когда видна панель задач: прячется вместе
     /// с автоскрытой панелью и под полноэкранными окнами. Зовётся каждый кадр.
     fn check_taskbar(&mut self, now: Instant) {
-        let layout = compute_layout(&self.cfg, self.grow);
+        let layout = compute_layout(&self.cfg, self.grow, self.life.wander());
         let covered = layout.as_ref().is_some_and(|l| taskbar_covered(l, self.pid));
         self.covered = if covered { self.covered.saturating_add(1) } else { 0 };
         let show = layout.is_some() && self.covered < COVERED_CHECKS;
@@ -573,12 +591,26 @@ impl App {
                 return d;
             }
         }
-        // в простое котик иногда оглядывается
-        if d.anim == Anim::Idle {
-            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
-            if secs / 40 % 3 == 2 {
-                d.anim = Anim::Idle2;
-            }
+        d
+    }
+
+    /// Простой: котик живёт сам (гуляет, умывается, дремлет). Занят чем-то
+    /// (Claude, новость, будильник, голос) — жизнь на паузе.
+    fn with_life(&mut self, mut d: Display, now: Instant) -> Display {
+        let free = matches!(d.anim, Anim::Idle | Anim::Sleep) && self.drag.is_none() && self.mood.current(now).is_none();
+        if !free {
+            self.life.pause(now);
+            return d;
+        }
+        let ctx = crate::life::Ctx {
+            away: mood::idle_secs(),
+            hour: mood::Clock::now().hour,
+            room: self.layout.and_then(|l| l.room),
+        };
+        let p = self.life.tick(now, ctx);
+        d.anim = p.anim;
+        if p.anim == Anim::Walk {
+            self.flip = p.flip;
         }
         d
     }
@@ -600,7 +632,8 @@ impl App {
         }
         let d = self.state.display(now);
         let d = self.with_mood(d, now);
-        self.with_ring(d)
+        let d = self.with_ring(d);
+        self.with_life(d, now)
     }
 
     /// Пока звенит будильник, котик на панели занят им.
@@ -719,24 +752,39 @@ impl App {
         });
     }
 
-    /// Важное о компьютере (батарея, диск, блоха, лоток) — в Telegram.
+    /// Важное о компьютере — в Telegram, только критичное: батарея почти села,
+    /// диск почти полный. По одному сообщению, пока беда не пройдёт.
     fn tg_pc(&mut self) {
         let said = std::mem::take(&mut self.mood.said_now);
         if said.iter().any(|s| s.0 == "flea") && self.cfg.notify && self.cfg.cat_voice && !self.mood.dnd() {
             crate::meow::play(crate::meow::Voice::Alert);
         }
-        if !self.cfg.tg_pc || !self.tg_can() {
+        let Some(snap) = self.sensors.as_ref().map(|s| &s.snap) else { return };
+        let (low, full) = pc_critical(snap);
+        let mut msgs = Vec::new();
+        let sent = &mut self.tg_pc_sent;
+        match (&low, sent.0) {
+            (Some(pct), false) => {
+                sent.0 = true;
+                msgs.push(format!("🔋 Батарея почти села: {pct}%
+Поставь на зарядку, а то ноутбук уснёт"));
+            }
+            (None, true) if snap.battery.as_ref().is_none_or(|b| b.on_ac || b.percent > 15) => sent.0 = false,
+            _ => {}
+        }
+        for (root, free) in &full {
+            if !sent.1.contains(root) {
+                sent.1.push(root.clone());
+                msgs.push(format!("💾 Диск {root} почти полный: свободно {}
+Загляни в Лоток", crate::sensors::fmt_bytes(*free)));
+            }
+        }
+        // снова напишем, когда место освободится (больше 5 ГБ) и опять кончится
+        sent.1.retain(|r| snap.disks.iter().any(|d| d.root == *r && d.free < 5 << 30));
+        if msgs.is_empty() || !self.cfg.tg_pc || !self.tg_can() {
             return;
         }
-        for (key, phrase, line2) in said {
-            let icon = match key {
-                "battery" => "🔋",
-                "disk" => "💾",
-                "flea" => "🐛",
-                "litter" => "🧹",
-                _ => continue,
-            };
-            let text = if line2.is_empty() { format!("{icon} {phrase}") } else { format!("{icon} {phrase}\n{line2}") };
+        for text in msgs {
             crate::telegram::send(&text, crate::telegram::Kb::None);
         }
     }
@@ -828,11 +876,11 @@ impl App {
         let grow = self.grow_for(&d, &l);
         if grow != self.grow {
             self.grow = grow;
-            self.layout = compute_layout(&self.cfg, grow);
+            self.layout = compute_layout(&self.cfg, grow, self.life.wander());
         }
         let Some(l) = self.layout else { return };
         let (Some(fonts), Some(sprites)) = (self.fonts.as_ref(), self.sprites.as_ref()) else { return };
-        let canvas = scene::widget(&d, self.anim, self.tick, l.w, l.h, self.light, fonts, &mut self.cache, sprites);
+        let canvas = scene::widget(&d, self.anim, self.tick, self.flip && self.anim == Anim::Walk, l.w, l.h, self.light, fonts, &mut self.cache, sprites);
         let hash = canvas.hash() ^ ((l.x as u64) << 40) ^ ((l.y as u64) << 20);
         if hash == self.last_hash {
             return;
@@ -1021,8 +1069,26 @@ impl App {
         spawn(&cmd, (!dir.is_empty()).then_some(dir.as_str()), CREATE_NEW_CONSOLE);
     }
 
+    /// Claude Code в папке проекта сразу с задачей (из Telegram).
+    fn open_claude_task(&self, dir: &str, task: &str) -> bool {
+        crate::win::refresh_path();
+        let exe = crate::win::find_claude().map_or_else(|| "claude".to_string(), |p| format!("\"{}\"", p.display()));
+        // задача идёт через переменную окружения: cmd подставит её один раз и не
+        // станет разбирать & | < > внутри кавычек; свои кавычки меняем на '
+        let task: String = task.chars().map(|c| match c {
+            '"' => '\'',
+            '\r' | '\n' | '\t' => ' ',
+            c => c,
+        }).collect();
+        std::env::set_var("CLAUDECAT_TASK", task.trim());
+        // внешние кавычки cmd /k снимет сам
+        let ok = spawn(&format!("cmd.exe /k \"{exe} \"%CLAUDECAT_TASK%\"\""), Some(dir), CREATE_NEW_CONSOLE);
+        std::env::remove_var("CLAUDECAT_TASK");
+        ok
+    }
+
     fn relayout(&mut self) {
-        self.layout = compute_layout(&self.cfg, self.grow);
+        self.layout = compute_layout(&self.cfg, self.grow, self.life.wander());
         self.last_hash = 0;
         self.render(Instant::now());
     }
@@ -1033,6 +1099,11 @@ impl App {
             self.menu_pending = false;
             unsafe { KillTimer(self.hwnd, T_DBL) };
         }
+        // котик отошёл погулять — его место теперь там, где он стоит
+        let max = self.layout.map_or(i32::MAX, |l| l.max_off.max(0));
+        self.cfg.offset = (self.cfg.offset + self.life.wander()).clamp(0, max);
+        self.life.settle();
+        self.life.poke(Instant::now());
         self.drag = Some(Drag { start_x: cursor().x, start_off: self.cfg.offset, moved: false, since: Instant::now(), petted: false });
         unsafe { SetCapture(self.hwnd) };
     }
@@ -1117,6 +1188,7 @@ impl App {
             }
             IDM_RESET => {
                 self.cfg.offset = 0;
+                self.life.settle();
                 self.cfg.save();
                 self.relayout();
             }
@@ -1144,7 +1216,6 @@ unsafe fn show_menu(hwnd: HWND) {
         menu::Item::new(IDM_HOME, "Кошкин дом").hint("Мурометр, Блохи, Уши"),
         menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key),
         menu::Item::new(IDM_OPEN, "Открыть терминал…").hint("2× клик"),
-        menu::Item::new(IDM_MODES, "Режимы…").hint("Работа, Игры, Стрим"),
         menu::Item::sep(),
         menu::Item::new(IDM_NOTIFY, "Звук и уведомления").checked(notify),
         menu::Item::new(IDM_CAT_VOICE, "Голос котика").checked(cat_voice).hint("мяу вместо сигналов").enabled(notify),
@@ -1162,8 +1233,6 @@ unsafe fn show_menu(hwnd: HWND) {
         show_terminals();
     } else if cmd == IDM_HOME {
         home::open(None);
-    } else if cmd == IDM_MODES {
-        show_modes();
     } else if cmd == IDM_EYE {
         change_overlay(|o| o.on = !o.on);
     } else {
@@ -1171,49 +1240,69 @@ unsafe fn show_menu(hwnd: HWND) {
     }
 }
 
-/// Меню режимов: включить один или открыть настройки.
-unsafe fn show_modes() {
-    let modes = with_app(|a| a.cfg.modes.clone()).unwrap_or_default();
-    let (place, dpi) = menu_place();
-    let mut items: Vec<menu::Item> = modes.iter().enumerate().map(|(i, m)| menu::Item::new(IDM_MODE + i, &m.name).hint(&m.summary())).collect();
-    if !items.is_empty() {
-        items.push(menu::Item::sep());
+/// Проводник не может удалить файл — его держит программа. Котик говорит кто
+/// и предлагает закрыть её как крестиком или показать её окно.
+unsafe fn file_in_use(f: crate::inuse::Found) {
+    let dialog = f.dialog as HWND;
+    if IsWindow(dialog) == 0 {
+        return;
     }
-    items.push(menu::Item::new(IDM_MODES_SET, "Настроить режимы…"));
-    match menu::show(items, place, dpi) {
-        Some(IDM_MODES_SET) => home::open(Some(home::Page::Modes)),
-        Some(c) if c >= IDM_MODE => run_mode(c - IDM_MODE),
-        _ => {}
-    }
-}
-
-/// Последний включённый режим: (название, что получилось, когда) — для страницы.
-pub(crate) static LAST_MODE: std::sync::Mutex<Option<(String, String, String)>> = std::sync::Mutex::new(None);
-
-/// Включить режим: закрыть лишнее, переключить звук, запустить программы.
-pub(crate) fn run_mode(i: usize) {
-    let Some(m) = with_app(|a| a.cfg.modes.get(i).cloned()).flatten() else { return };
-    let result = crate::modes::run(&m);
-    crate::mood::note(&format!("режим «{}»: {result}", m.name));
-    let time = crate::alarm::hm(crate::alarm::local_now());
-    if let Ok(mut l) = LAST_MODE.lock() {
-        *l = Some((m.name.clone(), result.clone(), time));
-    }
+    let file = std::path::Path::new(&f.file).file_name().map_or(f.file.clone(), |n| n.to_string_lossy().into_owned());
+    let names: Vec<&str> = f.holders.iter().map(|h| h.name.as_str()).collect();
     with_app(|a| {
         a.bubble_claude = false;
-        a.show_bubble(&format!("Режим «{}»", m.name), &result, Face::Happy, 6);
+        a.show_bubble(&format!("Файл держит {}", names.join(", ")), &file, Face::Alert, 8);
         a.render(Instant::now());
     });
-}
-
-pub(crate) fn modes() -> Vec<crate::modes::Mode> {
-    with_app(|a| a.cfg.modes.clone()).unwrap_or_default()
-}
-
-pub(crate) fn set_modes(list: Vec<crate::modes::Mode>) {
-    with_app(|a| {
-        a.cfg.modes = list;
-        a.cfg.save();
+    // Проводник сам себя не закроет — его держатель только называем.
+    let (shell, holders): (Vec<_>, Vec<_>) = f.holders.iter().cloned().partition(|h| crate::win::process_name(h.pid).eq_ignore_ascii_case("explorer.exe"));
+    let mut items = vec![menu::Item::new(1, &format!("«{file}» держит {}", names.join(", "))).enabled(false), menu::Item::sep()];
+    if !shell.is_empty() {
+        items.push(menu::Item::new(1, "Его держит сам Проводник").hint("Alt+P — область просмотра").enabled(false));
+    }
+    if !holders.is_empty() {
+        let who: Vec<&str> = holders.iter().map(|h| h.name.as_str()).collect();
+        items.push(menu::Item::new(10, &format!("Закрыть {}", who.join(" и "))).hint("несохранённое пропадёт"));
+    }
+    items.push(menu::Item::sep());
+    items.push(menu::Item::new(2, "Не надо"));
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(dialog, &mut r);
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(dialog).max(96);
+    if menu::popup(items, r.right + px(8, dpi), r.top, dpi) != Some(10) {
+        return;
+    }
+    let who = holders.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ");
+    crate::mood::note(&format!("файл занят: закрываю {who}"));
+    let main = with_app(|a| a.hwnd as usize).unwrap_or(0);
+    std::thread::spawn(move || {
+        // сначала как крестиком; кто не закрылся за 4 с (спросил «Точно?»,
+        // окно спрятано, окна нет вовсе) — закрываем, как в Блохах
+        for h in &holders {
+            crate::inuse::close_politely(h.pid);
+        }
+        for _ in 0..20 {
+            if holders.iter().all(|h| !crate::inuse::alive(h.pid)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let left: Vec<u32> = holders.iter().filter(|h| crate::inuse::alive(h.pid)).map(|h| h.pid).collect();
+        if !left.is_empty() {
+            crate::fleas::kill(&left);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let stuck: Vec<&str> = holders.iter().filter(|h| crate::inuse::alive(h.pid)).map(|h| h.name.as_str()).collect();
+        let msg = if stuck.is_empty() {
+            (format!("Закрыл {who}"), "Теперь нажми «Повторить попытку»".to_string())
+        } else {
+            crate::mood::note(&format!("файл занят: не закрылся {}", stuck.join(", ")));
+            (format!("Не смог закрыть {}", stuck.join(", ")), "Она запущена от администратора — закрой её сам".to_string())
+        };
+        let b = Box::into_raw(Box::new(msg));
+        if PostMessageW(main as HWND, WM_APP_BUBBLE, 0, b as isize) == 0 {
+            drop(Box::from_raw(b));
+        }
     });
 }
 
@@ -1392,7 +1481,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 5 => Some(home::Page::Alarm),
                 6 => Some(home::Page::Tg),
                 7 => Some(home::Page::Switch),
-                8 => Some(home::Page::Modes),
+                8 => Some(home::Page::Tips),
+                9 => Some(home::Page::Updates),
                 _ => None,
             });
             return 0;
@@ -1431,6 +1521,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 a.render(now);
             });
+            return 0;
+        }
+        WM_APP_BUBBLE => {
+            let m = Box::from_raw(lp as *mut (String, String));
+            with_app(|a| {
+                a.bubble_claude = false;
+                a.show_bubble(&m.0, &m.1, Face::Happy, 6);
+                a.render(Instant::now());
+            });
+            return 0;
+        }
+        WM_APP_INUSE => {
+            let f = Box::from_raw(lp as *mut crate::inuse::Found);
+            file_in_use(*f);
             return 0;
         }
         WM_APP_TG => {
@@ -1749,7 +1853,7 @@ pub(crate) fn test_ring(kind: crate::alarm::Kind) {
 
 // ---------------------------------------------------------------- Telegram
 
-const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\n/list — что стоит.";
+const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.";
 
 /// Пришло из Telegram. Слушаем только свой чат; /start запоминает чат, если он ещё не выбран.
 fn tg_incoming(inc: crate::telegram::Incoming) {
@@ -1778,6 +1882,7 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
         Incoming::Text { chat, text, .. } if chat == mine => {
             let cmd = text.split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("").to_lowercase();
             let reply = match cmd.as_str() {
+                "/claude" | "/c" => tg_claude_task(text.split_once(char::is_whitespace).map_or("", |r| r.1)),
                 "/list" | "список" | "/список" => tg_list(),
                 "/help" | "помощь" => TG_HELLO.to_string(),
                 _ => match with_app(|a| add_alarm_here(a, &text)) {
@@ -1854,6 +1959,52 @@ fn tg_to_claude(tag: &str, text: &str) {
         Ok(()) => tg::send_tagged(&format!("📨 Отправил в «{project}». Напишу, когда Claude закончит."), Kb::None, &tag),
         Err(e) => tg::send(&format!("Не получилось отправить в «{project}»: {e}"), Kb::None),
     });
+}
+
+/// `/claude <проект> <задача>`: открыть Claude Code в папке проекта с задачей.
+/// Проект — из списка проектов котика (двойной клик → «Добавить проект»).
+/// Ответ Claude придёт сюда же, как обычное «Claude закончил».
+fn tg_claude_task(args: &str) -> String {
+    let Some((on, done, projects)) = with_app(|a| (a.cfg.tg_reply, a.cfg.tg_done, Config::load().projects)) else { return String::new() };
+    if !on {
+        return "Задачи для Claude из Telegram выключены — включи «Claude из Telegram» на странице «Telegram» в Кошкином доме.".into();
+    }
+    if projects.is_empty() {
+        return "Проектов пока нет. На компьютере: двойной клик по котику → «Добавить проект…».".into();
+    }
+    let names: Vec<String> = projects.iter().map(|p| format!("• {}", p.name)).collect();
+    let usage = format!("Напиши: /claude <проект> <что сделать>\nНапример: /claude {} добавь тесты\n\nПроекты:\n{}", projects[0].name, names.join("\n"));
+    let args = args.trim();
+    if args.is_empty() {
+        return usage;
+    }
+    let low = args.to_lowercase();
+    // самое длинное имя проекта, с которого начинается текст (имена бывают из нескольких слов)
+    let found = projects
+        .iter()
+        .filter(|p| {
+            let n = p.name.to_lowercase();
+            low.starts_with(&n) && low.get(n.len()..).is_some_and(|r| r.chars().next().is_none_or(char::is_whitespace))
+        })
+        .max_by_key(|p| p.name.len());
+    let (project, task) = match found {
+        Some(p) => (p.clone(), args.get(p.name.len()..).unwrap_or("").trim().to_string()),
+        None if projects.len() == 1 => (projects[0].clone(), args.to_string()),
+        None => return format!("🤔 Не нашёл такой проект.\n\n{usage}"),
+    };
+    if task.is_empty() {
+        return format!("Что сделать в «{}»? Например: /claude {} добавь тесты", project.name, project.name);
+    }
+    if !std::path::Path::new(&project.path).is_dir() {
+        return format!("Папки проекта «{}» больше нет: {}", project.name, project.path);
+    }
+    let ok = with_app(|a| a.open_claude_task(&project.path, &task)).unwrap_or(false);
+    crate::mood::note(&format!("telegram: задача для Claude в «{}»", project.name));
+    if !ok {
+        return "Не получилось открыть терминал с Claude.".into();
+    }
+    let tail = if done { "Напишу, когда закончит, — ответом можно дать следующую задачу." } else { "Включи «Claude закончил» на странице «Telegram», чтобы узнать, когда он закончит." };
+    format!("🚀 Claude в «{}» взялся: {task}\n{tail}", project.name)
 }
 
 /// Что стоит — для /list.
@@ -2054,7 +2205,8 @@ fn page_code(p: &str) -> usize {
         "alarm" => 5,
         "tg" | "telegram" => 6,
         "switch" => 7,
-        "modes" => 8,
+        "tips" => 8,
+        "updates" => 9,
         _ => 0,
     }
 }
@@ -2125,6 +2277,9 @@ pub fn run_with(demo: bool, open_home: bool) {
             grow: 0,
             fit_w: (String::new(), 0, 0),
             tg_ring: None,
+            tg_pc_sent: (false, Vec::new()),
+            life: crate::life::Life::new(Instant::now()),
+            flip: false,
             visible: false,
             light: false,
             fonts: None,
@@ -2176,6 +2331,7 @@ pub fn run_with(demo: bool, open_home: bool) {
         with_app(|a| crate::telegram::start(hwnd as usize, WM_APP_TG, &a.cfg.tg_token, a.cfg.tg_chat));
         with_app(|a| a.sync_switcher());
         crate::switcher::start(hwnd as usize, WM_APP_SWITCH);
+        crate::inuse::start(hwnd as usize, WM_APP_INUSE);
         sensors_now();
         if open_home {
             PostMessageW(hwnd, WM_APP_HOME, page_code(&page_arg()), 0);
@@ -2201,4 +2357,17 @@ pub fn run_with(demo: bool, open_home: bool) {
         APP.with(|a| a.borrow_mut().take());
         CloseHandle(mutex);
     }
+}
+
+/// Критичное для Telegram: (заряд, если батарея ≤ 7% и не на зарядке;
+/// диски, где меньше 2 ГБ или меньше 2% свободно).
+fn pc_critical(s: &crate::sensors::Snapshot) -> (Option<u8>, Vec<(String, u64)>) {
+    let low = s.battery.as_ref().filter(|b| !b.on_ac && b.percent <= 7).map(|b| b.percent);
+    let full = s
+        .disks
+        .iter()
+        .filter(|d| !d.removable && d.total > 0 && (d.free < 2 << 30 || d.free * 50 < d.total))
+        .map(|d| (d.root.clone(), d.free))
+        .collect();
+    (low, full)
 }

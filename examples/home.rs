@@ -109,7 +109,18 @@ fn main() {
         ],
         downloads_dir: r"C:\Users\Кот\Downloads".into(),
     };
-    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Modes, "modes")];
+    // «Советы» и «Обновления» берут данные сами — дождёмся их (только чтение)
+    if only.is_empty() || only == "tips" || only == "updates" {
+        claudecat::tips::scan();
+        claudecat::updates::refresh();
+        for _ in 0..300 {
+            if !claudecat::tips::view().scanning && !claudecat::updates::view().scanning {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Tips, "tips"), (Page::Updates, "updates")];
     for (page, name) in pages.into_iter().filter(|(_, n)| only.is_empty() || *n == only) {
         for (light, theme) in [(false, "dark"), (true, "light")] {
             let c = render_page(page, &snap, &hist, &eye, &ears, &kitty, fleas.as_ref(), Some(&litter), light, 120);

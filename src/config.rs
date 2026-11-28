@@ -72,8 +72,6 @@ pub struct Config {
     pub sw_on: bool,
     pub sw_skip: Vec<String>,
     pub sw_hotkey: String,
-    /// Режимы: «Работа», «Игры», «Стрим» и свои.
-    pub modes: Vec<crate::modes::Mode>,
     /// Котик мяукает сам (Claude закончил, ждёт, ошибка, важное о ПК) вместо сигналов Windows.
     pub cat_voice: bool,
 }
@@ -321,10 +319,6 @@ impl Config {
                 .and_then(crate::keys::Combo::parse)
                 .map_or_else(|| DEFAULT_SWITCH_KEY.to_string(), |c| c.code()),
             cat_voice: v["cat_voice"].as_bool().unwrap_or(true),
-            modes: match v["modes"].as_array() {
-                Some(a) => a.iter().filter_map(crate::modes::Mode::from_value).collect(),
-                None => crate::modes::Mode::presets(),
-            },
         }
     }
 
@@ -372,7 +366,6 @@ impl Config {
             "sw_on": self.sw_on,
             "sw_skip": self.sw_skip,
             "sw_hotkey": self.sw_hotkey,
-            "modes": self.modes.iter().map(|m| m.to_value()).collect::<Vec<_>>(),
             "cat_voice": self.cat_voice,
         })
     }

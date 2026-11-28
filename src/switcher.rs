@@ -285,9 +285,12 @@ pub enum Verdict {
     Right,
     /// В своей раскладке не слово, а в другой — слово.
     Wrong(Lang),
-    /// Одна буква: не решает, но и не мешает.
+    /// Одна буква, цифры или знаки: не решает, но и не мешает.
     Short,
-    /// Непонятно (имя, код, опечатка).
+    /// В своей раскладке не слово, в другой похоже на слово, но словарь его
+    /// не знает (опечатка, сленг, имя). Цепочку не рвёт.
+    Odd,
+    /// Непонятно (код, цифры вперемешку с буквами).
     Unknown,
 }
 
@@ -298,18 +301,31 @@ pub fn judge(typed: &str, lang: Lang, mut ok: impl FnMut(Lang, &str) -> bool) ->
     let conv = trim_word(&conv_full);
     if !wordlike(conv) {
         // в другой раскладке это не похоже на слово (цифры, знаки)
-        return if wordlike(orig) && ok(lang, orig) { Verdict::Right } else { Verdict::Unknown };
+        if wordlike(orig) && ok(lang, orig) {
+            return Verdict::Right;
+        }
+        return if orig.chars().any(|c| c.is_alphabetic()) { Verdict::Unknown } else { Verdict::Short };
     }
-    if conv.chars().count() < 2 {
+    let conv_n = conv.chars().count();
+    if conv_n < 2 {
         return Verdict::Short;
     }
-    if wordlike(orig) && ok(lang, orig) {
+    let own_word = wordlike(orig);
+    // Знаки по краям, которые в другой раскладке — буквы («[p» → «хз»): обрезанное
+    // «p» словарь считает словом, поэтому сначала проверяем другую раскладку.
+    if orig.chars().count() < conv_n {
+        if ok(lang.other(), conv) {
+            return Verdict::Wrong(lang.other());
+        }
+        return if own_word && ok(lang, orig) { Verdict::Right } else { Verdict::Odd };
+    }
+    if own_word && ok(lang, orig) {
         return Verdict::Right;
     }
     if ok(lang.other(), conv) {
         Verdict::Wrong(lang.other())
     } else {
-        Verdict::Unknown
+        Verdict::Odd
     }
 }
 
@@ -322,6 +338,14 @@ static GAME: AtomicBool = AtomicBool::new(false);
 static TEST: AtomicBool = AtomicBool::new(false);
 /// Поток перехвата (только слушает клавиши) и рабочий поток (словари, лапка, исправление).
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+/// Номер поколения потока перехвата: завис старый — запускаем новый, старый уходит.
+static HOOK_GEN: AtomicU32 = AtomicU32::new(0);
+/// Когда перехват последний раз что-то видел (GetTickCount) — клавишу или мышь, любую.
+static HOOK_SEEN: AtomicU32 = AtomicU32::new(0);
+/// Когда поток перехвата последний раз ответил сторожу.
+static HOOK_PONG: AtomicU32 = AtomicU32::new(0);
+/// Перехват не дождался буфера и пропустил нажатие: буфер больше не верен.
+static BUF_LOST: AtomicBool = AtomicBool::new(false);
 static WORK_THREAD: AtomicU32 = AtomicU32::new(0);
 static MAIN: AtomicUsize = AtomicUsize::new(0);
 static MAIN_MSG: AtomicU32 = AtomicU32::new(0);
@@ -331,7 +355,7 @@ static HOTKEY_OK: AtomicU32 = AtomicU32::new(0);
 /// Где появлялась лапка: (exe, сколько раз).
 static SEEN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// Нажатия в текущем поле.
-static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, run: None, gen: 0 });
+static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, run: None, odd: None, gen: 0 });
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -341,11 +365,13 @@ const M_WORD: u32 = WM_APP + 40;
 const M_FIX: u32 = WM_APP + 41;
 const M_CONFIG: u32 = WM_APP + 42;
 const M_HIDE: u32 = WM_APP + 43;
+const M_REHOOK: u32 = WM_APP + 44;
 const T_HIDE: usize = 1;
 const T_IDLE: usize = 2;
+const T_WATCH: usize = 3;
 const HOTKEY_ID: i32 = 7;
 /// Лапка висит столько, если не нажать Tab.
-const PAW_FOR: u32 = 8000;
+const PAW_FOR: u32 = 12000;
 /// Словари выгружаются, если долго не нужны.
 const SPELLER_IDLE: Duration = Duration::from_secs(180);
 
@@ -359,7 +385,28 @@ pub fn start(main: usize, msg: u32) {
     MAIN_MSG.store(msg, Ordering::Relaxed);
     TEST.store(std::env::var_os("CLAUDECAT_DATA_DIR").is_some(), Ordering::Relaxed);
     std::thread::spawn(work_main);
-    std::thread::spawn(hook_main);
+    spawn_hook();
+}
+
+/// Новый поток перехвата (при старте и когда старый завис).
+fn spawn_hook() {
+    let gen = HOOK_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    std::thread::spawn(move || hook_main(gen));
+}
+
+fn tick() -> u32 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() }
+}
+
+/// Когда Windows последний раз получила ввод от человека или программы.
+fn last_input() -> Option<u32> {
+    let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    (unsafe { GetLastInputInfo(&mut li) } != 0).then_some(li.dwTime)
+}
+
+/// `a` позже `b` больше чем на `ms` (с учётом перехода счётчика через ноль).
+fn later(a: u32, b: u32, ms: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > ms as i32
 }
 
 /// Настройки: включён ли, программы-исключения, сочетание для выделенного.
@@ -434,6 +481,9 @@ struct Buf {
     fg: usize,
     caps: bool,
     run: Option<Run>,
+    /// Начало непонятных слов (опечаток) перед цепочкой: войдут в исправление,
+    /// если следом пойдут слова в неправильной раскладке.
+    odd: Option<usize>,
     /// Растёт при каждом сбросе: рабочий поток так видит, что его слово устарело.
     gen: u64,
 }
@@ -442,6 +492,7 @@ impl Buf {
     fn reset(&mut self) {
         self.keys.clear();
         self.run = None;
+        self.odd = None;
         self.gen += 1;
         if PAW.load(Ordering::Relaxed) {
             post(&WORK_THREAD, M_HIDE);
@@ -451,7 +502,7 @@ impl Buf {
     /// Нажатие (из перехвата — быстро, без словарей).
     fn key(&mut self, vk: u32) {
         let fg = unsafe { GetForegroundWindow() };
-        if fg as usize != self.fg {
+        if fg as usize != self.fg || BUF_LOST.swap(false, Ordering::Relaxed) {
             self.fg = fg as usize;
             self.reset();
         }
@@ -473,6 +524,9 @@ impl Buf {
             if self.run.is_some_and(|r| r.start > self.keys.len()) {
                 self.run = None;
             }
+            if self.odd.is_some_and(|s| s > self.keys.len()) {
+                self.odd = None;
+            }
             return;
         }
         let vk8 = vk as u8;
@@ -490,6 +544,7 @@ impl Buf {
         if self.keys.len() >= 300 {
             self.keys.drain(..100);
             self.run = None;
+            self.odd = None;
         }
         self.keys.push(Key { vk: vk8, shift, lang });
         if vk8 == b' ' {
@@ -521,6 +576,12 @@ struct Work {
     paw: HWND,
     surface: Option<Surface>,
     hotkey: Option<crate::keys::Combo>,
+    /// Сторож перехвата: когда попросили поставить заново (ждём ответа потока).
+    ping: Option<u32>,
+    /// Когда последний раз ставили заново — не чаще раза в 30 с.
+    rehooked: Option<Instant>,
+    /// Когда последний раз писали в журнал: [пропал, завис].
+    logged: [Option<Instant>; 2],
 }
 
 thread_local! {
@@ -555,12 +616,22 @@ impl Work {
                 Verdict::Wrong(to) => {
                     let r = match b.run {
                         Some(r) if r.to == to => r,
-                        _ => Run { start, to, letters: 0, longest: 0 },
+                        _ => Run { start: b.odd.unwrap_or(start), to, letters: 0, longest: 0 },
                     };
                     b.run = Some(Run { letters: r.letters + letters, longest: r.longest.max(letters), ..r });
+                    b.odd = None;
+                }
+                // опечатка или сленг посреди неправильной раскладки — цепочка продолжается
+                Verdict::Odd => {
+                    if b.run.is_none() && b.odd.is_none() {
+                        b.odd = Some(start);
+                    }
                 }
                 Verdict::Short => {}
-                Verdict::Right | Verdict::Unknown => b.run = None,
+                Verdict::Right | Verdict::Unknown => {
+                    b.run = None;
+                    b.odd = None;
+                }
             }
             b.run
         };
@@ -605,6 +676,7 @@ impl Work {
         let (seg, to, fg) = {
             let mut b = lock(&BUF);
             let Some(r) = b.run.take() else { return };
+            b.odd = None;
             let seg: Vec<Key> = b.keys.get(r.start..).map(|s| s.to_vec()).unwrap_or_default();
             let fg = b.fg as HWND;
             b.keys.clear();
@@ -642,6 +714,49 @@ impl Work {
             s.present(self.paw, x, y, 255);
         }
         unsafe { ShowWindow(self.paw, SW_SHOWNOACTIVATE) };
+    }
+
+    /// Сторож (раз в 3 с). Windows молча снимает перехват, если поток перехвата
+    /// не ответил вовремя (под нагрузкой, после сна), и никак об этом не сообщает.
+    /// Замечаем так: Windows получала ввод, а перехват его не видел.
+    fn watch(&mut self) {
+        if !ON.load(Ordering::Relaxed) {
+            self.ping = None;
+            return;
+        }
+        let now = tick();
+        if let Some(sent) = self.ping {
+            if !later(sent, HOOK_PONG.load(Ordering::Relaxed), 0) {
+                self.ping = None; // поток ответил и поставил перехват заново
+            } else if later(now, sent, 3000) {
+                // поток перехвата не отвечает — запускаем новый, старый уйдёт сам, если очнётся
+                self.ping = None;
+                self.log(1, "свитчер: поток перехвата завис — запустил новый");
+                spawn_hook();
+            }
+            return;
+        }
+        let Some(input) = last_input() else { return };
+        if !later(input, HOOK_SEEN.load(Ordering::Relaxed), 1500) {
+            return; // перехват видит ввод — всё хорошо
+        }
+        // ввод был, а перехват молчит. Бывает и честно (окно администратора, экран
+        // блокировки) — поэтому ставим заново не чаще раза в 30 с.
+        if self.rehooked.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        self.rehooked = Some(Instant::now());
+        self.log(0, "свитчер: перехват клавиатуры пропал — ставлю заново");
+        self.ping = Some(now);
+        post(&HOOK_THREAD, M_REHOOK);
+    }
+
+    /// В журнал — не чаще раза в 10 минут.
+    fn log(&mut self, kind: usize, msg: &str) {
+        if self.logged[kind].is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+            self.logged[kind] = Some(Instant::now());
+            crate::mood::note(msg);
+        }
     }
 
     /// Выключили — всё забыть; сочетание для выделенного занять или отпустить.
@@ -900,8 +1015,27 @@ fn convert_selection() {
 
 // ---------------------------------------------------------------- перехват
 
+/// Буфер для перехвата: ждать нельзя (Windows снимет перехват), поэтому
+/// если буфер занят — нажатие пропускаем, а буфер потом сбрасываем.
+fn buf_now() -> Option<std::sync::MutexGuard<'static, Buf>> {
+    match BUF.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            BUF_LOST.store(true, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+/// Перехват этого потока — нынешний (не старый, который завис и очнулся).
+fn current_hook() -> bool {
+    HOOK_THREAD.load(Ordering::Relaxed) == unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
 unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
+    if code == HC_ACTION as i32 && current_hook() {
+        HOOK_SEEN.store(tick(), Ordering::Relaxed);
         let k = &*(lp as *const KBDLLHOOKSTRUCT);
         // искусственные нажатия (свои, программ-автонаборщиков) не считаем;
         // тестовому котику (своя папка настроек) чужие можно — так его проверяют
@@ -920,7 +1054,9 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                 }
             }
             if down {
-                lock(&BUF).key(k.vkCode);
+                if let Some(mut b) = buf_now() {
+                    b.key(k.vkCode);
+                }
             }
         }
     }
@@ -928,50 +1064,77 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
-        // клик переносит курсор ввода — прошлые нажатия уже не про это место
-        lock(&BUF).reset();
+    if code == HC_ACTION as i32 && current_hook() {
+        HOOK_SEEN.store(tick(), Ordering::Relaxed);
+        if matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+            // клик переносит курсор ввода — прошлые нажатия уже не про это место
+            match buf_now() {
+                Some(mut b) => b.reset(),
+                None => BUF_LOST.store(true, Ordering::Relaxed),
+            }
+        }
     }
     CallNextHookEx(null_mut(), code, wp, lp)
 }
 
 /// Поток перехвата: только ставит перехват и крутит очередь сообщений —
-/// Windows отключает перехват, если поток долго не отвечает.
-fn hook_main() {
+/// Windows снимает перехват, если поток долго не отвечает. Поэтому приоритет
+/// высокий, а блокировок в перехвате нет. Сторож в рабочем потоке замечает,
+/// что перехват пропал, и просит поставить заново (или запускает новый поток).
+fn hook_main(gen: u32) {
+    use windows_sys::Win32::System::Threading::*;
     unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         // очередь сообщений — до того, как другие узнают номер потока
         let mut pm: MSG = std::mem::zeroed();
         PeekMessageW(&mut pm, null_mut(), 0, 0, PM_NOREMOVE);
-        HOOK_THREAD.store(windows_sys::Win32::System::Threading::GetCurrentThreadId(), Ordering::Relaxed);
+        HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
         let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
         let (mut kb, mut mouse): (HHOOK, HHOOK) = (null_mut(), null_mut());
+        let unhook = |kb: &mut HHOOK, mouse: &mut HHOOK| {
+            if !kb.is_null() {
+                UnhookWindowsHookEx(*kb);
+            }
+            if !mouse.is_null() {
+                UnhookWindowsHookEx(*mouse);
+            }
+            *kb = null_mut();
+            *mouse = null_mut();
+        };
         let sync = |kb: &mut HHOOK, mouse: &mut HHOOK, again: bool| {
             let on = ON.load(Ordering::Relaxed);
-            if !kb.is_null() && (!on || again) {
-                UnhookWindowsHookEx(*kb);
-                UnhookWindowsHookEx(*mouse);
-                *kb = null_mut();
-                *mouse = null_mut();
+            if !on || again {
+                unhook(kb, mouse);
             }
-            if on && kb.is_null() {
+            if on && (kb.is_null() || mouse.is_null()) {
+                unhook(kb, mouse);
+                HOOK_SEEN.store(tick(), Ordering::Relaxed);
                 *kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0);
                 *mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0);
-                lock(&BUF).caps = GetKeyState(VK_CAPITAL as i32) & 1 != 0;
+                if let Some(mut b) = buf_now() {
+                    b.caps = GetKeyState(VK_CAPITAL as i32) & 1 != 0;
+                }
             }
+            HOOK_PONG.store(tick(), Ordering::Relaxed);
         };
         sync(&mut kb, &mut mouse, false);
-        // раз в 10 минут ставим перехват заново: Windows могла его тихо снять
+        // раз в 10 минут ставим перехват заново — на всякий случай, сторож замечает быстрее
         let timer = SetTimer(null_mut(), 0, 600_000, None);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if HOOK_GEN.load(Ordering::Relaxed) != gen {
+                break; // этот поток зависал, вместо него уже новый
+            }
             match m.message {
                 M_CONFIG => sync(&mut kb, &mut mouse, false),
+                M_REHOOK => sync(&mut kb, &mut mouse, true),
                 WM_TIMER if m.wParam == timer => sync(&mut kb, &mut mouse, true),
                 _ => {
                     DispatchMessageW(&m);
                 }
             }
         }
+        unhook(&mut kb, &mut mouse);
     }
 }
 
@@ -979,6 +1142,8 @@ unsafe extern "system" fn paw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     if msg == WM_TIMER {
         if wp == T_HIDE {
             with_work(|w| w.hide());
+        } else if wp == T_WATCH {
+            with_work(|w| w.watch());
         } else if wp == T_IDLE {
             with_work(|w| {
                 if w.speller.as_ref().is_some_and(|sp| sp.used.elapsed() > SPELLER_IDLE) {
@@ -1022,7 +1187,8 @@ fn work_main() {
         let title = wide("Лапка котика");
         let paw = CreateWindowExW(ex, cls.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null());
         SetTimer(paw, T_IDLE, 30_000, None);
-        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None }));
+        SetTimer(paw, T_WATCH, 3000, None);
+        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None, ping: None, rehooked: None, logged: [None; 2] }));
         with_work(|w| w.sync());
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -1078,9 +1244,18 @@ mod tests {
         assert_eq!(judge("руддщ", Lang::Ru, dict), Verdict::Wrong(Lang::En));
         assert_eq!(judge("hello", Lang::En, dict), Verdict::Right);
         assert_eq!(judge("привет", Lang::Ru, dict), Verdict::Right);
-        assert_eq!(judge("qwzx", Lang::En, dict), Verdict::Unknown);
+        assert_eq!(judge("qwzx", Lang::En, dict), Verdict::Odd);
         assert_eq!(judge("z", Lang::En, dict), Verdict::Short);
-        assert_eq!(judge("123", Lang::En, dict), Verdict::Unknown);
+        assert_eq!(judge("123", Lang::En, dict), Verdict::Short);
+        assert_eq!(judge("a1b2", Lang::En, dict), Verdict::Unknown);
+        // «[p» → «хз»: обрезанное «p» — английское слово, но целиком это «хз»
+        let dict2 = |l: Lang, w: &str| match l {
+            Lang::Ru => w == "хз",
+            Lang::En => ["p", "hello"].contains(&w),
+        };
+        assert_eq!(judge("[p", Lang::En, dict2), Verdict::Wrong(Lang::Ru));
+        // «hello,» — запятая в русской это «б», но «руддщб» не слово: остаётся правильным
+        assert_eq!(judge("hello,", Lang::En, dict2), Verdict::Right);
         // «дела?» набрано в английской: «ltkf,» → «делаб»? нет: «,» — это «б». Знак на краю не мешает:
         assert_eq!(judge("rfr", Lang::En, dict), Verdict::Wrong(Lang::Ru));
     }
@@ -1096,5 +1271,20 @@ mod tests {
         assert!(!sp.ok(Lang::En, "ghbdtn"));
         assert_eq!(judge("ghbdtn", Lang::En, |l, w| sp.ok(l, w)), Verdict::Wrong(Lang::Ru));
         assert_eq!(judge("yt", Lang::En, |l, w| sp.ok(l, w)), Verdict::Wrong(Lang::Ru));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_phrase_never_breaks() {
+        // фраза, на которой лапка пропадала: «продумтаь работу я хз вот к»
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
+        let mut sp = Speller::new().expect("словари Windows");
+        for w in "ghjlevnfm hf,jne z [p djn r ytn yf[th rjgbhjdfnm ckjdj gjkmpjdfntkm".split(' ') {
+            let v = judge(w, Lang::En, |l, x| sp.ok(l, x));
+            assert!(!matches!(v, Verdict::Right | Verdict::Unknown), "{w}: {v:?}");
+        }
+        for w in "hello, world don't (test) it's am".split(' ') {
+            assert_eq!(judge(w, Lang::En, |l, x| sp.ok(l, x)), Verdict::Right, "{w}");
+        }
     }
 }

@@ -1,0 +1,1860 @@
+//! «Кошкин дом» — окно котика со страницами слева. Здесь общее: окно,
+//! цвета и шрифты, рисование, кнопки, клики, предпросмотр. Страницы —
+//! в `pages/`, каждая своим `impl Home`.
+//!
+//! Окно обычное: заголовок Windows, сворачивается, есть на панели задач.
+//! Содержимое рисует свой растеризатор, как плашку котика и меню. Цифры
+//! приносит котик раз в секунду (`update`), пока окно открыто.
+
+use crate::audio::{self, Ears, Vol};
+use crate::app::CatState;
+use crate::canvas::{Canvas, Mask};
+use crate::config::City;
+use crate::fleas;
+use crate::litter;
+use crate::alarm;
+use std::time::{Duration, Instant};
+use crate::config::{Overlay as EyeCfg, OVERLAY_ITEMS};
+use crate::overlay;
+use crate::scene::px;
+use crate::sensors::*;
+use crate::sprites::{icons, Img, Sprites};
+use std::collections::HashMap;
+use crate::text::{font_face, render};
+use crate::win::{light_apps, wide};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ptr::{null, null_mut};
+use std::rc::Rc;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+mod pages;
+
+const CLASS: &str = "ClaudeCatHome";
+/// Размер окна (логические пиксели) и ширина боковой панели.
+const W: i32 = 920;
+const H: i32 = 650;
+const SIDE: i32 = 212;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Поиск города закончился (результат в коробке) и Enter в поле города.
+const WM_APP_FOUND: u32 = WM_APP + 40;
+const WM_APP_SEARCH: u32 = WM_APP + 41;
+/// Пришёл результат проверки файла (в коробке).
+const WM_APP_CHECK: u32 = WM_APP + 42;
+
+/// Проверка файла на странице «Блохи».
+#[derive(Clone, Default)]
+struct Check {
+    path: String,
+    name: String,
+    pids: Vec<u32>,
+    desc: String,
+    sign: Option<fleas::Sign>,
+    sha: Option<String>,
+    /// Подпись, описание и отпечаток уже посчитаны.
+    hashed: bool,
+    defender: Option<fleas::Defender>,
+    kill_confirm: Option<Instant>,
+    killed: Option<usize>,
+}
+
+enum CheckMsg {
+    Info { path: String, sign: fleas::Sign, desc: String, sha: Option<String> },
+    Defender { path: String, res: fleas::Defender },
+}
+const MONTHS: [&str; 12] = [
+    "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря",
+];
+/// Таймер живых индикаторов на странице «Уши».
+const T_EARS: usize = 7;
+const EARS_MS: u32 = 50;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Meter,
+    Eye,
+    Ears,
+    Cat,
+    Fleas,
+    Litter,
+    Alarm,
+    Tg,
+    Switch,
+    Tips,
+    Updates,
+}
+
+/// Разделы боковой панели. Без страницы — «скоро».
+const SECTIONS: &[(Option<Page>, &str, &str)] = &[
+    (Some(Page::Meter), "Мурометр", "meter"),
+    (Some(Page::Tips), "Советы кота", "tips"),
+    (Some(Page::Eye), "Котоглаз", "eye"),
+    (Some(Page::Fleas), "Блохи", "flea"),
+    (Some(Page::Litter), "Лоток", "litter"),
+    (Some(Page::Updates), "Обновления", "upd"),
+    (Some(Page::Ears), "Уши", "ears"),
+    (Some(Page::Alarm), "Будильник", "alarm"),
+    (Some(Page::Tg), "Telegram", "tg"),
+    (Some(Page::Switch), "Мяу-свитчер", "keys"),
+    (Some(Page::Cat), "Котик", "paw"),
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Nav(Page),
+    EyeOn,
+    Corner(u8),
+    Dx(i32),
+    Dy(i32),
+    Row(bool),
+    Big(bool),
+    Item(usize),
+    OutDev(usize),
+    InDev(usize),
+    Slider(Vol),
+    Mute(Vol),
+    Settings(&'static str),
+    CitySearch,
+    CityPick(usize),
+    CityOff,
+    BdayOn,
+    BdayDay(i8),
+    BdayMonth(i8),
+    Chatty(u8),
+    Inspect(u16),
+    CheckClose,
+    Reveal,
+    VtOpen,
+    VtUpload,
+    Kill,
+    Clean,
+    EmptyBin,
+    OldFile(u16),
+    OpenDownloads,
+    AlarmAdd,
+    AlarmDel(u32),
+    AlarmSound,
+    AlarmTry(u8),
+    StartToggle(u16),
+    StartDel(u16),
+    StartBack(u16),
+    VoiceOn,
+    VoiceRetry,
+    VoiceDelete,
+    VoiceKey,
+    TgBotFather,
+    TgPaste,
+    TgOpenBot,
+    TgPref(u8),
+    SwOn,
+    SwKey,
+    SwSkip(u16),
+    SwLang,
+    TgTest,
+    TgOff,
+    TipScan,
+    TipAll,
+    TipUndoAll,
+    TipDo(u16),
+    TipUndo(u16),
+    TipInstall(u16),
+    TipRemove(u16),
+    UpdCheck,
+    UpdAll,
+    UpdOne(u16),
+    UpdStore,
+}
+
+// ---------------------------------------------------------------- цвета и шрифты
+
+struct Pal {
+    bg: u32,
+    side: u32,
+    card: u32,
+    border: u32,
+    text: u32,
+    sub: u32,
+    accent: u32,
+    accent_soft: u32,
+    on_accent: u32,
+    track: u32,
+    hover: u32,
+    warn: u32,
+    bad: u32,
+    screen: u32,
+}
+
+fn palette(light: bool) -> Pal {
+    if light {
+        Pal {
+            bg: 0xFFFFF6EC,
+            side: 0xFFFBEADB,
+            card: 0xFFFFFFFF,
+            border: 0xFFF0D9C4,
+            text: 0xFF2E1C12,
+            sub: 0xFF7D6252,
+            accent: 0xFFE07434,
+            accent_soft: 0x2EE07434,
+            on_accent: 0xFFFFFFFF,
+            track: 0xFFF5E6D8,
+            hover: 0x14000000,
+            warn: 0xFFC98A0E,
+            bad: 0xFFD2483A,
+            screen: 0xFF3A4654,
+        }
+    } else {
+        Pal {
+            bg: 0xFF2A2220,
+            side: 0xFF231C1A,
+            card: 0xFF372E2A,
+            border: 0xFF4D4039,
+            text: 0xFFFAF1EA,
+            sub: 0xFFC9B6A8,
+            accent: 0xFFEE8C52,
+            accent_soft: 0x3AEE8C52,
+            on_accent: 0xFF2A1A12,
+            track: 0xFF4A3D37,
+            hover: 0x1EFFFFFF,
+            warn: 0xFFF0C04A,
+            bad: 0xFFF07A6A,
+            screen: 0xFF1C2630,
+        }
+    }
+}
+
+struct Fonts {
+    icon: HFONT,
+    title: HFONT,
+    head: HFONT,
+    body: HFONT,
+    bold: HFONT,
+    small: HFONT,
+    big: HFONT,
+    mid: HFONT,
+}
+
+impl Fonts {
+    fn new(dpi: u32) -> Fonts {
+        let f = |face: &str, size: i32, weight: i32| font_face(face, px(size, dpi), weight, false);
+        // старые шрифты удаляются, их номера могут достаться новым
+        MASKS.with(|m| m.borrow_mut().clear());
+        Fonts {
+            icon: f("Segoe MDL2 Assets", 16, 400),
+            title: f("Segoe UI Variable Display", 26, 600),
+            head: f("Segoe UI Variable Text", 13, 600),
+            body: f("Segoe UI Variable Text", 13, 400),
+            bold: f("Segoe UI Variable Text", 13, 600),
+            small: f("Segoe UI Variable Text", 12, 400),
+            big: f("Segoe UI Variable Display", 30, 600),
+            mid: f("Segoe UI Variable Display", 20, 600),
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in [self.icon, self.title, self.head, self.body, self.bold, self.small, self.big, self.mid] {
+            unsafe { DeleteObject(f as _) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------- рисование
+
+thread_local! {
+    /// Готовые строки: «Уши» перерисовываются 20 раз в секунду.
+    static MASKS: RefCell<HashMap<(String, usize, i32), Rc<Mask>>> = RefCell::new(HashMap::new());
+}
+
+fn mask_of(s: &str, f: HFONT, max_w: i32) -> Rc<Mask> {
+    MASKS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 3000 {
+            m.clear();
+        }
+        m.entry((s.to_string(), f as usize, max_w)).or_insert_with(|| Rc::new(render(s, f, max_w))).clone()
+    })
+}
+
+/// Текст не шире `max_w` (длинный обрезается многоточием).
+#[allow(clippy::too_many_arguments)]
+fn text_w(c: &mut Canvas, s: &str, f: HFONT, x: i32, y: i32, max_w: i32, color: u32) -> (i32, i32) {
+    let m = mask_of(s, f, max_w.max(1));
+    c.mask(&m, x, y, color);
+    (m.w, m.h)
+}
+
+/// Текст левым верхним углом в (x, y). Возвращает (ширина, высота).
+fn text(c: &mut Canvas, s: &str, f: HFONT, x: i32, y: i32, color: u32) -> (i32, i32) {
+    let m = mask_of(s, f, 4000);
+    c.mask(&m, x, y, color);
+    (m.w, m.h)
+}
+
+/// Текст, прижатый правым краем к `right`.
+fn text_r(c: &mut Canvas, s: &str, f: HFONT, right: i32, y: i32, color: u32) -> i32 {
+    let m = mask_of(s, f, 4000);
+    c.mask(&m, right - m.w, y, color);
+    m.w
+}
+
+fn text_c(c: &mut Canvas, s: &str, f: HFONT, cx: i32, cy: i32, color: u32) {
+    let m = mask_of(s, f, 4000);
+    c.mask(&m, cx - m.w / 2, cy - m.h / 2, color);
+}
+
+/// Разбивает текст на строки не шире `max_w`.
+fn wrap(s: &str, f: HFONT, max_w: i32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in s.split(' ') {
+        let try_line = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if !cur.is_empty() && mask_of(&try_line, f, 4000).w > max_w {
+            lines.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        } else {
+            cur = try_line;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Текст с переносом по словам. Возвращает высоту.
+fn para(c: &mut Canvas, s: &str, f: HFONT, x: i32, y: i32, max_w: i32, color: u32) -> i32 {
+    let mut h = 0;
+    for l in wrap(s, f, max_w) {
+        let (_, lh) = text(c, &l, f, x, y + h, color);
+        h += lh;
+    }
+    h
+}
+
+/// Высота `para`, ничего не рисуя.
+fn para_h(s: &str, f: HFONT, max_w: i32) -> i32 {
+    wrap(s, f, max_w).iter().map(|l| mask_of(l, f, 4000).h).sum()
+}
+
+/// Значок «Советы кота»: лампочка.
+fn bulb_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32, cy as f32);
+    c.ellipse(x, y - p(3.0), p(8.0), p(8.0), 0xFFFF_C83D);
+    c.ellipse(x - p(2.5), y - p(5.5), p(2.5), p(2.5), 0xFFFF_EFA8);
+    c.round_rect((x - p(4.5)) as i32, (y + p(4.0)) as i32, p(9.0) as i32, p(3.0) as i32, p(1.0), 0xFF9A_A3AE);
+    c.round_rect((x - p(3.5)) as i32, (y + p(7.5)) as i32, p(7.0) as i32, p(2.5) as i32, p(1.0), 0xFF7B_8490);
+}
+
+/// Значок «Обновления»: зелёный квадрат со стрелкой вверх.
+fn upd_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32, cy as f32);
+    c.round_rect((x - p(9.0)) as i32, (y - p(9.0)) as i32, p(18.0) as i32, p(18.0) as i32, p(5.0), 0xFF3F_B97A);
+    c.poly(&[(x, y - p(6.0)), (x + p(5.5), y), (x + p(2.0), y), (x + p(2.0), y + p(5.5)), (x - p(2.0), y + p(5.5)), (x - p(2.0), y), (x - p(5.5), y)], 0xFFFF_FFFF);
+}
+
+/// «1 раз», «2 раза», «5 раз».
+fn plural<'a>(n: u64, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    match (n % 10, n % 100) {
+        (1, x) if x != 11 => one,
+        (2..=4, x) if !(12..=14).contains(&x) => few,
+        _ => many,
+    }
+}
+
+fn card(c: &mut Canvas, pal: &Pal, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
+    let r = px(12, dpi) as f32;
+    c.round_rect(x, y, w, h, r, pal.border);
+    c.round_rect(x + 1, y + 1, w - 2, h - 2, r - 1.0, pal.card);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bar(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, frac: f32, color: u32, track: u32) {
+    let r = h as f32 / 2.0;
+    c.round_rect(x, y, w, h, r, track);
+    let fw = (w as f32 * frac.clamp(0.0, 1.0)).round() as i32;
+    if fw > 0 {
+        c.round_rect(x, y, fw.max(h), h, r, color);
+    }
+}
+
+/// График за последнюю минуту: заливка и линия, новые значения справа.
+#[allow(clippy::too_many_arguments)]
+fn spark(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, data: &VecDeque<f32>, max: f32, color: u32, fill: bool) {
+    if data.len() < 2 || w < 2 || max <= 0.0 {
+        return;
+    }
+    let n = HISTORY as f32;
+    let start = HISTORY - data.len();
+    let at = |col: i32| -> Option<f32> {
+        let t = col as f32 / (w - 1) as f32 * (n - 1.0) - start as f32;
+        if t < 0.0 {
+            return None;
+        }
+        let i = t.floor() as usize;
+        let k = t - i as f32;
+        let a = data[i.min(data.len() - 1)];
+        let b = data[(i + 1).min(data.len() - 1)];
+        Some(a + (b - a) * k)
+    };
+    let soft = (color & 0x00FF_FFFF) | 0x3000_0000;
+    let mut prev: Option<i32> = None;
+    for col in 0..w {
+        let Some(v) = at(col) else { continue };
+        let yv = y + h - ((v / max).clamp(0.0, 1.0) * (h - 2) as f32).round() as i32 - 1;
+        if fill {
+            c.fill_rect(x + col, yv, 1, y + h - yv, soft);
+        }
+        let (top, bot) = match prev {
+            Some(p) => (p.min(yv), p.max(yv)),
+            None => (yv, yv),
+        };
+        c.fill_rect(x + col, top - 1, 1, bot - top + 2, color);
+        prev = Some(yv);
+    }
+}
+
+/// Уровень сигнала для полоски: шкала в децибелах, от −50 дБ до 0.
+fn loud(peak: f32) -> f32 {
+    if peak <= 0.0 {
+        return 0.0;
+    }
+    (1.0 + 20.0 * peak.log10() / 50.0).clamp(0.0, 1.0)
+}
+
+fn level_color(pal: &Pal, v: f32, warn: f32, bad: f32, normal: u32) -> u32 {
+    if v >= bad {
+        pal.bad
+    } else if v >= warn {
+        pal.warn
+    } else {
+        normal
+    }
+}
+
+// ---------------------------------------------------------------- окно
+
+struct Home {
+    hwnd: HWND,
+    dpi: u32,
+    page: Page,
+    light: bool,
+    pal: Pal,
+    fonts: Fonts,
+    cat: Option<Img>,
+    icons: HashMap<String, Img>,
+    icon: HICON,
+    snap: Snapshot,
+    hist: History,
+    ready: bool,
+    eye: EyeCfg,
+    hotkey_ok: bool,
+    hits: Vec<(i32, i32, i32, i32, Hit)>,
+    hover: Option<Hit>,
+    tracking: bool,
+    scroll: i32,
+    content_h: i32,
+    /// Звук: живые объекты Windows (только пока открыта страница) и что показать.
+    ears: Option<Ears>,
+    ev: audio::View,
+    ear_tick: u32,
+    ear_sig: Vec<u8>,
+    /// Ползунки: где дорожка (x, ширина) — и какой сейчас тащат.
+    tracks: Vec<(Vol, i32, i32)>,
+    drag: Option<Vol>,
+    /// Страница «Котик»: настройки, поле города и что нашлось.
+    kitty: Option<CatState>,
+    edit: HWND,
+    edit_want: (i32, i32, i32, i32),
+    edit_at: (i32, i32, i32, i32),
+    found: Vec<City>,
+    note: String,
+    searching: bool,
+    /// Страница «Блохи»: последний осмотр, открытая проверка, на что можно нажать, значки программ.
+    fleas: Option<fleas::Report>,
+    check: Option<Check>,
+    targets: Vec<(String, String, Vec<u32>)>,
+    exe_icons: HashMap<String, Option<Rc<Img>>>,
+    /// Страница «Лоток»: последний подсчёт, сколько убрано за всё время, «Точно?» у Корзины.
+    litter: Option<litter::Report>,
+    litter_total: u64,
+    litter_busy: bool,
+    litter_done: Option<litter::Cleaned>,
+    bin_confirm: Option<Instant>,
+    /// «Точно?» у «Удалить…» в Советах: какой совет и когда нажали.
+    tip_confirm: Option<(u16, Instant)>,
+    /// Страницу только что открыли — пересчитать мусор.
+    litter_seen: bool,
+    /// Страница «Будильник»: список, звук, что ответил котик на фразу.
+    alarms: Vec<alarm::Item>,
+    alarm_sound: bool,
+    alarm_note: (String, bool),
+    /// Для какой страницы создано поле ввода (у города и будильника разные подсказки).
+    edit_page: Option<Page>,
+    /// Автозагрузка на «Блохах»: строки как нарисованы, «Убрать?», что ответила Windows, убранное.
+    start_rows: Vec<fleas::Startup>,
+    start_confirm: Option<(String, Instant)>,
+    start_note: String,
+    removed: Vec<crate::autorun::Removed>,
+    /// Голос: включён, удалось ли занять клавишу, что с моделью.
+    voice_on: bool,
+    voice_key: Option<bool>,
+    voice_model: crate::voice::Model,
+    /// Сочетание голоса, ждём ли новое, что сказать про него (текст, предупреждение ли).
+    voice_combo: crate::keys::Combo,
+    key_capture: bool,
+    voice_note: (String, bool),
+    /// Telegram: (токен есть, чат, имя, писать ли, только когда нет), что с ботом,
+    /// что сказать под кнопками (текст, предупреждение ли), «Точно?» у «Отключить».
+    tg: (bool, i64, String, [bool; 6]),
+    tg_status: crate::telegram::Status,
+    tg_note: (String, bool),
+    tg_confirm: Option<Instant>,
+    /// Мяу-свитчер: (включён, исключения, сочетание), где была лапка, что сказать про сочетание,
+    /// какие программы в списке (для кнопок), ждём ли сочетание для него (а не для голоса).
+    sw: (bool, Vec<String>, crate::keys::Combo),
+    sw_seen: Vec<(String, u32)>,
+    sw_note: (String, bool),
+    sw_rows: Vec<String>,
+    capture_sw: bool,
+}
+
+thread_local! {
+    static HOME: RefCell<Option<Home>> = const { RefCell::new(None) };
+}
+
+fn with_home<R>(f: impl FnOnce(&mut Home) -> R) -> Option<R> {
+    HOME.with(|h| h.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+pub fn is_open() -> bool {
+    HOME.with(|h| h.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Свежие цифры от котика.
+pub fn update(snap: &Snapshot, hist: &History) {
+    with_home(|h| {
+        h.snap = snap.clone();
+        h.hist = hist.clone();
+        h.ready = true;
+        if h.page == Page::Cat {
+            h.refresh_kitty();
+        }
+        // пока мышь над списком, строки не переставляем — чтобы не нажать не туда
+        if h.page == Page::Fleas && !matches!(h.hover, Some(Hit::Inspect(_) | Hit::StartToggle(_) | Hit::StartDel(_) | Hit::StartBack(_))) {
+            h.fleas = fleas::latest();
+        }
+        if h.page == Page::Litter {
+            h.refresh_litter();
+        }
+        if matches!(h.page, Page::Alarm | Page::Tg) {
+            h.refresh_alarms();
+        }
+        if h.page == Page::Switch {
+            h.refresh_switch();
+        }
+        h.invalidate();
+    });
+}
+
+/// Будильники поменялись (добавили, прозвенел, ответили).
+pub fn alarms_changed() {
+    with_home(|h| {
+        if matches!(h.page, Page::Alarm | Page::Tg) {
+            h.refresh_alarms();
+            h.invalidate();
+        }
+    });
+}
+
+/// Пример списка для предпросмотра.
+fn demo_alarms() -> Vec<alarm::Item> {
+    let now = alarm::local_now();
+    let it = |id, kind, label: &str, at, every, span| alarm::Item { id, kind, label: label.into(), at, every, span };
+    vec![
+        it(1, alarm::Kind::Timer, "Чай", now + 1200, 0, 1200),
+        it(2, alarm::Kind::Alarm, "Созвон с командой", now - now.rem_euclid(86400) + 18 * 3600 + 86400, 0, 0),
+        it(3, alarm::Kind::Remind, "Попить воды", now + 2400, 3600, 0),
+    ]
+}
+
+/// Настройки Котоглаза поменялись (горячей клавишей или здесь).
+pub fn eye_changed() {
+    with_home(|h| {
+        h.refresh_eye();
+        h.invalidate();
+    });
+}
+
+impl Home {
+    fn p(&self, v: i32) -> i32 {
+        px(v, self.dpi)
+    }
+
+    fn invalidate(&self) {
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    fn refresh_eye(&mut self) {
+        if let Some((cfg, ok)) = crate::app::overlay_state() {
+            self.eye = cfg;
+            self.hotkey_ok = ok;
+        }
+    }
+
+    fn set_dpi(&mut self, dpi: u32) {
+        self.dpi = dpi;
+        self.fonts = Fonts::new(dpi);
+        let face = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) } - 2;
+        let sprites = Sprites::new(px(58, dpi), face);
+        self.cat = sprites.frame("idle", 0).map(clone_img);
+        self.icons = icons(px(22, dpi));
+        let icon = sprites.frame("face_happy", 0).map(make_icon).unwrap_or(null_mut());
+        if !icon.is_null() {
+            unsafe {
+                SendMessageW(self.hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+                SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+                if !self.icon.is_null() {
+                    DestroyIcon(self.icon);
+                }
+            }
+            self.icon = icon;
+        }
+    }
+
+    fn apply_theme(&mut self) {
+        self.light = light_apps();
+        self.pal = palette(self.light);
+        let (fg, bg) = (self.pal.text, self.pal.track);
+        let cref = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+        let brush = unsafe { CreateSolidBrush(cref(bg)) } as isize;
+        let old = EDIT_COLORS.with(|c| c.replace((brush, fg, bg))).0;
+        if old != 0 {
+            unsafe { DeleteObject(old as _) };
+        }
+        if !self.edit.is_null() {
+            unsafe { InvalidateRect(self.edit, null(), 1) };
+        }
+        let cref = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+        let dark: i32 = (!self.light) as i32;
+        let (cap, txt, brd) = (cref(self.pal.side), cref(self.pal.text), cref(self.pal.border));
+        unsafe {
+            DwmSetWindowAttribute(self.hwnd, 20, &dark as *const i32 as _, 4); // тёмный заголовок
+            DwmSetWindowAttribute(self.hwnd, 35, &cap as *const u32 as _, 4); // цвет заголовка
+            DwmSetWindowAttribute(self.hwnd, 36, &txt as *const u32 as _, 4); // цвет текста заголовка
+            DwmSetWindowAttribute(self.hwnd, 34, &brd as *const u32 as _, 4); // рамка
+        }
+    }
+
+    fn client(&self) -> (i32, i32) {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetClientRect(self.hwnd, &mut r) };
+        (r.right - r.left, r.bottom - r.top)
+    }
+
+    fn paint(&mut self, dc: HDC) {
+        let (w, h) = self.client();
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let mut c = Canvas::new(w, h, self.pal.bg);
+        self.hits.clear();
+        self.tracks.clear();
+        let max_scroll = (self.content_h - h).max(0);
+        self.scroll = self.scroll.clamp(0, max_scroll);
+        let bottom = match self.page {
+            Page::Meter => self.meter(&mut c),
+            Page::Eye => self.eye_page(&mut c),
+            Page::Ears => self.ears_page(&mut c),
+            Page::Cat => self.cat_page(&mut c),
+            Page::Fleas => self.flea_page(&mut c),
+            Page::Litter => self.litter_page(&mut c),
+            Page::Alarm => self.alarm_page(&mut c),
+            Page::Tg => self.tg_page(&mut c),
+            Page::Switch => self.switch_page(&mut c),
+            Page::Tips => self.tips_page(&mut c),
+            Page::Updates => self.updates_page(&mut c),
+        };
+        self.content_h = bottom + self.scroll + self.p(28);
+        if self.content_h > h {
+            let dpi = self.dpi;
+            let p = move |v: i32| px(v, dpi);
+            let track_h = h - p(16);
+            let th = (track_h * h / self.content_h).max(p(30));
+            let ty = p(8) + (track_h - th) * self.scroll / (self.content_h - h).max(1);
+            c.round_rect(w - p(8), ty, p(4), th, p(2) as f32, self.pal.border);
+        }
+        self.sidebar(&mut c, h);
+        unsafe {
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB as _;
+            SetDIBitsToDevice(dc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, c.px.as_ptr() as _, &bi, DIB_RGB_COLORS);
+        }
+    }
+
+    fn hit(&mut self, x: i32, y: i32, w: i32, h: i32, what: Hit) -> bool {
+        self.hits.push((x, y, w, h, what));
+        self.hover == Some(what)
+    }
+
+    fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|&&(hx, hy, hw, hh, _)| x >= hx && x < hx + hw && y >= hy && y < hy + hh)
+            .map(|h| h.4)
+    }
+
+    fn sidebar(&mut self, c: &mut Canvas, h: i32) {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let sw = p(SIDE);
+        c.fill_rect(0, 0, sw, h, self.pal.side);
+        c.fill_rect(sw - 1, 0, 1, h, self.pal.border);
+        let mut ty = p(24);
+        if let Some(img) = &self.cat {
+            c.image(img, p(18) - img.ox.min(0), p(20));
+            ty = p(20) + (img.h - p(40)) / 2;
+        }
+        let tx = p(18) + self.cat.as_ref().map_or(0, |i| i.w) + p(6);
+        let (_, th) = text(c, "Кошкин дом", self.fonts.bold, tx, ty, self.pal.text);
+        text(c, "котик следит за ПК", self.fonts.small, tx, ty + th, self.pal.sub);
+        let mut y = p(104);
+        for &(page, label, icon) in SECTIONS {
+            let (x, iw, ih) = (p(12), sw - p(24), p(38));
+            match page {
+                Some(pg) => {
+                    let active = self.page == pg;
+                    let hot = self.hit(x, y, iw, ih, Hit::Nav(pg));
+                    if active {
+                        c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.accent_soft);
+                    } else if hot {
+                        c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.hover);
+                    }
+                    match self.icons.get(icon) {
+                        Some(img) => c.image(img, x + p(17) - img.w / 2, y + (ih - img.h) / 2),
+                        None if icon == "tg" => c.plane((x + p(17)) as f32, (y + ih / 2) as f32, p(22) as f32, 0xFF6EC6F5, 0xFF2F8FD0),
+                        None if icon == "tips" => bulb_icon(c, x + p(17), y + ih / 2, dpi),
+                        None if icon == "upd" => upd_icon(c, x + p(17), y + ih / 2, dpi),
+                        None if active => c.paw((x + p(16)) as f32, (y + ih / 2) as f32, p(13) as f32, self.pal.accent),
+                        None => {}
+                    }
+                    let f = if active { self.fonts.bold } else { self.fonts.body };
+                    let col = if active { self.pal.accent } else { self.pal.text };
+                    let m = mask_of(label, f, 4000);
+                    c.mask(&m, x + p(36), y + (ih - m.h) / 2, col);
+                }
+                None => {
+                    if let Some(img) = self.icons.get(icon) {
+                        let (ix, iy) = (x + p(17) - img.w / 2, y + (ih - img.h) / 2);
+                        c.image(img, ix, iy);
+                        // ещё не готово — значок бледнее
+                        c.fill_rect(ix, iy, img.w, img.h, (self.pal.side & 0x00FF_FFFF) | 0x9900_0000);
+                    }
+                    let m = mask_of(label, self.fonts.body, 4000);
+                    c.mask(&m, x + p(36), y + (ih - m.h) / 2, self.pal.sub);
+                    let s = mask_of("скоро", self.fonts.small, 4000);
+                    c.mask(&s, x + iw - p(10) - s.w, y + (ih - s.h) / 2, (self.pal.sub & 0x00FF_FFFF) | 0x8C00_0000);
+                }
+            }
+            y += ih + p(2);
+        }
+    }
+
+    /// Заголовок страницы. Возвращает y, с которого начинается содержимое.
+    fn header(&self, c: &mut Canvas, x: i32, title: &str, sub: &str) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let y = p(22) - self.scroll;
+        let (_, th) = text(c, title, self.fonts.title, x, y, self.pal.text);
+        let (_, sh) = text(c, sub, self.fonts.body, x, y + th, self.pal.sub);
+        y + th + sh + p(18)
+    }
+
+    fn area(&self, cw: i32) -> (i32, i32) {
+        let x0 = self.p(SIDE) + self.p(28);
+        (x0, cw - x0 - self.p(28))
+    }
+
+    /// Поле ввода города — обычное поле Windows поверх нарисованной страницы.
+    fn sync_edit(&mut self) {
+        let want = matches!(self.page, Page::Cat | Page::Alarm | Page::Switch) && !self.hwnd.is_null();
+        unsafe {
+            // другая страница — другая подсказка в поле: пересоздаём
+            if !self.edit.is_null() && self.edit_page != Some(self.page) {
+                DestroyWindow(self.edit);
+                self.edit = null_mut();
+            }
+            if want && self.edit.is_null() {
+                let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+                let cls = wide("EDIT");
+                let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32;
+                self.edit = CreateWindowExW(0, cls.as_ptr(), null(), style, 0, 0, 1, 1, self.hwnd, null_mut(), hinst, null());
+                if !self.edit.is_null() {
+                    SendMessageW(self.edit, WM_SETFONT, self.fonts.body as usize, 1);
+                    self.edit_page = Some(self.page);
+                    let cue = wide(match self.page {
+                        Page::Alarm => "Например: через 20 мин чай",
+                        Page::Switch => "Набери в английской раскладке: ghbdtn rfr ltkf",
+                        _ => "Например, Киев",
+                    });
+                    SendMessageW(self.edit, 0x1501 /* EM_SETCUEBANNER */, 1, cue.as_ptr() as isize);
+                    let old = SetWindowLongPtrW(self.edit, GWLP_WNDPROC, edit_proc as *const () as isize);
+                    EDIT_OLD.with(|o| o.set(old));
+                    self.edit_at = (0, 0, 0, 0);
+                }
+            } else if !want && !self.edit.is_null() {
+                DestroyWindow(self.edit);
+                self.edit = null_mut();
+            }
+        }
+    }
+
+    fn sync_page(&mut self) {
+        self.sync_ears();
+        self.sync_edit();
+        let fleas_on = self.page == Page::Fleas && !self.hwnd.is_null() && unsafe { IsIconic(self.hwnd) } == 0;
+        fleas::set_fast(fleas_on);
+        if fleas_on {
+            self.fleas = fleas::latest();
+            self.removed = crate::autorun::removed();
+        }
+        if self.page == Page::Cat {
+            self.refresh_kitty();
+        }
+        if matches!(self.page, Page::Alarm | Page::Tg) {
+            self.refresh_alarms();
+        }
+        if self.page == Page::Switch {
+            self.refresh_switch();
+        }
+        if self.page == Page::Updates && !self.hwnd.is_null() {
+            crate::updates::refresh_if_old();
+        }
+        if self.page == Page::Tips && !self.hwnd.is_null() && crate::tips::view().scanned.is_none() {
+            crate::tips::scan();
+        }
+        let capture_page = if self.capture_sw { Page::Switch } else { Page::Alarm };
+        if self.page != capture_page && self.key_capture {
+            self.capture_keys(false);
+        }
+        let litter_on = self.page == Page::Litter && !self.hwnd.is_null();
+        if litter_on && !self.litter_seen {
+            litter::recount();
+            self.litter_done = None;
+        }
+        self.litter_seen = litter_on;
+        if litter_on {
+            self.refresh_litter();
+        }
+    }
+
+    /// Где должно стоять поле ввода (после перерисовки), если сдвинулось.
+    fn edit_move(&mut self) -> Option<(HWND, (i32, i32, i32, i32))> {
+        if self.edit.is_null() || self.edit_want == self.edit_at {
+            return None;
+        }
+        self.edit_at = self.edit_want;
+        Some((self.edit, self.edit_want))
+    }
+
+    /// Переключатель как в Windows.
+    fn switch(&self, c: &mut Canvas, x: i32, y: i32, on: bool) {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let (tw, th) = (p(44), p(24));
+        c.round_rect(x, y, tw, th, th as f32 / 2.0, if on { self.pal.accent } else { self.pal.track });
+        let kx = if on { x + tw - th / 2 } else { x + th / 2 };
+        let r = (th / 2 - p(3)) as f32;
+        c.ellipse(kx as f32, (y + th / 2) as f32, r, r, if on { self.pal.on_accent } else { self.pal.sub });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn button(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, label: &str, on: bool, what: Hit) {
+        let hot = self.hit(x, y, w, h, what);
+        let r = self.p(9) as f32;
+        let (bg, fg) = if on {
+            (self.pal.accent, self.pal.on_accent)
+        } else {
+            (self.pal.track, self.pal.text)
+        };
+        c.round_rect(x, y, w, h, r, bg);
+        if hot && !on {
+            c.round_rect(x, y, w, h, r, self.pal.hover);
+        }
+        text_c(c, label, if on { self.fonts.bold } else { self.fonts.body }, x + w / 2, y + h / 2, fg);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// «подпись [−] значение [+]»; `vw` — место под значение. Возвращает ширину.
+    fn stepper(&mut self, c: &mut Canvas, x: i32, y: i32, label: &str, value: &str, vw: i32, minus: Hit, plus: Hit) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let (lw, _) = text(c, label, self.fonts.small, x, y + p(6), self.pal.sub);
+        let bx = x + lw + p(10);
+        let bs = p(28);
+        self.button(c, bx, y, bs, bs, "−", false, minus);
+        text_c(c, value, self.fonts.bold, bx + bs + vw / 2, y + bs / 2, self.pal.text);
+        self.button(c, bx + bs + vw, y, bs, bs, "+", false, plus);
+        bx + bs * 2 + vw - x
+    }
+}
+
+/// Кладёт картинку с прозрачностью, обрезая по прямоугольнику.
+fn blit(dst: &mut Canvas, src: &Canvas, x0: i32, y0: i32, clip: RECT) {
+    for y in 0..src.h {
+        let yy = y0 + y;
+        if yy < clip.top.max(0) || yy >= clip.bottom.min(dst.h) {
+            continue;
+        }
+        for x in 0..src.w {
+            let xx = x0 + x;
+            if xx < clip.left.max(0) || xx >= clip.right.min(dst.w) {
+                continue;
+            }
+            let s = src.px[(y * src.w + x) as usize];
+            let a = s >> 24;
+            if a == 0 {
+                continue;
+            }
+            let i = (yy * dst.w + xx) as usize;
+            let d = dst.px[i];
+            let inv = 255 - a;
+            let ch = |sh: u32| ((s >> sh) & 0xFF) + (((d >> sh) & 0xFF) * inv + 127) / 255;
+            dst.px[i] = (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+        }
+    }
+}
+
+fn clone_img(i: &Img) -> Img {
+    Img { w: i.w, h: i.h, px: i.px.clone(), ox: i.ox, oy: i.oy }
+}
+
+/// Значок окна из мордочки котика (квадрат, прямая альфа).
+fn make_icon(img: &Img) -> HICON {
+    let s = img.w.max(img.h);
+    unsafe {
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = s;
+        bi.bmiHeader.biHeight = -s;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB as _;
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let color = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if color.is_null() || bits.is_null() {
+            return null_mut();
+        }
+        let out = std::slice::from_raw_parts_mut(bits as *mut u32, (s * s) as usize);
+        out.fill(0);
+        let (ox, oy) = ((s - img.w) / 2, (s - img.h) / 2);
+        for y in 0..img.h {
+            for x in 0..img.w {
+                let p = img.px[(y * img.w + x) as usize];
+                let a = p >> 24;
+                if a == 0 {
+                    continue;
+                }
+                let un = |sh: u32| ((((p >> sh) & 0xFF) * 255 + a / 2) / a).min(255);
+                out[((y + oy) * s + x + ox) as usize] = (a << 24) | (un(16) << 16) | (un(8) << 8) | un(0);
+            }
+        }
+        let mask = CreateBitmap(s, s, 1, 1, null());
+        let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(mask as _);
+        DeleteObject(color as _);
+        icon
+    }
+}
+
+/// «3 файла», «21 вещь».
+fn count(n: u64, one: &str, few: &str, many: &str) -> String {
+    let w = match (n % 10, n % 100) {
+        (_, 11..=14) => many,
+        (1, _) => one,
+        (2..=4, _) => few,
+        _ => many,
+    };
+    // 18342 → «18 342»
+    let digits = n.to_string();
+    let mut num = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && n >= 10_000 && (digits.len() - i).is_multiple_of(3) {
+            num.push('\u{a0}');
+        }
+        num.push(ch);
+    }
+    format!("{num} {w}")
+}
+
+/// «40 дн. назад», «4 мес. назад», «2 года назад».
+fn ago(days: u32) -> String {
+    match days {
+        0..=59 => format!("{days} дн. назад"),
+        60..=364 => format!("{} мес. назад", days / 30),
+        _ => format!("{} назад", count((days / 365) as u64, "год", "года", "лет")),
+    }
+}
+
+// ---------------------------------------------------------------- WinAPI
+
+/// Открывает окно (или выводит вперёд уже открытое).
+pub fn open(page: Option<Page>) {
+    let existing = HOME.with(|h| h.borrow().as_ref().map(|h| h.hwnd));
+    if let Some(hwnd) = existing {
+        with_home(|h| {
+            if let Some(p) = page {
+                h.page = p;
+                h.scroll = 0;
+            }
+            h.sync_page();
+            h.invalidate();
+        });
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+        return;
+    }
+    unsafe {
+        let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+        let cls = wide(CLASS);
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        // монитор под курсором
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(mon, &mut mi);
+        let (mut dpi, mut dy) = (96u32, 96u32);
+        GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+        let dpi = dpi.max(96);
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let wa = mi.rcWork;
+        let mut r = RECT { left: 0, top: 0, right: px(W, dpi), bottom: px(H, dpi).min(wa.bottom - wa.top - px(60, dpi)) };
+        AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
+        let (ww, wh) = (r.right - r.left, r.bottom - r.top);
+        let x = wa.left + ((wa.right - wa.left) - ww) / 2;
+        let y = wa.top + (((wa.bottom - wa.top) - wh) / 2).max(0);
+        let title = wide("Кошкин дом");
+        let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style, x, y, ww, wh, null_mut(), null_mut(), hinst, null());
+        if hwnd.is_null() {
+            return;
+        }
+        let light = light_apps();
+        let mut home = Home {
+            hwnd,
+            dpi,
+            page: page.unwrap_or(Page::Meter),
+            light,
+            pal: palette(light),
+            fonts: Fonts::new(dpi),
+            cat: None,
+            icons: HashMap::new(),
+            icon: null_mut(),
+            snap: Snapshot::default(),
+            hist: History::default(),
+            ready: false,
+            eye: EyeCfg::default(),
+            hotkey_ok: true,
+            hits: Vec::new(),
+            hover: None,
+            tracking: false,
+            scroll: 0,
+            content_h: 0,
+            ears: None,
+            ev: audio::View::default(),
+            ear_tick: 0,
+            ear_sig: Vec::new(),
+            tracks: Vec::new(),
+            drag: None,
+            kitty: None,
+            edit: null_mut(),
+            edit_want: (0, 0, 0, 0),
+            edit_at: (0, 0, 0, 0),
+            found: Vec::new(),
+            note: String::new(),
+            searching: false,
+            fleas: None,
+            check: None,
+            targets: Vec::new(),
+            exe_icons: HashMap::new(),
+            litter: None,
+            litter_total: 0,
+            litter_busy: false,
+            litter_done: None,
+            bin_confirm: None, tip_confirm: None,
+            litter_seen: false,
+            alarms: Vec::new(),
+            alarm_sound: true,
+            alarm_note: (String::new(), false),
+            edit_page: None,
+            start_rows: Vec::new(),
+            start_confirm: None,
+            start_note: String::new(),
+            removed: Vec::new(),
+            voice_on: false,
+            voice_key: None,
+            voice_model: crate::voice::Model::Missing,
+            voice_combo: crate::keys::Combo { mods: 3, vk: 0x20 },
+            key_capture: false,
+            voice_note: (String::new(), false),
+            tg: (false, 0, String::new(), [true, true, true, true, true, false]),
+            tg_status: Default::default(),
+            tg_note: (String::new(), false),
+            tg_confirm: None,
+            sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
+            sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
+            sw_note: (String::new(), false),
+            sw_rows: Vec::new(),
+            capture_sw: false,
+        };
+        home.set_dpi(dpi);
+        home.apply_theme();
+        home.refresh_eye();
+        HOME.with(|h| *h.borrow_mut() = Some(home));
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        with_home(|h| h.sync_page());
+    }
+    crate::app::sensors_now();
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let xy = || ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            with_home(|h| h.paint(dc));
+            EndPaint(hwnd, &ps);
+            // поле города едет вместе со страницей
+            if let Some((edit, (x, y, w, h))) = with_home(|h| h.edit_move()).flatten() {
+                SetWindowPos(edit, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_MOUSEMOVE => {
+            let (x, y) = xy();
+            with_home(|h| {
+                if h.drag.is_some() {
+                    h.slide(x);
+                    return;
+                }
+                if !h.tracking {
+                    let mut t = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    h.tracking = TrackMouseEvent(&mut t) != 0;
+                }
+                let now = h.hit_at(x, y);
+                if now != h.hover {
+                    h.hover = now;
+                    h.invalidate();
+                }
+            });
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            with_home(|h| {
+                h.tracking = false;
+                if h.hover.take().is_some() {
+                    h.invalidate();
+                }
+            });
+            return 0;
+        }
+        WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
+            let hand = with_home(|h| h.hover.is_some()).unwrap_or(false);
+            SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW }));
+            return 1;
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = xy();
+            let grabbed = with_home(|h| match h.hit_at(x, y) {
+                Some(Hit::Slider(v)) => {
+                    h.drag = Some(v);
+                    h.slide(x);
+                    true
+                }
+                _ => false,
+            });
+            if grabbed == Some(true) {
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = xy();
+            if with_home(|h| h.drag.take()).flatten().is_some() {
+                ReleaseCapture();
+                return 0;
+            }
+            if let Some(hit) = with_home(|h| h.hit_at(x, y)).flatten() {
+                click(hit);
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            with_home(|h| h.drag = None);
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            ScreenToClient(hwnd, &mut pt);
+            with_home(|h| {
+                // колесо над ползунком меняет громкость, в остальных местах листает
+                if let Some(Hit::Slider(v)) = h.hit_at(pt.x, pt.y) {
+                    if let Some((cur, _)) = h.ev.volume(v) {
+                        let to = ((cur + delta as f32 / 120.0 * 0.02) * 50.0).round() / 50.0;
+                        if let Some(e) = &mut h.ears {
+                            e.set_volume(v, to);
+                            h.ev = e.view.clone();
+                        }
+                    }
+                } else {
+                    h.scroll -= delta * h.p(56) / 120;
+                }
+                h.invalidate();
+            });
+            return 0;
+        }
+        WM_TIMER if wp == T_EARS => {
+            with_home(|h| h.ears_tick());
+            return 0;
+        }
+        WM_SIZE => {
+            with_home(|h| h.sync_page());
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if with_home(|h| h.key_capture).unwrap_or(false) => {
+            with_home(|h| h.captured(wp as u32));
+            return 0;
+        }
+        // пока ждём сочетание, Alt+Пробел не открывает меню окна и не пищит
+        WM_CHAR | WM_SYSCHAR | WM_KEYUP | WM_SYSKEYUP if with_home(|h| h.key_capture).unwrap_or(false) => return 0,
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        WM_DPICHANGED => {
+            let r = &*(lp as *const RECT);
+            SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            let dpi = (wp & 0xFFFF) as u32;
+            with_home(|h| {
+                h.set_dpi(dpi);
+                h.invalidate();
+            });
+            return 0;
+        }
+        WM_SETTINGCHANGE => {
+            with_home(|h| {
+                h.apply_theme();
+                h.invalidate();
+            });
+        }
+        WM_CTLCOLOREDIT => {
+            let (brush, fg, bg) = EDIT_COLORS.with(|c| c.get());
+            let cref = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+            SetTextColor(wp as HDC, cref(fg));
+            SetBkColor(wp as HDC, cref(bg));
+            if brush != 0 {
+                return brush as LRESULT;
+            }
+        }
+        WM_APP_FOUND => {
+            let r = Box::from_raw(lp as *mut Result<Vec<City>, String>);
+            with_home(|h| h.found(*r));
+            return 0;
+        }
+        WM_APP_CHECK => {
+            let m = Box::from_raw(lp as *mut CheckMsg);
+            with_home(|h| h.checked(*m));
+            return 0;
+        }
+        WM_APP_SEARCH => {
+            with_home(|h| match h.page {
+                Page::Alarm => h.add_alarm(),
+                Page::Cat => h.start_search(),
+                _ => {}
+            });
+            return 0;
+        }
+        WM_DESTROY => {
+            if with_home(|h| h.key_capture).unwrap_or(false) {
+                crate::app::voice_capture(false);
+            }
+            let gone = HOME.with(|h| h.try_borrow_mut().ok().and_then(|mut g| g.take()));
+            if let Some(h) = gone {
+                if !h.icon.is_null() {
+                    DestroyIcon(h.icon);
+                }
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+fn kitty_changed() {
+    with_home(|h| {
+        h.refresh_kitty();
+        h.invalidate();
+    });
+}
+
+thread_local! {
+    /// Прежний обработчик поля города и его цвета (кисть, текст, фон).
+    static EDIT_OLD: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static EDIT_COLORS: std::cell::Cell<(isize, u32, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Поле города: Enter — искать (и без писка Windows).
+unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_KEYDOWN && wp as u16 == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN {
+        PostMessageW(GetParent(hwnd), WM_APP_SEARCH, 0, 0);
+        return 0;
+    }
+    if msg == WM_CHAR && wp == 13 {
+        return 0;
+    }
+    let old = EDIT_OLD.with(|o| o.get());
+    let old: WNDPROC = std::mem::transmute::<isize, WNDPROC>(old);
+    CallWindowProcW(old, hwnd, msg, wp, lp)
+}
+
+fn click(hit: Hit) {
+    match hit {
+        Hit::Nav(p) => {
+            with_home(|h| {
+                h.page = p;
+                h.scroll = 0;
+                h.content_h = 0;
+                h.sync_page();
+                h.invalidate();
+            });
+        }
+        Hit::EyeOn => crate::app::change_overlay(|o| o.on = !o.on),
+        Hit::Corner(c) => crate::app::change_overlay(|o| o.corner = c),
+        Hit::Dx(d) => crate::app::change_overlay(|o| o.dx = (o.dx + d).clamp(0, 600)),
+        Hit::Dy(d) => crate::app::change_overlay(|o| o.dy = (o.dy + d).clamp(0, 600)),
+        Hit::Row(r) => crate::app::change_overlay(|o| o.row = r),
+        Hit::Big(b) => crate::app::change_overlay(|o| o.big = b),
+        Hit::Item(i) => {
+            let key = OVERLAY_ITEMS[i].0;
+            crate::app::change_overlay(|o| o.toggle_item(key));
+        }
+        Hit::OutDev(i) | Hit::InDev(i) => {
+            with_home(|h| {
+                if let Some(e) = &mut h.ears {
+                    e.set_default(matches!(hit, Hit::InDev(_)), i);
+                    h.ev = e.view.clone();
+                }
+                h.invalidate();
+            });
+        }
+        Hit::Mute(v) => {
+            with_home(|h| {
+                if let Some(e) = &mut h.ears {
+                    e.toggle_mute(v);
+                    h.ev = e.view.clone();
+                }
+                h.invalidate();
+            });
+        }
+        Hit::Slider(_) => {}
+        Hit::Settings(uri) => crate::win::open_uri(uri),
+        Hit::CitySearch => {
+            with_home(|h| h.start_search());
+        }
+        Hit::CityPick(i) => {
+            let city = with_home(|h| {
+                let c = h.found.get(i).cloned();
+                h.found.clear();
+                h.note.clear();
+                if !h.edit.is_null() {
+                    unsafe { SetWindowTextW(h.edit, wide("").as_ptr()) };
+                }
+                c
+            })
+            .flatten();
+            if let Some(c) = city {
+                crate::app::change_cat(|cfg| cfg.city = Some(c));
+            }
+            kitty_changed();
+        }
+        Hit::CityOff => {
+            crate::app::change_cat(|cfg| cfg.city = None);
+            kitty_changed();
+        }
+        Hit::BdayOn => {
+            crate::app::change_cat(|cfg| cfg.birthday = if cfg.birthday.is_some() { None } else { Some((1, 1)) });
+            kitty_changed();
+        }
+        Hit::BdayDay(d) => {
+            crate::app::change_cat(|cfg| {
+                if let Some((day, m)) = cfg.birthday {
+                    let max = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m as usize - 1];
+                    cfg.birthday = Some(((day as i32 - 1 + d as i32).rem_euclid(max) as u8 + 1, m));
+                }
+            });
+            kitty_changed();
+        }
+        Hit::BdayMonth(d) => {
+            crate::app::change_cat(|cfg| {
+                if let Some((day, m)) = cfg.birthday {
+                    let m = ((m as i32 - 1 + d as i32).rem_euclid(12) + 1) as u8;
+                    let max = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m as usize - 1];
+                    cfg.birthday = Some((day.min(max), m));
+                }
+            });
+            kitty_changed();
+        }
+        Hit::Inspect(i) => {
+            with_home(|h| h.inspect(i as usize));
+        }
+        Hit::CheckClose => {
+            with_home(|h| {
+                h.check = None;
+                h.invalidate();
+            });
+        }
+        Hit::Reveal => {
+            if let Some(path) = with_home(|h| h.check.as_ref().map(|c| c.path.clone())).flatten() {
+                fleas::reveal(&path);
+            }
+        }
+        Hit::VtOpen => {
+            if let Some(sha) = with_home(|h| h.check.as_ref().and_then(|c| c.sha.clone())).flatten() {
+                crate::win::open_uri(&format!("https://www.virustotal.com/gui/file/{sha}"));
+            }
+        }
+        Hit::VtUpload => {
+            if let Some(path) = with_home(|h| h.check.as_ref().map(|c| c.path.clone())).flatten() {
+                crate::win::open_uri("https://www.virustotal.com/gui/home/upload");
+                fleas::reveal(&path);
+            }
+        }
+        Hit::Kill => {
+            with_home(|h| {
+                if let Some(c) = h.check.as_mut() {
+                    if c.killed.is_some() {
+                        return;
+                    }
+                    // первый клик — «Точно?», второй в течение 5 секунд — закрыть
+                    if c.kill_confirm.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+                        c.killed = Some(fleas::kill(&c.pids));
+                        crate::mood::note(&format!("закрыл по кнопке: {} ({} проц.)", c.path, c.killed.unwrap_or(0)));
+                    } else {
+                        c.kill_confirm = Some(Instant::now());
+                    }
+                }
+                h.invalidate();
+            });
+        }
+        Hit::Clean => {
+            litter::clean_now();
+            with_home(|h| {
+                h.litter_busy = true;
+                h.invalidate();
+            });
+        }
+        Hit::EmptyBin => {
+            with_home(|h| {
+                if h.litter_busy {
+                    return;
+                }
+                // первый клик — «Точно?», второй в течение 5 секунд — очистить
+                if h.bin_confirm.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+                    h.bin_confirm = None;
+                    h.litter_busy = true;
+                    litter::empty_bin_now();
+                } else {
+                    h.bin_confirm = Some(Instant::now());
+                }
+                h.invalidate();
+            });
+        }
+        Hit::OldFile(i) => {
+            if let Some(path) = with_home(|h| h.litter.as_ref().and_then(|r| r.downloads.get(i as usize)).map(|o| o.path.clone())).flatten() {
+                fleas::reveal(&path);
+            }
+        }
+        Hit::OpenDownloads => {
+            if let Some(dir) = with_home(|h| h.litter.as_ref().map(|r| r.downloads_dir.clone())).flatten().filter(|d| !d.is_empty()) {
+                crate::win::open_uri(&dir);
+            }
+        }
+        Hit::AlarmAdd => {
+            with_home(|h| h.add_alarm());
+        }
+        Hit::AlarmDel(id) => {
+            crate::app::remove_alarm(id as u64);
+            alarms_changed();
+        }
+        Hit::AlarmSound => {
+            let on = with_home(|h| !h.alarm_sound).unwrap_or(true);
+            crate::app::set_alarm_sound(on);
+            alarms_changed();
+        }
+        Hit::AlarmTry(k) => {
+            let kind = [alarm::Kind::Timer, alarm::Kind::Alarm, alarm::Kind::Remind][k as usize % 3];
+            crate::app::test_ring(kind);
+        }
+        Hit::StartToggle(i) => {
+            with_home(|h| {
+                let Some(s) = h.start_rows.get(i as usize).cloned() else { return };
+                match crate::autorun::set_enabled(&s.loc, !s.on) {
+                    Ok(()) => {
+                        h.start_note.clear();
+                        // сразу видно, не дожидаясь следующего осмотра
+                        if let Some(r) = h.fleas.as_mut() {
+                            for x in r.startup.iter_mut().filter(|x| x.loc == s.loc) {
+                                x.on = !s.on;
+                            }
+                        }
+                        crate::mood::note(&format!("автозагрузка: «{}» {}", s.name, if s.on { "выключил" } else { "включил" }));
+                    }
+                    Err(e) => h.start_note = e,
+                }
+                h.invalidate();
+            });
+        }
+        Hit::StartDel(i) => {
+            with_home(|h| {
+                let Some(s) = h.start_rows.get(i as usize).cloned() else { return };
+                let key = format!("{}|{}", s.source, s.name);
+                let sure = h.start_confirm.as_ref().is_some_and(|(k, t)| *k == key && t.elapsed() < Duration::from_secs(5));
+                if !sure {
+                    h.start_confirm = Some((key, Instant::now()));
+                } else {
+                    h.start_confirm = None;
+                    match crate::autorun::remove(&s.name, s.source, &s.loc, &s.command) {
+                        Ok(()) => {
+                            h.start_note.clear();
+                            if let Some(r) = h.fleas.as_mut() {
+                                r.startup.retain(|x| x.loc != s.loc);
+                            }
+                            h.removed = crate::autorun::removed();
+                        }
+                        Err(e) => h.start_note = e,
+                    }
+                }
+                h.invalidate();
+            });
+        }
+        Hit::StartBack(i) => {
+            with_home(|h| {
+                match crate::autorun::restore(i as usize) {
+                    Ok(()) => h.start_note.clear(),
+                    Err(e) => h.start_note = e,
+                }
+                h.removed = crate::autorun::removed();
+                h.invalidate();
+            });
+        }
+        Hit::VoiceOn => {
+            let on = with_home(|h| !h.voice_on).unwrap_or(false);
+            crate::app::set_voice(on);
+            alarms_changed();
+        }
+        Hit::VoiceRetry => {
+            crate::voice::download();
+            alarms_changed();
+        }
+        Hit::VoiceKey => {
+            with_home(|h| {
+                let on = !h.key_capture;
+                h.capture_keys(on);
+            });
+        }
+        Hit::VoiceDelete => {
+            crate::voice::delete_model();
+            alarms_changed();
+        }
+        Hit::SwOn => {
+            if let Some(on) = with_home(|h| !h.sw.0) {
+                crate::app::sw_set_on(on);
+            }
+            with_home(|h| {
+                h.refresh_switch();
+                h.invalidate();
+            });
+        }
+        Hit::SwKey => {
+            with_home(|h| {
+                let on = !h.key_capture;
+                h.capture_keys(on);
+            });
+        }
+        Hit::SwSkip(i) => {
+            if let Some(exe) = with_home(|h| h.sw_rows.get(i as usize).cloned()).flatten() {
+                crate::app::sw_toggle_skip(&exe);
+            }
+            with_home(|h| {
+                h.refresh_switch();
+                h.invalidate();
+            });
+        }
+        Hit::SwLang => crate::win::open_uri("ms-settings:regionlanguage"),
+        Hit::TgBotFather => crate::win::open_uri("https://t.me/BotFather"),
+        Hit::TgOpenBot => {
+            if let Some(bot) = with_home(|h| h.tg_status.bot.clone()).filter(|b| !b.is_empty()) {
+                crate::win::open_uri(&format!("https://t.me/{bot}"));
+            }
+        }
+        Hit::TgPaste => {
+            with_home(|h| h.tg_paste());
+        }
+        Hit::TgPref(i) => {
+            if let Some(v) = with_home(|h| !h.tg.3[i as usize]) {
+                crate::app::tg_set(i as usize, v);
+            }
+            alarms_changed();
+        }
+        Hit::TgTest => {
+            crate::app::tg_test();
+            with_home(|h| h.tg_note = ("Отправил проверку — посмотри в Telegram и нажми кнопку.".into(), false));
+            alarms_changed();
+        }
+        Hit::TipScan => crate::tips::scan(),
+        Hit::TipAll => {
+            let (ok, errs) = crate::tips::apply_all();
+            if !errs.is_empty() {
+                crate::tips::note("", &format!("Сделано {ok}, не вышло {}: {}", errs.len(), errs.join("; ")), false);
+            }
+        }
+        Hit::TipUndoAll => {
+            let _ = crate::tips::undo_all();
+        }
+        Hit::TipDo(i) | Hit::TipUndo(i) | Hit::TipInstall(i) | Hit::TipRemove(i) => {
+            let Some(t) = crate::tips::view().tips.get(i as usize).cloned() else { return };
+            match hit {
+                Hit::TipDo(_) => {
+                    if let Err(e) = crate::tips::apply(&t.id) {
+                        crate::tips::note(&t.id, &e, false);
+                    }
+                }
+                Hit::TipUndo(_) => match &t.kind {
+                    crate::tips::Kind::Replace { alt, .. } => {
+                        crate::tips::note(&t.id, &format!("Убираю {alt}…"), true);
+                        let id = t.id.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = crate::tips::undo(&id) {
+                                crate::tips::note(&id, &e, false);
+                            } else {
+                                crate::tips::note(&id, "Убрано, как было.", true);
+                            }
+                        });
+                    }
+                    _ => {
+                        if let Err(e) = crate::tips::undo(&t.id) {
+                            crate::tips::note(&t.id, &e, false);
+                        }
+                    }
+                },
+                Hit::TipInstall(_) => crate::tips::install(&t.id),
+                _ => match &t.kind {
+                    crate::tips::Kind::Info { uri: Some(u) } => crate::win::open_uri(u),
+                    _ => {
+                        let sure = with_home(|h| h.tip_confirm.is_some_and(|(k, at)| k == i && at.elapsed() < Duration::from_secs(5))).unwrap_or(false);
+                        if sure {
+                            with_home(|h| h.tip_confirm = None);
+                            crate::tips::uninstall(&t.id);
+                        } else {
+                            with_home(|h| h.tip_confirm = Some((i, Instant::now())));
+                        }
+                    }
+                },
+            }
+            with_home(|h| h.invalidate());
+        }
+        Hit::UpdCheck => crate::updates::refresh(),
+        Hit::UpdAll => {
+            let ids: Vec<String> = crate::updates::view().list.unwrap_or_default().into_iter().map(|p| p.id).collect();
+            crate::updates::upgrade(&ids);
+        }
+        Hit::UpdOne(i) => {
+            if let Some(p) = crate::updates::view().list.unwrap_or_default().get(i as usize) {
+                crate::updates::upgrade(std::slice::from_ref(&p.id));
+            }
+        }
+        Hit::UpdStore => crate::win::open_uri("ms-windows-store://pdp/?productid=9NBLGGH4NNS1"),
+        Hit::TgOff => {
+            let sure = with_home(|h| {
+                if h.tg_confirm.is_some() {
+                    h.tg_confirm = None;
+                    true
+                } else {
+                    h.tg_confirm = Some(Instant::now());
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if sure {
+                crate::app::tg_connect("");
+                with_home(|h| h.tg_note = ("Telegram отключён. Бота можно удалить в @BotFather (/deletebot).".into(), false));
+            }
+            alarms_changed();
+        }
+        Hit::Chatty(n) => {
+            crate::app::change_cat(|cfg| cfg.chatty = n);
+            kitty_changed();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- предпросмотр
+
+/// Рисует страницу без окна — для `examples/preview` и проверки глазами.
+#[allow(clippy::too_many_arguments)]
+pub fn render_page(
+    page: Page,
+    snap: &Snapshot,
+    hist: &History,
+    eye: &EyeCfg,
+    ears: &audio::View,
+    kitty: &CatState,
+    fleas: Option<&fleas::Report>,
+    litter: Option<&litter::Report>,
+    light: bool,
+    dpi: u32,
+) -> Canvas {
+    let mut h = Home {
+        hwnd: null_mut(),
+        dpi,
+        page,
+        light,
+        pal: palette(light),
+        fonts: Fonts::new(dpi),
+        cat: None,
+        icons: icons(px(22, dpi)),
+        icon: null_mut(),
+        snap: snap.clone(),
+        hist: hist.clone(),
+        ready: true,
+        eye: eye.clone(),
+        hotkey_ok: true,
+        hits: Vec::new(),
+        hover: None,
+        tracking: false,
+        scroll: 0,
+        content_h: 0,
+        ears: None,
+        ev: ears.clone(),
+        ear_tick: 0,
+        ear_sig: Vec::new(),
+        tracks: Vec::new(),
+        drag: None,
+        kitty: Some(kitty.clone()),
+        edit: null_mut(),
+        edit_want: (0, 0, 0, 0),
+        edit_at: (0, 0, 0, 0),
+        found: Vec::new(),
+        note: String::new(),
+        searching: false,
+        fleas: fleas.cloned(),
+        check: None,
+        targets: Vec::new(),
+        exe_icons: HashMap::new(),
+        litter: litter.cloned(),
+        litter_total: 25 << 30,
+        litter_busy: false,
+        litter_done: None,
+        bin_confirm: None, tip_confirm: None,
+        litter_seen: false,
+        alarms: demo_alarms(),
+        alarm_sound: true,
+        alarm_note: ("Готово: таймер «Чай» — через 20 мин · в 14:20".into(), true),
+        edit_page: None,
+        start_rows: Vec::new(),
+        start_confirm: None,
+        start_note: String::new(),
+        removed: Vec::new(),
+        voice_on: true,
+        voice_key: Some(true),
+        voice_model: crate::voice::Model::Downloading { done: 61 << 20, total: 147 << 20 },
+        voice_combo: crate::keys::Combo { mods: 3, vk: 0x20 },
+        key_capture: false,
+        voice_note: ("Готово, но: Ctrl+C — это «копировать» почти во всех программах".into(), true),
+        tg: (true, 1, "Аня".into(), [true, true, true, true, true, false]),
+        tg_status: crate::telegram::Status { bot: "my_cat_bot".into(), ..Default::default() },
+        tg_note: (String::new(), false),
+        tg_confirm: None,
+        sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
+        sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
+        sw_note: (String::new(), false),
+        sw_rows: Vec::new(),
+        capture_sw: false,
+    };
+    let sprites = Sprites::new(px(58, dpi), px(30, dpi));
+    h.cat = sprites.frame("idle", 0).map(clone_img);
+    let (w, hh) = (px(W, dpi), px(H, dpi));
+    // первый проход меряет высоту содержимого, второй рисует во всю высоту
+    let mut c = Canvas::new(w, hh, h.pal.bg);
+    let bottom = match page {
+        Page::Meter => h.meter(&mut c),
+        Page::Eye => h.eye_page(&mut c),
+        Page::Ears => h.ears_page(&mut c),
+        Page::Cat => h.cat_page(&mut c),
+        Page::Fleas => h.flea_page(&mut c),
+        Page::Litter => h.litter_page(&mut c),
+        Page::Alarm => h.alarm_page(&mut c),
+        Page::Tg => h.tg_page(&mut c),
+        Page::Switch => h.switch_page(&mut c),
+        Page::Tips => h.tips_page(&mut c),
+        Page::Updates => h.updates_page(&mut c),
+    };
+    let full = (bottom + px(28, dpi)).max(hh);
+    let mut c = Canvas::new(w, full, h.pal.bg);
+    h.hits.clear();
+    match page {
+        Page::Meter => h.meter(&mut c),
+        Page::Eye => h.eye_page(&mut c),
+        Page::Ears => h.ears_page(&mut c),
+        Page::Cat => h.cat_page(&mut c),
+        Page::Fleas => h.flea_page(&mut c),
+        Page::Litter => h.litter_page(&mut c),
+        Page::Alarm => h.alarm_page(&mut c),
+        Page::Tg => h.tg_page(&mut c),
+        Page::Switch => h.switch_page(&mut c),
+        Page::Tips => h.tips_page(&mut c),
+        Page::Updates => h.updates_page(&mut c),
+    };
+    h.sidebar(&mut c, full);
+    c
+}

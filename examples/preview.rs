@@ -34,7 +34,7 @@ fn main() {
     for (row, anim) in Anim::ALL.iter().enumerate() {
         for (col, &t) in times.iter().enumerate() {
             let d = Display { anim: *anim, line1: String::new(), line2: String::new(), accent: false, progress: None, fit: false };
-            let wc = scene::widget(&d, *anim, t, sprites.box_w + 6, wid_h, false, &fonts, &mut cache, &sprites);
+            let wc = scene::widget(&d, *anim, t, false, sprites.box_w + 6, wid_h, false, &fonts, &mut cache, &sprites);
             let (x, y) = (10 + col as i32 * cell, 10 + row as i32 * (wid_h + 6));
             c.fill_rect(x, y, sprites.box_w + 6, wid_h, 0xFF202020);
             blit(&mut c, &wc, x, y);
@@ -48,7 +48,7 @@ fn main() {
             let x = 10 + j as i32 * (wid_w + 20);
             let y = y0 + i as i32 * (wid_h + 10);
             c.fill_rect(x, y, wid_w, wid_h, bg);
-            let wc = scene::widget(&d, *anim, 9, wid_w, wid_h, *light, &fonts, &mut cache, &sprites);
+            let wc = scene::widget(&d, *anim, 9, false, wid_w, wid_h, *light, &fonts, &mut cache, &sprites);
             blit(&mut c, &wc, x, y);
         }
     }

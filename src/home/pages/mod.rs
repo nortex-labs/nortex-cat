@@ -1,0 +1,13 @@
+//! Страницы Кошкина дома: у каждой свой `impl Home`.
+
+mod meter;
+mod ears;
+mod fleas;
+mod litter;
+mod alarm;
+mod switch;
+mod telegram;
+mod tips;
+mod updates;
+mod cat;
+mod eye;

@@ -193,6 +193,15 @@ impl Canvas {
         }
     }
 
+    /// Та же картинка, отражённая по горизонтали.
+    pub fn image_flipped(&mut self, img: &Img, x0: i32, y0: i32) {
+        let mut f = Img { w: img.w, h: img.h, px: Vec::with_capacity(img.px.len()), ox: img.ox, oy: img.oy };
+        for row in img.px.chunks(img.w.max(1) as usize) {
+            f.px.extend(row.iter().rev());
+        }
+        self.image(&f, x0, y0);
+    }
+
     pub fn mask(&mut self, m: &Mask, x0: i32, y0: i32, c: u32) {
         for y in 0..m.h {
             for x in 0..m.w {

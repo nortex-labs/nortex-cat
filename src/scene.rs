@@ -95,6 +95,7 @@ pub fn widget(
     d: &Display,
     anim: Anim,
     tick: u32,
+    flip: bool,
     w: i32,
     h: i32,
     light: bool,
@@ -111,8 +112,14 @@ pub fn widget(
     let (frame, lift) = anim.pose(tick);
     if let Some(img) = sprites.frame(anim.key(), frame) {
         let lift = (lift * sprites.unit as f32).round() as i32;
-        let (x, y) = (ax + img.ox, ground + img.oy - lift);
-        c.image(img, x, y);
+        let y = ground + img.oy - lift;
+        // отражённый кадр — зеркально и внутри места котика
+        let x = if flip { ax + sprites.box_w - img.ox - img.w } else { ax + img.ox };
+        if flip {
+            c.image_flipped(img, x, y);
+        } else {
+            c.image(img, x, y);
+        }
         if anim == Anim::Sleep {
             zzz(&mut c, x + img.w / 2, y - sprites.unit / 6, sprites.unit, tick, th.zzz);
         }

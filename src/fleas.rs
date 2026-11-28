@@ -558,6 +558,11 @@ fn wide(s: &str) -> Vec<u16> {
 
 // ---------------------------------------------------------------- автозагрузка
 
+/// Записи автозагрузки (без проверки подписи) — для «Советов кота».
+pub fn startup_items_pub() -> Vec<Startup> {
+    startup_items()
+}
+
 fn startup_items() -> Vec<Startup> {
     use crate::autorun::{Loc, PlaceKind};
     let mut out = Vec::new();
