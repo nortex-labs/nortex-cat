@@ -26,7 +26,9 @@ target\release\claudecat.exe install                         # установи�
 |---|---|
 | `src/main.rs` | точка входа: котик, `install`, `uninstall`, `hook`, `home`, `--demo` |
 | `src/app.rs` | главное окно котика, меню, уведомления, связь всех частей |
-| `src/home.rs` | окно «Кошкин дом» и все его страницы |
+| `src/home/mod.rs` | окно «Кошкин дом»: рисование, боковая панель, клики |
+| `src/home/pages/*.rs` | страницы Кошкина дома, по странице на файл |
+| `src/life.rs` | живой простой: котик гуляет, умывается, дремлет, спит без тебя |
 | `src/state.rs`, `src/event.rs`, `src/hook.rs` | события Claude Code: хук, разбор, что показывать |
 | `src/mood.rs`, `src/watch.rs`, `src/weather.rs` | реакции котика: компьютер, игры и звонки, погода и праздники |
 | `src/sensors.rs`, `src/overlay.rs` | Мурометр и Котоглаз |
@@ -37,7 +39,9 @@ target\release\claudecat.exe install                         # установи�
 | `src/meow.rs` | голос котика — синтез мяуканья прямо в коде |
 | `src/telegram.rs`, `src/net.rs` | Telegram-бот и HTTP через WinHTTP |
 | `src/switcher.rs` | Мяу-свитчер |
-| `src/modes.rs` | Режимы |
+| `src/tips.rs` | Советы кота: что проверить и поменять, журнал для возврата |
+| `src/updates.rs` | Обновления программ через winget |
+| `src/inuse.rs` | «Файл занят»: окно Проводника и кто держит файл (Restart Manager) |
 | `src/install.rs`, `src/config.rs` | установка, хуки Claude Code, настройки |
 | `sprites/` | атлас кадров, исходные листы, `slice.py` |
 | `assets/` | значок программы и скрипт `make_icon.py`, который делает его из спрайта |
@@ -65,14 +69,15 @@ target\release\claudecat.exe install                         # установи�
 | `CLAUDECAT_LITTER_ROOT` | Лоток ищет мусор только внутри этой папки, Корзину не трогает |
 | `CLAUDECAT_STARTUP_TEST=1` | автозагрузка — в `HKCU\Software\ClaudeCatTest` и в папке настроек |
 | `CLAUDECAT_TG_API` | адрес вместо api.telegram.org (фальшивый сервер для проверок) |
+| `CLAUDECAT_TIPS_ROOT` | Советы кота читают и пишут реестр только в этом ключе HKCU; анимации, мышь и питание тоже пишутся туда, настоящие настройки не трогаются |
 
-`claudecat.exe home <страница>` открывает Кошкин дом на странице: `ears`, `cat`, `fleas`, `litter`, `alarm`, `tg`, `switch`, `modes`.
+`claudecat.exe home <страница>` открывает Кошкин дом на странице: `tips`, `fleas`, `litter`, `updates`, `ears`, `alarm`, `tg`, `switch`, `cat`.
 
 ## Спрайты
 
 - Новые кадры: положи лист из Gemini в `sprites/raw/<анимация>.png` (промпты в `sprites/PROMPTS.md`), запусти `python sprites/slice.py` и пересобери. Скрипт убирает зелёный фон, режет лист на кадры, выравнивает их и собирает атлас; `sprites/preview.png` показывает результат. Нужны Pillow, numpy и scipy.
 - Размытые копии над котиком (бывают у Gemini) скрипт убирает для листов из `DEGHOST`, линию пола — для `FLOOR`. Если листа анимации нет, котик показывает похожую (`Anim::fallback`).
-- `sprites/raw/icons.*` — значки разделов Кошкина дома (сетка 3×3). Значки Telegram и Режимов рисуются кодом.
+- `sprites/raw/icons.*` — значки разделов Кошкина дома (сетка 3×3). Значки Telegram, Советов и Обновлений рисуются кодом.
 - Значок exe: `python -I assets/make_icon.py` (берёт первый кадр `idle`).
 
 ## Выпуск новой версии
@@ -82,11 +87,11 @@ target\release\claudecat.exe install                         # установи�
 3. Проверь Защитником: `"%ProgramFiles%\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File target\release\claudecat.exe -DisableRemediation`.
 4. Скопируй `target\release\claudecat.exe` в `NortexCat.exe` — под этим именем файл лежит в релизе. Посчитай SHA-256: `Get-FileHash NortexCat.exe`.
 5. Напиши описание по шаблону `docs/RELEASE_NOTES_TEMPLATE.md` в `docs/release-notes-vX.Y.Z.md`.
-6. Тег и релиз:
+6. Тег и релиз (публичная ветка — `main`):
 
    ```powershell
    git tag vX.Y.Z
-   git push origin master --tags
+   git push origin main vX.Y.Z
    gh release create vX.Y.Z NortexCat.exe --title "Nortex Cat X.Y.Z" --notes-file docs/release-notes-vX.Y.Z.md
    ```
 
