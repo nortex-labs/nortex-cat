@@ -179,23 +179,32 @@ fn compute_layout(cfg: &Config, grow: i32, wander: i32) -> Option<Layout> {
             .map(|t| t.left)
             .filter(|&l| l > r.left)
             .unwrap_or(r.right - px(260, dpi));
-        let min_x = rect_of(child(tb, "ReBarWindow32"))
-            .map(|t| t.right + px(8, dpi))
-            .unwrap_or(r.left + px(8, dpi));
+        // Где кончаются значки программ: точно — по UI Automation (фоновый
+        // подсчёт), иначе по окну значков, которое в Windows 11 отстаёт.
+        let icons = crate::taskbar::icons(tb);
+        let min_x = match icons {
+            Some(i) => i.hi + px(8, dpi),
+            None => rect_of(child(tb, "ReBarWindow32"))
+                .map(|t| t.right + px(8, dpi))
+                .unwrap_or(r.left + px(8, dpi)),
+        };
         let base_w = px(cfg.width, dpi);
         let width = px(cfg.width + grow, dpi);
         let base_right = tray_left - px(2, dpi);
         // Слева от значков (в Windows 11 они по центру) тоже есть место.
         // Котик перепрыгивает значки, а не ложится поверх них.
-        let left_lo = r.left + px(8, dpi);
-        let left_hi = [child(tb, "Start"), child(tb, "ReBarWindow32")]
-            .into_iter()
-            .filter_map(rect_of)
-            .map(|t| t.left)
-            .filter(|&l| l > r.left)
-            .min()
-            .map(|l| l - px(8, dpi))
-            .filter(|&hi| hi - left_lo >= base_w);
+        let left_lo = icons.and_then(|i| i.left_end).unwrap_or(r.left) + px(8, dpi);
+        let left_hi = match icons {
+            Some(i) => Some(i.lo),
+            None => [child(tb, "Start"), child(tb, "ReBarWindow32")]
+                .into_iter()
+                .filter_map(rect_of)
+                .map(|t| t.left)
+                .min(),
+        }
+        .filter(|&l| l > r.left)
+        .map(|l| l - px(8, dpi))
+        .filter(|&hi| hi - left_lo >= base_w);
         let want = base_right - px(cfg.offset + wander, dpi);
         // (левый край зоны, правый край зоны, правый край котика)
         let (lo, hi, right) = match left_hi {
@@ -518,6 +527,8 @@ impl App {
         let covered = layout.as_ref().is_some_and(|l| taskbar_covered(l, self.pid));
         self.covered = if covered { self.covered.saturating_add(1) } else { 0 };
         let show = layout.is_some() && self.covered < COVERED_CHECKS;
+        // значки считаем, только пока котика видно (в играх не тратим время)
+        crate::taskbar::watch(show);
         if let (Some(l), true) = (&layout, show) {
             if self.fonts.as_ref().is_none_or(|f| f.dpi != l.dpi) {
                 self.fonts = Some(Fonts::new(l.dpi));

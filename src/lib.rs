@@ -28,6 +28,7 @@ pub mod sprites;
 pub mod telegram;
 pub mod state;
 pub mod switcher;
+pub mod taskbar;
 pub mod text;
 pub mod tips;
 pub mod updates;
