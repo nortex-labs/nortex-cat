@@ -10,6 +10,7 @@ pub mod canvas;
 pub mod config;
 pub mod event;
 pub mod fleas;
+pub mod fps;
 pub mod litter;
 pub mod hook;
 pub mod keys;

@@ -23,6 +23,12 @@ fn report(result: Result<String, String>) {
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("hook") => claudecat::hook::run(),
+        Some("fps-helper") => {
+            let mut a = std::env::args().skip(2);
+            if let (Some(pid), Some(out)) = (a.next().and_then(|p| p.parse().ok()), a.next()) {
+                claudecat::fps::run_helper(pid, std::path::Path::new(&out));
+            }
+        }
         Some("--demo") => claudecat::app::run(true),
         Some("home") => claudecat::app::run_with(false, true),
         Some("install") => report(claudecat::install::install()),

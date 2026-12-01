@@ -75,6 +75,15 @@ pub fn lines(cfg: &Cfg, s: &Snapshot) -> Vec<(String, String, Level)> {
                 }
             }
             "net" => out.push(("Сеть".into(), format!("↓{}  ↑{}", fmt_rate(s.net_down), fmt_rate(s.net_up)), 0)),
+            "fps" => {
+                use crate::fps::Fps;
+                let (v, lv) = match s.fps {
+                    Fps::Rate(f) => (format!("{:.0}", f), 0),
+                    Fps::Idle => ("—".to_string(), 0),
+                    Fps::Off => ("нет прав".to_string(), 1),
+                };
+                out.push(("FPS".into(), v, lv));
+            }
             "disk" => out.push((
                 "Диск".into(),
                 format!("{:.0}%  {}", s.disk_active, fmt_rate(s.disk_read + s.disk_write)),

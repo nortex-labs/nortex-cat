@@ -2180,6 +2180,7 @@ pub(crate) fn change_overlay(f: impl FnOnce(&mut crate::config::Overlay)) {
         f(&mut a.cfg.overlay);
         a.cfg.save();
         a.try_hotkey();
+        crate::fps::ensure(a.cfg.overlay.on && a.cfg.overlay.has("fps"));
     });
     home::eye_changed();
     sensors_now();
@@ -2333,6 +2334,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             a.mood.birthday = birthday;
             a.mood.cat_born = cat_born;
             a.try_hotkey();
+            crate::fps::ensure(a.cfg.overlay.on && a.cfg.overlay.has("fps"));
             a.set_interval(125);
             a.on_frame();
         });

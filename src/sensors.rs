@@ -75,6 +75,7 @@ pub struct Snapshot {
     pub temp: Option<f32>,
     pub battery: Option<Battery>,
     pub uptime: u64,
+    pub fps: crate::fps::Fps,
 }
 
 impl Snapshot {
@@ -606,6 +607,7 @@ impl Sensors {
             s.disks = disks();
         }
         s.battery = battery();
+        s.fps = crate::fps::read();
         s.uptime = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000;
 
         let h = &mut self.history;
