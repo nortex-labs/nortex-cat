@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Nortex Cat — нейросети в браузере",
+  "short_name": "Nortex Cat",
+  "version": "1.0.0",
+  "description": "Котик на панели задач показывает, когда ChatGPT, Claude или Gemini в браузере пишут ответ и когда закончили.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkTbrjxvK2SdK4Kovp0vS1aQSRNlnadHstjiH/0d8pWfCFqQSfyCBRLJnyEufkmin81r6kzMRRS9twdu1CprpEO/U0OPl7uhCUMQhouQw9XTFm5jLQm5KRouKYLiyB1OblWRxDnR4ajfCqSQkHi8Be6QhJAsfmQTPn0/s43WgxT+EjhpXO6We99orUdn8EmvMAg7HAvDg8XorAnN7cZGoHtx1uMpv7GPSkVeIOsViNIsKwGvxhtFOT28p6zRE8Stc2fVxFW4CEpr3BnLuXYmE40u8PLWl6/yfKNIt6RyIH8KJCnkS28qLAodHsO7TpA6cn95cITgg/duCBBZbLmMoawIDAQAB",
+  "permissions": ["nativeMessaging"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*", "https://claude.ai/*", "https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": { "16": "icons/cat16.png", "32": "icons/cat32.png", "48": "icons/cat48.png", "128": "icons/cat128.png" },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "cat@nortex-labs.github.io",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": { "required": ["none"] }
+    }
+  }
+}

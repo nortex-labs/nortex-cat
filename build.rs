@@ -20,6 +20,12 @@ fn main() {
     );
     println!("cargo:rerun-if-changed=assets/nortexcat.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    // подписанное расширение Firefox встраивается, только если оно есть
+    println!("cargo::rustc-check-cfg=cfg(signed_xpi)");
+    println!("cargo:rerun-if-changed=browser/nortex-cat.xpi");
+    if std::path::Path::new("browser/nortex-cat.xpi").is_file() {
+        println!("cargo:rustc-cfg=signed_xpi");
+    }
 
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());

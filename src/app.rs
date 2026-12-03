@@ -951,6 +951,16 @@ impl App {
         let now = Instant::now();
         if v["e"] == "__demo" {
             self.demo = Some(now);
+        } else if v["e"] == "__browser" {
+            // расширение в браузере на связи: впервые — котик радуется
+            let code = v["b"].as_str().unwrap_or("");
+            if crate::browser::mark_seen(code) {
+                let name = crate::browser::Browser::from_code(code).map_or("браузер", |b| b.title());
+                crate::mood::note(&format!("браузер: расширение в {code} на связи"));
+                self.bubble_claude = false;
+                self.show_bubble("Расширение работает ✓", &format!("{name}: вижу ChatGPT, Claude и Gemini"), Face::Happy, 8);
+            }
+            home::browser_changed();
         } else if v["e"] == "__home" {
             let page = page_code(v["p"].as_str().unwrap_or(""));
             unsafe { PostMessageW(self.hwnd, WM_APP_HOME, page, 0) };

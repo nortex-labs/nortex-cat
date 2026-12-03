@@ -122,6 +122,8 @@ enum Hit {
     ToyOff(u8),
     AgentOn(u8),
     AgentOff(u8),
+    ExtInstall(u8),
+    ExtCopy,
     EyeOn,
     Corner(u8),
     Dx(i32),
@@ -552,6 +554,8 @@ struct Home {
     capture_sw: bool,
     /// Что сказать под нейросетью после «Подключить».
     ai_note: Vec<(crate::agents::Agent, String)>,
+    /// Установка расширения: браузер, шаги (или ошибка) и что скопировано.
+    ext_guide: Option<(crate::browser::Browser, Vec<String>, String)>,
 }
 
 thread_local! {
@@ -611,6 +615,15 @@ fn demo_alarms() -> Vec<alarm::Item> {
         it(2, alarm::Kind::Alarm, "Созвон с командой", now - now.rem_euclid(86400) + 18 * 3600 + 86400, 0, 0),
         it(3, alarm::Kind::Remind, "Попить воды", now + 2400, 3600, 0),
     ]
+}
+
+/// Расширение в браузере отозвалось.
+pub fn browser_changed() {
+    with_home(|h| {
+        if h.page == Page::Ai {
+            h.invalidate();
+        }
+    });
 }
 
 /// Настройки Котоглаза поменялись (горячей клавишей или здесь).
@@ -1173,6 +1186,7 @@ pub fn open(page: Option<Page>) {
             sw_rows: Vec::new(),
             capture_sw: false,
             ai_note: Vec::new(),
+            ext_guide: None,
         };
         home.set_dpi(dpi);
         home.apply_theme();
@@ -1395,6 +1409,23 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn click(hit: Hit) {
     match hit {
+        Hit::ExtInstall(i) => {
+            let Some(b) = crate::browser::ALL.into_iter().find(|b| *b as u8 == i) else { return };
+            let guide = match crate::browser::start_install(b) {
+                Ok(g) => (b, g.steps, g.copied),
+                Err(e) => (b, vec![e], String::new()),
+            };
+            crate::mood::note(&format!("браузер: установка расширения в {}", b.code()));
+            with_home(|h| {
+                h.ext_guide = Some(guide);
+                h.invalidate();
+            });
+        }
+        Hit::ExtCopy => {
+            if let Some(path) = with_home(|h| h.ext_guide.as_ref().map(|g| g.2.clone())).flatten() {
+                crate::switcher::clipboard_set(&path);
+            }
+        }
         Hit::AgentOn(i) | Hit::AgentOff(i) => {
             let Some(a) = crate::agents::ALL.into_iter().find(|a| *a as u8 == i) else { return };
             let note = pages::toggle_agent(a, matches!(hit, Hit::AgentOn(_)));
@@ -1883,7 +1914,13 @@ pub fn render_page(
         sw_rows: Vec::new(),
         capture_sw: false,
         ai_note: Vec::new(),
+        ext_guide: None,
     };
+    // предпросмотр шагов установки расширения: CLAUDECAT_PREVIEW_EXT=edge|firefox|chrome
+    if let Some(b) = std::env::var("CLAUDECAT_PREVIEW_EXT").ok().as_deref().and_then(crate::browser::Browser::from_code) {
+        let g = crate::browser::guide(b, false);
+        h.ext_guide = Some((b, g.steps, g.copied));
+    }
     let sprites = Sprites::new(px(58, dpi), px(30, dpi));
     h.cat = sprites.frame("idle", 0).map(clone_img);
     let (w, hh) = (px(W, dpi), px(H, dpi));

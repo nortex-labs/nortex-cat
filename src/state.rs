@@ -54,7 +54,10 @@ struct Session {
     /// Процесс Claude Code.
     pid: u32,
     /// Кто работает: Claude Code, Codex, Gemini.
-    agent: crate::agents::Agent,
+    /// Кто работает: «Claude», «Codex», «ChatGPT»…
+    who: &'static str,
+    /// Claude Code в терминале (у него журнал, токены, окно).
+    claude: bool,
 }
 
 impl Session {
@@ -78,7 +81,8 @@ impl Session {
             tok_msgs: HashMap::new(),
             hwnd: 0,
             pid: 0,
-            agent: crate::agents::Agent::Claude,
+            who: "Claude",
+            claude: true,
         }
     }
 
@@ -178,8 +182,8 @@ impl Session {
         if with_project {
             out.push_str(&self.label());
             out.push_str(" · ");
-        } else if self.agent != crate::agents::Agent::Claude {
-            out.push_str(self.agent.name());
+        } else if !self.claude {
+            out.push_str(self.who);
             out.push_str(" · ");
         }
         out.push_str(&fmt_secs(secs));
@@ -214,7 +218,7 @@ impl Session {
 
     fn project(&self) -> &str {
         if self.project.is_empty() {
-            self.agent.name()
+            self.who
         } else {
             &self.project
         }
@@ -222,10 +226,12 @@ impl Session {
 
     /// Подпись проекта: у Codex и Gemini — с именем нейросети.
     fn label(&self) -> String {
-        match self.agent {
-            crate::agents::Agent::Claude => self.project().to_string(),
-            a if self.project.is_empty() => a.name().to_string(),
-            a => format!("{} · {}", a.name(), self.project),
+        if self.claude {
+            self.project().to_string()
+        } else if self.project.is_empty() {
+            self.who.to_string()
+        } else {
+            format!("{} · {}", self.who, self.project)
         }
     }
 }
@@ -386,7 +392,8 @@ impl State {
         if ev.cp != 0 {
             s.pid = ev.cp;
         }
-        s.agent = crate::agents::Agent::from_ev(&ev.ag);
+        s.who = crate::agents::display_name(&ev.ag);
+        s.claude = ev.ag.is_empty();
         s.last = now;
         s.last_sys = SystemTime::now();
         let mut notice = None;
@@ -394,7 +401,7 @@ impl State {
             if s.phase != Phase::Need(text.to_string()) {
                 s.phase = Phase::Need(text.to_string());
                 let ask = if ev.ask.is_empty() { ev.m.clone() } else { ev.ask.clone() };
-                let from = From { transcript: s.transcript.clone(), pid: s.pid, ask, who: s.agent.name().into() };
+                let from = From { transcript: s.transcript.clone(), pid: s.pid, ask, who: s.who.into() };
                 notice = Some(Notice::Need { project: s.project().to_string(), text: text.to_string(), from });
             }
         };
@@ -477,7 +484,7 @@ impl State {
                             project: s.project().to_string(),
                             secs: s.turn_secs,
                             failed: s.failed,
-                            from: From { transcript: s.transcript.clone(), pid: s.pid, ask: ev.lm.clone(), who: s.agent.name().into() },
+                            from: From { transcript: s.transcript.clone(), pid: s.pid, ask: ev.lm.clone(), who: s.who.into() },
                         });
                     }
                 }
@@ -940,5 +947,24 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+    #[test]
+    fn browser_chat_is_named() {
+        // сообщение расширения → событие посредника → котик
+        let ev = |generating: bool| {
+            let m = serde_json::json!({"kind": "state", "site": "chatgpt", "generating": generating, "title": "Рецепт борща", "tab": 7, "browser": "firefox"});
+            Ev::from_json(&crate::browser::to_event(&m).unwrap())
+        };
+        let mut st = State::new();
+        let t0 = Instant::now();
+        st.apply(&ev(true), t0);
+        assert!(st.display(t0).line2.starts_with("ChatGPT · "), "{}", st.display(t0).line2);
+        match st.apply(&ev(false), t0 + Duration::from_secs(40)) {
+            Some(Notice::Done { project, from, .. }) => assert_eq!((project.as_str(), from.who.as_str()), ("Рецепт борща", "ChatGPT")),
+            other => panic!("{other:?}"),
+        }
+        let closed = serde_json::json!({"kind": "closed", "tab": 7, "browser": "firefox"});
+        st.apply(&Ev::from_json(&crate::browser::to_event(&closed).unwrap()), t0 + Duration::from_secs(41));
+        assert!(st.sessions.is_empty());
     }
 }

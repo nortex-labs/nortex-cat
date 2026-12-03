@@ -37,6 +37,7 @@ impl Home {
             }
             y += h + gap;
         }
+        y = self.ai_browsers(c, x0, y, cw);
         let h = p(72);
         card(c, &self.pal, x0, y, cw, h, dpi);
         para(
@@ -49,6 +50,64 @@ impl Home {
             self.pal.sub,
         );
         y + h
+    }
+}
+
+impl Home {
+    /// Нейросети в браузере: расширение для каждого установленного браузера.
+    fn ai_browsers(&mut self, c: &mut Canvas, x0: i32, mut y: i32, cw: i32) -> i32 {
+        use crate::browser::{self, ALL as BROWSERS};
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let (gap, pad) = (p(14), p(16));
+        y += p(6);
+        text(c, "В браузере: ChatGPT, Claude, Gemini", self.fonts.head, x0, y, self.pal.sub);
+        y += p(26);
+        let list: Vec<_> = BROWSERS.into_iter().filter(|b| b.exe().is_some()).collect();
+        if list.is_empty() {
+            let h = p(56);
+            card(c, &self.pal, x0, y, cw, h, dpi);
+            text(c, "Не нашёл ни Firefox, ни Chrome, ни Edge.", self.fonts.body, x0 + pad, y + p(18), self.pal.sub);
+            return y + h + gap;
+        }
+        for b in list {
+            let seen = browser::seen(b);
+            let guide = self.ext_guide.clone().filter(|g| g.0 == b && !seen);
+            let tw = cw - 2 * pad - p(230);
+            let steps_h = guide.as_ref().map_or(0, |g| {
+                g.1.iter().map(|s| para_h(s, self.fonts.small, cw - 2 * pad - p(28)) + p(6)).sum::<i32>() + p(56)
+            });
+            let h = p(76) + steps_h;
+            card(c, &self.pal, x0, y, cw, h, dpi);
+            if seen {
+                c.round_rect(x0 + 1, y + 1, cw - 2, h - 2, p(11) as f32, self.pal.accent_soft);
+            }
+            text(c, b.title(), self.fonts.bold, x0 + pad, y + pad, self.pal.text);
+            let (status, col) = if seen {
+                ("Расширение работает — котик видит нейросети в этом браузере", self.pal.accent)
+            } else if guide.is_some() {
+                ("Жду, когда расширение отзовётся…", self.pal.text)
+            } else {
+                ("Нужно расширение Nortex Cat — котик проведёт по шагам", self.pal.sub)
+            };
+            text_w(c, status, self.fonts.small, x0 + pad, y + pad + p(24), tw, col);
+            let (bx, by) = (x0 + cw - pad - p(210), y + pad + p(6));
+            let label = if seen { "Поставить заново" } else if guide.is_some() { "Открыть ещё раз" } else { "Установить расширение" };
+            self.button(c, bx, by, p(210), p(34), label, !seen && guide.is_none(), Hit::ExtInstall(b as u8));
+            if let Some((_, steps, copied)) = guide {
+                let mut sy = y + p(76);
+                c.fill_rect(x0 + pad, sy - p(6), cw - 2 * pad, 1, self.pal.border);
+                for (i, s) in steps.iter().enumerate() {
+                    text(c, &format!("{}.", i + 1), self.fonts.bold, x0 + pad, sy + p(2), self.pal.accent);
+                    sy += para(c, s, self.fonts.small, x0 + pad + p(28), sy + p(4), cw - 2 * pad - p(28), self.pal.text) + p(6);
+                }
+                if !copied.is_empty() {
+                    self.button(c, x0 + pad, sy + p(8), p(230), p(32), "Скопировать путь ещё раз", false, Hit::ExtCopy);
+                }
+            }
+            y += h + gap;
+        }
+        y
     }
 }
 

@@ -7,6 +7,7 @@ pub mod audio;
 pub mod life;
 pub mod autorun;
 pub mod art;
+pub mod browser;
 pub mod canvas;
 pub mod config;
 pub mod event;

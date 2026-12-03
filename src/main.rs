@@ -21,6 +21,12 @@ fn report(result: Result<String, String>) {
 }
 
 fn main() {
+    // браузер запустил котика посредником для расширения
+    let args: Vec<String> = std::env::args().collect();
+    if claudecat::browser::is_host_launch(&args) {
+        claudecat::browser::run_host();
+        return;
+    }
     match std::env::args().nth(1).as_deref() {
         Some("hook") => claudecat::hook::run(std::env::args().nth(2).as_deref().and_then(claudecat::agents::Agent::from_code).unwrap_or(claudecat::agents::Agent::Claude)),
         Some("fps-helper") => {

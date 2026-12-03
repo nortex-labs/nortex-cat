@@ -11,6 +11,17 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// Как котик называет того, кто работает, по метке события («codex», «chatgpt»…;
+/// пусто — Claude Code).
+pub fn display_name(code: &str) -> &'static str {
+    match code {
+        "codex" => "Codex",
+        "gemini" | "gemini_web" => "Gemini",
+        "chatgpt" => "ChatGPT",
+        _ => "Claude",
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Agent {
     Claude,
@@ -55,10 +66,6 @@ impl Agent {
         ALL.into_iter().find(|a| a.code() == s)
     }
 
-    /// Имя из события виджета («codex» или пусто — Claude).
-    pub fn from_ev(s: &str) -> Agent {
-        Agent::from_code(s).unwrap_or(Agent::Claude)
-    }
 
     fn dir(self) -> PathBuf {
         let home = std::env::var("CLAUDECAT_AGENTS_HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());

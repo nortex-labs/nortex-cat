@@ -938,7 +938,7 @@ fn clipboard_get() -> Option<String> {
     crate::telegram::clipboard_text()
 }
 
-fn clipboard_set(text: &str) {
+pub(crate) fn clipboard_set(text: &str) {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
     let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
