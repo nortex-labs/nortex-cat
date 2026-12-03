@@ -56,6 +56,7 @@ impl Home {
             None if icon == "keyboard" => keyboard_icon(c, cx, cy, dpi),
             None if icon == "picker" => picker_icon(c, cx, cy, dpi),
             None if icon == "ocr" => ocr_icon(c, cx, cy, dpi),
+            None if icon == "bright" => bright_icon(c, cx, cy, dpi),
             None => c.paw(cx as f32, cy as f32, p(13) as f32, self.pal.accent),
         }
     }
@@ -72,6 +73,22 @@ fn keyboard_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
         }
     }
     c.ellipse(x + p(17.5), y - p(3.0), p(2.0), p(2.0), 0xFF38_D86A);
+}
+
+/// Значок «Яркость»: солнце-половинка, светлая и тёмная.
+fn bright_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32, cy as f32);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let (s, co) = a.sin_cos();
+        let (r0, r1, w) = (p(7.5), p(10.5), p(1.3));
+        let (nx, ny) = (-s * w, co * w);
+        c.poly(&[(x + co * r0 + nx, y + s * r0 + ny), (x + co * r1 + nx, y + s * r1 + ny), (x + co * r1 - nx, y + s * r1 - ny), (x + co * r0 - nx, y + s * r0 - ny)], 0xFFFF_C83D);
+    }
+    c.ellipse(x, y, p(5.5), p(5.5), 0xFFFF_C83D);
+    // тёмная половинка — «убавить»
+    c.poly(&[(x, y - p(5.5)), (x + p(2.2), y - p(5.0)), (x + p(4.2), y - p(3.6)), (x + p(5.4), y - p(1.4)), (x + p(5.4), y + p(1.4)), (x + p(4.2), y + p(3.6)), (x + p(2.2), y + p(5.0)), (x, y + p(5.5))], 0xFFB8_7A1E);
 }
 
 /// Значок «Текст с экрана»: уголки рамки и строчки текста.

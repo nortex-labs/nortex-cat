@@ -370,6 +370,9 @@ struct App {
     pick_key: bool,
     /// Ctrl+Alt+T занят «Текстом с экрана».
     ocr_key: bool,
+    /// Яркость колесом: когда крутили и недокрученный остаток (тачпады шлют мелко).
+    wheel_at: Option<Instant>,
+    wheel_acc: i32,
     /// Голос: запись, что сейчас происходит, удалось ли занять Ctrl+Alt+Пробел.
     rec: Option<crate::voice::Recorder>,
     voice: VoicePhase,
@@ -435,6 +438,43 @@ impl App {
         };
         sync(&mut self.pick_key, self.cfg.toys.has(Toy::Picker), HOTKEY_PICK, b'C');
         sync(&mut self.ocr_key, self.cfg.toys.has(Toy::Ocr), HOTKEY_OCR, b'T');
+    }
+
+    /// Колесо мыши над котиком — яркость всех экранов.
+    fn wheel(&mut self, delta: i32) {
+        if !self.cfg.toys.has(Toy::Bright) {
+            return;
+        }
+        self.wheel_acc += delta;
+        let notches = self.wheel_acc / 120;
+        self.wheel_acc %= 120;
+        if notches == 0 {
+            return;
+        }
+        let now = Instant::now();
+        // давно не крутили — яркость могли поменять клавишами: читаем заново
+        let fresh = self.wheel_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(3)) || crate::bright::known().is_none();
+        self.wheel_at = Some(now);
+        if fresh {
+            let main = self.hwnd as isize;
+            std::thread::spawn(move || {
+                let v = crate::bright::read();
+                crate::bright::store(v.clone());
+                let msg = brightness_say(&v, notches);
+                let b = Box::into_raw(Box::new(msg));
+                unsafe {
+                    if PostMessageW(main as HWND, WM_APP_BUBBLE, 0, b as isize) == 0 {
+                        drop(Box::from_raw(b));
+                    }
+                }
+            });
+            return;
+        }
+        let v = crate::bright::known().unwrap_or_default();
+        let (title, sub) = brightness_say(&v, notches);
+        self.bubble_claude = false;
+        self.show_bubble(&title, &sub, Face::Happy, 2);
+        self.render(now);
     }
 
     /// «Текст с экрана» прочитал (или нет).
@@ -1442,6 +1482,17 @@ unsafe fn file_in_use(f: crate::inuse::Found) {
     });
 }
 
+/// Крутанули колесо на `notches` щелчков: ставим яркость, что сказать котику.
+fn brightness_say(v: &[crate::bright::Screen], notches: i32) -> (String, String) {
+    let Some(cur) = crate::bright::average(v) else {
+        return ("Яркость не меняется".into(), "Монитор не отвечает: включи DDC/CI в его меню".into());
+    };
+    let to = crate::bright::step(cur, notches);
+    crate::bright::set_all(to);
+    let sub = if v.len() == 1 { v[0].name.clone() } else { format!("Все экраны: {}", v.len()) };
+    (format!("Яркость {to}%"), sub)
+}
+
 /// Меню котика — облачко-мысль над его головой, выше панели задач
 /// (так оно не перекрывает котика). Если котик сейчас не на панели — у курсора.
 fn menu_place() -> (menu::Place, u32) {
@@ -1606,6 +1657,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetTimer(hwnd, T_DBL, GetDoubleClickTime(), None);
                 }
             });
+            return 0;
+        }
+        WM_MOUSEWHEEL if !is_bubble => {
+            let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|a| a.wheel(delta));
             return 0;
         }
         WM_RBUTTONUP if !is_bubble => {
@@ -2515,6 +2571,8 @@ pub fn run_with(demo: bool, open_home: bool) {
             hotkey_ok: false,
             pick_key: false,
             ocr_key: false,
+            wheel_at: None,
+            wheel_acc: 0,
             rec: None,
             voice: VoicePhase::Idle,
             voice_key: None,

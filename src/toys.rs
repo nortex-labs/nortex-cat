@@ -17,6 +17,7 @@ pub enum Toy {
     Keyboard,
     Picker,
     Ocr,
+    Bright,
 }
 
 pub struct Card {
@@ -57,6 +58,13 @@ pub const ALL: &[Card] = &[
         name: "Текст с экрана",
         about: "Ctrl+Alt+T — обведи рамкой картинку, видео, кнопку, скан: котик прочитает текст и положит в буфер обмена. Без интернета, языки — из Windows.",
         icon: "ocr",
+    },
+    Card {
+        toy: Toy::Bright,
+        code: "bright",
+        name: "Яркость",
+        about: "Покрути колесо мыши над котиком — меняется яркость всех экранов сразу: ноутбука и внешних мониторов (если в их меню включён DDC/CI).",
+        icon: "bright",
     },
     Card {
         toy: Toy::Telegram,

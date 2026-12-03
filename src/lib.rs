@@ -8,6 +8,7 @@ pub mod life;
 pub mod autorun;
 pub mod art;
 pub mod awake;
+pub mod bright;
 pub mod browser;
 pub mod canvas;
 pub mod config;
