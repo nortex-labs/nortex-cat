@@ -14,6 +14,7 @@ pub enum Toy {
     InUse,
     Weather,
     Holidays,
+    Keyboard,
 }
 
 pub struct Card {
@@ -33,6 +34,13 @@ pub const ALL: &[Card] = &[
         name: "Нейросети за работой",
         about: "Котик показывает, что делают Claude Code, Codex и Gemini CLI: думают, пишут код, ждут тебя. Двойной клик — терминал с проектом.",
         icon: "ai",
+    },
+    Card {
+        toy: Toy::Keyboard,
+        code: "keyboard",
+        name: "Кот на клавиатуре",
+        about: "Home — котик ложится на клавиатуру, и компьютер не засыпает, экран не гаснет. End — всё как обычно. В тексте клавиши работают как раньше.",
+        icon: "keyboard",
     },
     Card {
         toy: Toy::Telegram,

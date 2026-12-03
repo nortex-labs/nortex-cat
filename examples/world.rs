@@ -26,7 +26,7 @@ fn main() {
         (Some(Sky::Fog), false),
         (Some(Sky::Clouds), true),
     ];
-    let times = [0u32, 130, 260, 390, 520, 3500 * 3 + 50];
+    let times = [1000u32, 1130, 1260, 1390, 3000, 4200 * 2 + 1200, 7000];
     let cw = sprites.box_w + 10;
     let scale = 3;
     let w = (cw * times.len() as i32 * 2 + 30) * scale;
@@ -35,7 +35,7 @@ fn main() {
     for (ri, (sky, wind)) in rows.iter().enumerate() {
         for (li, light) in [false, true].into_iter().enumerate() {
             for (ti, &t) in times.iter().enumerate() {
-                let world = World { sky: *sky, wind: *wind, t };
+                let world = World { sky: *sky, wind: *wind, t, awake: ri == 0 };
                 let anim = if ri % 3 == 1 { Anim::Sleep } else { Anim::Idle };
                 let d = Display { anim, line1: String::new(), line2: String::new(), accent: false, progress: None, fit: false };
                 let wc = scene::widget(&d, anim, t / 125, false, sprites.box_w + 6, wid_h, light, &fonts, &mut cache, &sprites, &world);

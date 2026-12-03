@@ -65,6 +65,8 @@ const WM_APP_SWITCH: u32 = WM_APP + 6;
 const WM_APP_INUSE: u32 = WM_APP + 7;
 /// Показать фразу котика из другого потока (в коробке: заголовок и строка).
 const WM_APP_BUBBLE: u32 = WM_APP + 8;
+/// Кот на клавиатуре: wParam 1 — Home (не засыпать), 0 — End.
+const WM_APP_AWAKE: u32 = WM_APP + 9;
 
 /// Что сейчас с голосом.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,6 +96,8 @@ const IDM_PROJECT: usize = 100;
 
 /// Кадр мини-мира (дождь, снег, ветер), мс.
 const WORLD_MS: u32 = 100;
+/// Капли, снег и ветер — чаще, чтобы летели плавно.
+const WORLD_FAST_MS: u32 = 60;
 const DEMO_STEP: Duration = Duration::from_millis(3000);
 /// Пока котик спрятан вместе с панелью задач, проверяем её 10 раз в секунду,
 /// чтобы котик появлялся одновременно с ней.
@@ -876,12 +880,19 @@ impl App {
 
     /// Мини-мир над котиком: погода, если включена игрушка «Погода» и выбран город.
     fn world(&self) -> scene::World {
-        if self.demo.is_some() || !self.cfg.toys.has(Toy::Weather) || self.cfg.city.is_none() {
-            return scene::World::default();
+        let awake = crate::awake::is_on() && self.demo.is_none();
+        // проверка тестовым котиком: CLAUDECAT_TEST_SKY=rain|downpour|storm|snow|… и «+wind»
+        if let Ok(v) = std::env::var("CLAUDECAT_TEST_SKY") {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let sky = crate::weather::sky_from_code(v.split('+').next().unwrap_or(""));
+            return scene::World { sky, wind: v.contains("wind"), t: (ms % 1_000_000_000) as u32, awake };
         }
-        let Some(w) = self.weather.latest() else { return scene::World::default() };
+        if self.demo.is_some() || !self.cfg.toys.has(Toy::Weather) || self.cfg.city.is_none() {
+            return scene::World { awake, ..Default::default() };
+        }
+        let Some(w) = self.weather.latest() else { return scene::World { awake, ..Default::default() } };
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        scene::World { t: (ms % 1_000_000_000) as u32, ..w.world() }
+        scene::World { t: (ms % 1_000_000_000) as u32, awake, ..w.world() }
     }
 
     fn render(&mut self, now: Instant) {
@@ -904,7 +915,7 @@ impl App {
         }
         let world = self.world();
         // дождь, снег и ветер двигаются плавно, даже когда котик спит
-        let ms = if world.moving() { self.anim.frame_ms().min(WORLD_MS) } else { self.anim.frame_ms() };
+        let ms = if world.moving() { self.anim.frame_ms().min(if world.busy() { WORLD_FAST_MS } else { WORLD_MS }) } else { self.anim.frame_ms() };
         self.set_interval(ms);
         self.ensure_sprites(&l);
         let grow = self.grow_for(&d, &l);
@@ -1027,6 +1038,22 @@ impl App {
         if self.sprites.as_ref().is_none_or(|s| s.unit != unit || s.face_h != fh) {
             self.sprites = Some(Sprites::new(unit, fh));
         }
+    }
+
+    /// Кот на клавиатуре: Home — компьютер не засыпает, End — как обычно.
+    fn set_awake(&mut self, on: bool) {
+        if !self.cfg.toys.has(Toy::Keyboard) || crate::awake::is_on() == on {
+            return;
+        }
+        crate::awake::keep_awake(on);
+        crate::mood::note(if on { "кот на клавиатуре: не засыпать" } else { "кот на клавиатуре: как обычно" });
+        self.bubble_claude = false;
+        if on {
+            self.show_bubble("Лёг на клавиатуру", "Компьютер не уснёт. End — слезу", Face::Happy, 4);
+        } else {
+            self.show_bubble("Слез с клавиатуры", "Компьютер засыпает как обычно", Face::Happy, 3);
+        }
+        self.render(Instant::now());
     }
 
     fn show_bubble(&mut self, title: &str, sub: &str, face: Face, secs: u64) {
@@ -1577,6 +1604,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 a.render(now);
             });
+            return 0;
+        }
+        WM_APP_AWAKE => {
+            with_app(|a| a.set_awake(wp == 1));
             return 0;
         }
         WM_APP_BUBBLE => {
@@ -2228,6 +2259,12 @@ pub(crate) fn set_toy(t: Toy, on: bool) {
             Toy::Holidays => a.mood.holidays = on,
             Toy::Weather => a.weather.tick(a.cfg.city.as_ref().filter(|_| on), true),
             Toy::Claude if !on => a.state = State::new(),
+            Toy::Keyboard => {
+                crate::awake::listen(a.hwnd, WM_APP_AWAKE, on);
+                if !on && crate::awake::is_on() {
+                    crate::awake::keep_awake(false);
+                }
+            }
             _ => {}
         }
         crate::mood::note(&format!("магазин: {} {}", t.code(), if on { "включена" } else { "выключена" }));
@@ -2424,6 +2461,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             a.mood.holidays = a.cfg.toys.has(Toy::Holidays);
             let token = if a.cfg.toys.has(Toy::Telegram) { a.cfg.tg_token.clone() } else { String::new() };
             crate::telegram::start(hwnd as usize, WM_APP_TG, &token, a.cfg.tg_chat);
+            crate::awake::listen(hwnd, WM_APP_AWAKE, a.cfg.toys.has(Toy::Keyboard));
         });
         with_app(|a| a.sync_switcher());
         crate::switcher::start(hwnd as usize, WM_APP_SWITCH);

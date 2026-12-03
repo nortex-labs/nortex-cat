@@ -22,6 +22,22 @@ pub struct Weather {
     pub wind: f32,
 }
 
+/// Небо по слову (для проверки тестовым котиком).
+pub fn sky_from_code(s: &str) -> Option<crate::scene::Sky> {
+    use crate::scene::Sky::*;
+    Some(match s {
+        "sun" => Sun,
+        "moon" => Moon,
+        "clouds" => Clouds,
+        "rain" => Rain,
+        "downpour" => Downpour,
+        "storm" => Storm,
+        "snow" => Snow,
+        "fog" => Fog,
+        _ => return None,
+    })
+}
+
 impl Weather {
     /// «+3°, пасмурно»
     pub fn line(&self) -> String {
@@ -54,7 +70,7 @@ impl Weather {
             _ if self.is_day => Sky::Sun,
             _ => Sky::Moon,
         };
-        crate::scene::World { sky: Some(sky), wind: self.wind >= WINDY, t: 0 }
+        crate::scene::World { sky: Some(sky), wind: self.wind >= WINDY, ..Default::default() }
     }
 
     /// Ясно или малооблачно, тепло, но не жарко, и светло.
@@ -310,7 +326,8 @@ mod tests {
         assert_eq!(w(73, true, 5.0).sky, Some(Sky::Snow));
         assert_eq!(w(45, true, 5.0).sky, Some(Sky::Fog));
         assert!(!w(0, true, 10.0).wind && w(0, true, 40.0).wind);
-        assert!(!w(0, true, 5.0).moving() && w(61, true, 5.0).moving() && w(0, true, 40.0).moving());
+        // ясная ночь неподвижна; солнце (лучи), тучи (дышат), дождь и ветер — в движении
+        assert!(!w(1, false, 5.0).moving() && w(0, true, 5.0).moving() && w(61, true, 5.0).moving() && w(1, false, 40.0).moving());
         let v = parse_weather(r#"{"current":{"temperature_2m":1,"weather_code":0,"is_day":1,"wind_speed_10m":31.5}}"#).unwrap();
         assert_eq!(v.wind, 31.5);
     }

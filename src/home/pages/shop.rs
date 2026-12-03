@@ -53,9 +53,23 @@ impl Home {
             None if icon == "weather" => weather_icon(c, cx, cy, dpi),
             None if icon == "gift" => gift_icon(c, cx, cy, dpi),
             None if icon == "ai" => ai_icon(c, cx, cy, dpi),
+            None if icon == "keyboard" => keyboard_icon(c, cx, cy, dpi),
             None => c.paw(cx as f32, cy as f32, p(13) as f32, self.pal.accent),
         }
     }
+}
+
+/// Значок «Кот на клавиатуре»: клавиатура с зелёным огоньком.
+fn keyboard_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32 - p(10.0), cy as f32 - p(4.0));
+    c.round_rect(x as i32, y as i32, p(20.0) as i32, p(10.0) as i32, p(2.5), 0xFF4B_515B);
+    for row in 0..2 {
+        for i in 0..5 {
+            c.fill_rect((x + p(2.0) + i as f32 * p(3.4)) as i32, (y + p(2.0) + row as f32 * p(3.4)) as i32, p(2.4) as i32, p(2.2) as i32, 0xFFC9_CED6);
+        }
+    }
+    c.ellipse(x + p(17.5), y - p(3.0), p(2.0), p(2.0), 0xFF38_D86A);
 }
 
 /// Значок «Погода»: солнце за тучкой.
