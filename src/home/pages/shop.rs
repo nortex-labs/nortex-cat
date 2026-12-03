@@ -1,0 +1,79 @@
+//! Магазин игрушек: включить или выключить то, что не входит в основу котика.
+
+use crate::home::*;
+use crate::toys::ALL;
+
+impl Home {
+    pub(in crate::home) fn shop_page(&mut self, c: &mut Canvas) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let (x0, cw) = self.area(c.w);
+        let y0 = self.header(c, x0, "Магазин игрушек", "Котик умеет больше. Включи то, что нужно: выключенная игрушка не работает и не тратит ресурсы.");
+        let toys = crate::toys::current();
+        let gap = p(14);
+        let pad = p(16);
+        let w2 = (cw - gap) / 2;
+        let text_w2 = w2 - 2 * pad - p(44);
+        // высота ряда — по самому длинному описанию в ряду
+        let mut y = y0;
+        for row in ALL.chunks(2) {
+            let h = row.iter().map(|t| p(56) + para_h(t.about, self.fonts.small, text_w2)).max().unwrap_or(0) + p(54);
+            for (i, t) in row.iter().enumerate() {
+                let x = x0 + i as i32 * (w2 + gap);
+                let on = toys.has(t.toy);
+                card(c, &self.pal, x, y, w2, h, self.dpi);
+                if on {
+                    c.round_rect(x + 1, y + 1, w2 - 2, h - 2, p(11) as f32, self.pal.accent_soft);
+                }
+                self.toy_icon(c, t.icon, x + pad + p(14), y + pad + p(14));
+                text(c, t.name, self.fonts.bold, x + pad + p(40), y + pad + p(4), self.pal.text);
+                para(c, t.about, self.fonts.small, x + pad + p(40), y + pad + p(30), text_w2, self.pal.sub);
+                let label = if on { "Включено" } else { "Включить" };
+                self.button(c, x + pad + p(40), y + h - pad - p(32), p(130), p(32), label, on, Hit::Toy(t.toy as u8));
+                if on {
+                    let hot = self.hit(x + pad + p(178), y + h - pad - p(32), p(110), p(32), Hit::ToyOff(t.toy as u8));
+                    let col = if hot { self.pal.text } else { self.pal.sub };
+                    text_c(c, "Выключить", self.fonts.small, x + pad + p(233), y + h - pad - p(16), col);
+                }
+            }
+            y += h + gap;
+        }
+        y - gap
+    }
+
+    /// Значок игрушки: из набора котика или нарисованный.
+    pub(in crate::home) fn toy_icon(&self, c: &mut Canvas, icon: &str, cx: i32, cy: i32) {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        match self.icons.get(icon) {
+            Some(img) => c.image(img, cx - img.w / 2, cy - img.h / 2),
+            None if icon == "tg" => c.plane(cx as f32, cy as f32, p(22) as f32, 0xFF6EC6F5, 0xFF2F8FD0),
+            None if icon == "tips" => bulb_icon(c, cx, cy, dpi),
+            None if icon == "upd" => upd_icon(c, cx, cy, dpi),
+            None if icon == "weather" => weather_icon(c, cx, cy, dpi),
+            None if icon == "gift" => gift_icon(c, cx, cy, dpi),
+            None => c.paw(cx as f32, cy as f32, p(13) as f32, self.pal.accent),
+        }
+    }
+}
+
+/// Значок «Погода»: солнце за тучкой.
+fn weather_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32, cy as f32);
+    c.ellipse(x + p(3.0), y - p(4.0), p(6.5), p(6.5), 0xFFFF_C83D);
+    c.ellipse(x - p(3.5), y + p(2.0), p(5.5), p(5.0), 0xFFE8_EEF4);
+    c.ellipse(x + p(2.5), y + p(1.0), p(6.0), p(5.5), 0xFFE8_EEF4);
+    c.round_rect((x - p(9.0)) as i32, (y + p(1.5)) as i32, p(18.0) as i32, p(6.0) as i32, p(3.0), 0xFFE8_EEF4);
+}
+
+/// Значок «Праздники»: подарок.
+fn gift_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32, cy as f32);
+    c.round_rect((x - p(8.0)) as i32, (y - p(3.0)) as i32, p(16.0) as i32, p(11.0) as i32, p(2.0), 0xFFE0_5A4E);
+    c.round_rect((x - p(9.0)) as i32, (y - p(7.0)) as i32, p(18.0) as i32, p(5.0) as i32, p(2.0), 0xFFF0_7A6A);
+    c.fill_rect((x - p(1.5)) as i32, (y - p(7.0)) as i32, p(3.0) as i32, p(15.0) as i32, 0xFFFF_D45C);
+    c.ellipse(x - p(3.5), y - p(9.0), p(3.0), p(2.0), 0xFFFF_D45C);
+    c.ellipse(x + p(3.5), y - p(9.0), p(3.0), p(2.0), 0xFFFF_D45C);
+}

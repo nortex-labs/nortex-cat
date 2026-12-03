@@ -87,26 +87,37 @@ pub enum Page {
     Switch,
     Tips,
     Updates,
+    Shop,
 }
 
 /// Разделы боковой панели. Без страницы — «скоро».
-const SECTIONS: &[(Option<Page>, &str, &str)] = &[
-    (Some(Page::Meter), "Мурометр", "meter"),
-    (Some(Page::Tips), "Советы кота", "tips"),
-    (Some(Page::Eye), "Котоглаз", "eye"),
-    (Some(Page::Fleas), "Блохи", "flea"),
-    (Some(Page::Litter), "Лоток", "litter"),
-    (Some(Page::Updates), "Обновления", "upd"),
-    (Some(Page::Ears), "Уши", "ears"),
-    (Some(Page::Alarm), "Будильник", "alarm"),
-    (Some(Page::Tg), "Telegram", "tg"),
-    (Some(Page::Switch), "Мяу-свитчер", "keys"),
-    (Some(Page::Cat), "Котик", "paw"),
+/// Страницы игрушек (третье поле) видны, только когда игрушка включена.
+const SECTIONS: &[(Option<Page>, &str, &str, Option<crate::toys::Toy>)] = &[
+    (Some(Page::Meter), "Мурометр", "meter", None),
+    (Some(Page::Eye), "Котоглаз", "eye", None),
+    (Some(Page::Fleas), "Блохи", "flea", None),
+    (Some(Page::Litter), "Лоток", "litter", None),
+    (Some(Page::Ears), "Уши", "ears", None),
+    (Some(Page::Alarm), "Будильник", "alarm", None),
+    (Some(Page::Switch), "Мяу-свитчер", "keys", None),
+    (Some(Page::Cat), "Котик", "paw", None),
+    (Some(Page::Tips), "Советы кота", "tips", Some(crate::toys::Toy::Tips)),
+    (Some(Page::Updates), "Обновления", "upd", Some(crate::toys::Toy::Updates)),
+    (Some(Page::Tg), "Telegram", "tg", Some(crate::toys::Toy::Telegram)),
+    (Some(Page::Shop), "Магазин игрушек", "shop", None),
 ];
+
+/// Страница доступна: основная или её игрушка включена.
+fn page_open(p: Page) -> bool {
+    SECTIONS.iter().find(|s| s.0 == Some(p)).is_none_or(|s| s.3.is_none_or(crate::toys::on_any_thread))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Nav(Page),
+    CatPref(u8),
+    Toy(u8),
+    ToyOff(u8),
     EyeOn,
     Corner(u8),
     Dx(i32),
@@ -350,6 +361,17 @@ fn bulb_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
     c.ellipse(x - p(2.5), y - p(5.5), p(2.5), p(2.5), 0xFFFF_EFA8);
     c.round_rect((x - p(4.5)) as i32, (y + p(4.0)) as i32, p(9.0) as i32, p(3.0) as i32, p(1.0), 0xFF9A_A3AE);
     c.round_rect((x - p(3.5)) as i32, (y + p(7.5)) as i32, p(7.0) as i32, p(2.5) as i32, p(1.0), 0xFF7B_8490);
+}
+
+/// Значок «Магазин игрушек»: клубок.
+fn shop_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32, accent: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32, cy as f32);
+    c.ellipse(x, y, p(8.5), p(8.5), accent);
+    for k in [-3.5f32, 0.0, 3.5] {
+        c.round_rect((x - p(7.0)) as i32, (y + p(k) - p(0.6)) as i32, p(14.0) as i32, p(1.2).max(1.0) as i32, p(0.6), 0x66FF_FFFF);
+    }
+    c.round_rect((x + p(6.0)) as i32, (y + p(6.0)) as i32, p(6.0) as i32, p(1.5).max(1.0) as i32, p(0.7), accent);
 }
 
 /// Значок «Обновления»: зелёный квадрат со стрелкой вверх.
@@ -681,6 +703,7 @@ impl Home {
             Page::Switch => self.switch_page(&mut c),
             Page::Tips => self.tips_page(&mut c),
             Page::Updates => self.updates_page(&mut c),
+            Page::Shop => self.shop_page(&mut c),
         };
         self.content_h = bottom + self.scroll + self.p(28);
         if self.content_h > h {
@@ -732,8 +755,16 @@ impl Home {
         let (_, th) = text(c, "Кошкин дом", self.fonts.bold, tx, ty, self.pal.text);
         text(c, "котик следит за ПК", self.fonts.small, tx, ty + th, self.pal.sub);
         let mut y = p(104);
-        for &(page, label, icon) in SECTIONS {
+        for &(page, label, icon, toy) in SECTIONS {
+            if toy.is_some_and(|t| !crate::toys::on_any_thread(t)) {
+                continue;
+            }
             let (x, iw, ih) = (p(12), sw - p(24), p(38));
+            if page == Some(Page::Shop) {
+                // магазин — отдельно, под чертой
+                c.fill_rect(x + p(8), y + p(4), iw - p(16), 1, self.pal.border);
+                y += p(10);
+            }
             match page {
                 Some(pg) => {
                     let active = self.page == pg;
@@ -743,13 +774,10 @@ impl Home {
                     } else if hot {
                         c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.hover);
                     }
-                    match self.icons.get(icon) {
-                        Some(img) => c.image(img, x + p(17) - img.w / 2, y + (ih - img.h) / 2),
-                        None if icon == "tg" => c.plane((x + p(17)) as f32, (y + ih / 2) as f32, p(22) as f32, 0xFF6EC6F5, 0xFF2F8FD0),
-                        None if icon == "tips" => bulb_icon(c, x + p(17), y + ih / 2, dpi),
-                        None if icon == "upd" => upd_icon(c, x + p(17), y + ih / 2, dpi),
-                        None if active => c.paw((x + p(16)) as f32, (y + ih / 2) as f32, p(13) as f32, self.pal.accent),
-                        None => {}
+                    if icon == "shop" {
+                        shop_icon(c, x + p(17), y + ih / 2, dpi, self.pal.accent);
+                    } else {
+                        self.toy_icon(c, icon, x + p(17), y + ih / 2);
                     }
                     let f = if active { self.fonts.bold } else { self.fonts.body };
                     let col = if active { self.pal.accent } else { self.pal.text };
@@ -790,7 +818,7 @@ impl Home {
 
     /// Поле ввода города — обычное поле Windows поверх нарисованной страницы.
     fn sync_edit(&mut self) {
-        let want = matches!(self.page, Page::Cat | Page::Alarm | Page::Switch) && !self.hwnd.is_null();
+        let want = (matches!(self.page, Page::Alarm | Page::Switch) || (self.page == Page::Cat && crate::toys::on_any_thread(crate::toys::Toy::Weather))) && !self.hwnd.is_null();
         unsafe {
             // другая страница — другая подсказка в поле: пересоздаём
             if !self.edit.is_null() && self.edit_page != Some(self.page) {
@@ -1018,7 +1046,7 @@ pub fn open(page: Option<Page>) {
     if let Some(hwnd) = existing {
         with_home(|h| {
             if let Some(p) = page {
-                h.page = p;
+                h.page = if page_open(p) { p } else { Page::Shop };
                 h.scroll = 0;
             }
             h.sync_page();
@@ -1074,7 +1102,7 @@ pub fn open(page: Option<Page>) {
         let mut home = Home {
             hwnd,
             dpi,
-            page: page.unwrap_or(Page::Meter),
+            page: page.filter(|p| page_open(*p)).unwrap_or(if page.is_some() { Page::Shop } else { Page::Meter }),
             light,
             pal: palette(light),
             fonts: Fonts::new(dpi),
@@ -1359,6 +1387,23 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn click(hit: Hit) {
     match hit {
+        Hit::CatPref(i) => {
+            crate::app::cat_pref(i);
+            with_home(|h| h.invalidate());
+        }
+        Hit::Toy(i) | Hit::ToyOff(i) => {
+            let Some(card) = crate::toys::ALL.iter().find(|c| c.toy as u8 == i) else { return };
+            let on = matches!(hit, Hit::Toy(_));
+            crate::app::set_toy(card.toy, on);
+            with_home(|h| {
+                if !page_open(h.page) {
+                    h.page = Page::Shop;
+                }
+                h.refresh_kitty();
+                h.sync_page();
+                h.invalidate();
+            });
+        }
         Hit::Nav(p) => {
             with_home(|h| {
                 h.page = p;
@@ -1838,6 +1883,7 @@ pub fn render_page(
         Page::Switch => h.switch_page(&mut c),
         Page::Tips => h.tips_page(&mut c),
         Page::Updates => h.updates_page(&mut c),
+        Page::Shop => h.shop_page(&mut c),
     };
     let full = (bottom + px(28, dpi)).max(hh);
     let mut c = Canvas::new(w, full, h.pal.bg);
@@ -1854,6 +1900,7 @@ pub fn render_page(
         Page::Switch => h.switch_page(&mut c),
         Page::Tips => h.tips_page(&mut c),
         Page::Updates => h.updates_page(&mut c),
+        Page::Shop => h.shop_page(&mut c),
     };
     h.sidebar(&mut c, full);
     c

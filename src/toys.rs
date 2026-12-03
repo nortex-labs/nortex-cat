@@ -1,0 +1,177 @@
+//! Магазин игрушек: всё, что не входит в основу котика, включается здесь.
+//!
+//! Основа (всегда есть): котик, Мурометр, Котоглаз, Блохи, Лоток, Уши,
+//! Будильник, Мяу-свитчер. Остальное — игрушки, по умолчанию выключены.
+//! В config.json — список включённых: `"toys": ["claude", "weather"]`.
+
+/// Игрушка из магазина.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Toy {
+    Claude,
+    Telegram,
+    Tips,
+    Updates,
+    InUse,
+    Weather,
+    Holidays,
+}
+
+pub struct Card {
+    pub toy: Toy,
+    pub code: &'static str,
+    pub name: &'static str,
+    pub about: &'static str,
+    /// Иконка из набора «Кошкина дома».
+    pub icon: &'static str,
+}
+
+/// Все игрушки по порядку витрины.
+pub const ALL: &[Card] = &[
+    Card {
+        toy: Toy::Claude,
+        code: "claude",
+        name: "Нейросети за работой",
+        about: "Котик показывает, что делает Claude Code: думает, пишет, ждёт тебя. Двойной клик — терминал с проектом.",
+        icon: "paw",
+    },
+    Card {
+        toy: Toy::Telegram,
+        code: "telegram",
+        name: "Telegram",
+        about: "Котик пишет в Telegram: будильник, Claude закончил, беда с ПК. Нужен свой бот, это бесплатно.",
+        icon: "tg",
+    },
+    Card {
+        toy: Toy::Tips,
+        code: "tips",
+        name: "Советы кота",
+        about: "Смотрит настройки и программы: убирает рекламу Windows, советует замены. Всё возвращается кнопкой.",
+        icon: "tips",
+    },
+    Card {
+        toy: Toy::Updates,
+        code: "updates",
+        name: "Обновления",
+        about: "Показывает устаревшие программы и обновляет их одной кнопкой.",
+        icon: "upd",
+    },
+    Card {
+        toy: Toy::InUse,
+        code: "inuse",
+        name: "Файл занят",
+        about: "Проводник не может удалить файл — котик говорит, какая программа его держит, и закрывает её.",
+        icon: "flea",
+    },
+    Card {
+        toy: Toy::Weather,
+        code: "weather",
+        name: "Погода",
+        about: "Над котиком своя погода: тучка и дождь, снег, ветер, солнце. Подскажет про зонтик и мороз.",
+        icon: "weather",
+    },
+    Card {
+        toy: Toy::Holidays,
+        code: "holidays",
+        name: "Праздники",
+        about: "Поздравит с праздниками и днём рождения, вспомнит пятницу и Новый год.",
+        icon: "gift",
+    },
+];
+
+impl Toy {
+    pub fn card(self) -> &'static Card {
+        ALL.iter().find(|c| c.toy == self).expect("каждая игрушка есть на витрине")
+    }
+    pub fn code(self) -> &'static str {
+        self.card().code
+    }
+    pub fn from_code(s: &str) -> Option<Toy> {
+        ALL.iter().find(|c| c.code == s).map(|c| c.toy)
+    }
+}
+
+/// Включённые игрушки.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Toys(Vec<Toy>);
+
+impl Toys {
+    pub fn has(&self, t: Toy) -> bool {
+        self.0.contains(&t)
+    }
+    pub fn set(&mut self, t: Toy, on: bool) {
+        self.0.retain(|x| *x != t);
+        if on {
+            self.0.push(t);
+        }
+        // порядок витрины, чтобы файл не прыгал
+        self.0.sort_by_key(|t| ALL.iter().position(|c| c.toy == *t));
+    }
+    pub fn from_value(v: &serde_json::Value) -> Toys {
+        let mut t = Toys::default();
+        for code in v.as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+            if let Some(toy) = Toy::from_code(code) {
+                t.set(toy, true);
+            }
+        }
+        t
+    }
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::from(self.0.iter().map(|t| t.code()).collect::<Vec<_>>())
+    }
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Включена ли игрушка у работающего котика. Для модулей, у которых нет
+/// под рукой настроек (Файл занят, Telegram): берётся из общего списка.
+pub fn on(t: Toy) -> bool {
+    LIVE.with(|l| l.borrow().has(t))
+}
+
+/// Котик сообщает модулям, что включено. Вызывается при запуске и после переключения.
+pub fn publish(t: &Toys) {
+    LIVE.with(|l| *l.borrow_mut() = t.clone());
+    SHARED.store(t.0.iter().fold(0u32, |m, x| m | 1 << (*x as u32)), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Что включено сейчас (как сообщил котик).
+pub fn current() -> Toys {
+    LIVE.with(|l| l.borrow().clone())
+}
+
+/// То же из любого потока.
+pub fn on_any_thread(t: Toy) -> bool {
+    SHARED.load(std::sync::atomic::Ordering::Relaxed) & (1 << (t as u32)) != 0
+}
+
+static SHARED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+thread_local! {
+    static LIVE: std::cell::RefCell<Toys> = std::cell::RefCell::new(Toys::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn off_by_default_and_roundtrip() {
+        let t = Toys::from_value(&serde_json::Value::Null);
+        assert_eq!(t.count(), 0, "после обновления всё выключено");
+        let mut t = Toys::from_value(&json!(["weather", "nope", "claude", "claude"]));
+        assert!(t.has(Toy::Claude) && t.has(Toy::Weather) && !t.has(Toy::Tips));
+        assert_eq!(t.to_value(), json!(["claude", "weather"]));
+        t.set(Toy::Claude, false);
+        t.set(Toy::Tips, true);
+        assert_eq!(Toys::from_value(&t.to_value()), t);
+    }
+
+    #[test]
+    fn shared_flags() {
+        let mut t = Toys::default();
+        t.set(Toy::InUse, true);
+        publish(&t);
+        assert!(on(Toy::InUse) && on_any_thread(Toy::InUse) && !on_any_thread(Toy::Telegram));
+    }
+}

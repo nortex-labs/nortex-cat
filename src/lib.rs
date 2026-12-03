@@ -32,6 +32,7 @@ pub mod switcher;
 pub mod taskbar;
 pub mod text;
 pub mod tips;
+pub mod toys;
 pub mod updates;
 pub mod watch;
 pub mod weather;

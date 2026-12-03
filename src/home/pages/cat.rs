@@ -47,12 +47,87 @@ impl Home {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let mut y = self.header(c, x0, "Котик", "Погода, праздники и сколько котик болтает.");
+        let mut y = self.header(c, x0, "Котик", "Звук, голос, болтливость и запуск вместе с Windows.");
         let gap = p(14);
         let pad = p(16);
         let st = self.kitty.clone().unwrap_or_default();
+        let (notify, voice, auto) = crate::app::cat_prefs().unwrap_or((true, true, false));
+        let weather_on = crate::toys::on_any_thread(crate::toys::Toy::Weather);
+        let holidays_on = crate::toys::on_any_thread(crate::toys::Toy::Holidays);
 
-        // погода
+        // звук, голос, автозапуск
+        let rows: [(&str, &str, bool, bool); 3] = [
+            ("Звук и уведомления", "облачка и звуки о важном", notify, true),
+            ("Голос котика", "мяукает вместо сигналов Windows", voice, notify),
+            ("Запускать вместе с Windows", "котик появится сам после включения ПК", auto, true),
+        ];
+        let rh = p(54);
+        let w2 = (cw - gap) / 2;
+        let h0 = pad + rows.len() as i32 * rh + p(52) + pad;
+        card(c, &self.pal, x0, y, w2, h0, self.dpi);
+        let mut ry = y + pad;
+        for (i, (name, sub, on, enabled)) in rows.iter().enumerate() {
+            let hot = *enabled && self.hit(x0, ry, w2, rh, Hit::CatPref(i as u8));
+            if hot {
+                c.round_rect(x0 + p(4), ry, w2 - p(8), rh, p(9) as f32, self.pal.hover);
+            }
+            let col = if *enabled { self.pal.text } else { self.pal.sub };
+            text(c, name, self.fonts.bold, x0 + pad, ry + p(8), col);
+            text_w(c, sub, self.fonts.small, x0 + pad, ry + p(29), w2 - 2 * pad - p(56), self.pal.sub);
+            self.switch(c, x0 + w2 - pad - p(44), ry + (rh - p(24)) / 2, *on && *enabled);
+            ry += rh;
+        }
+        self.button(c, x0 + pad, ry + p(10), w2 - 2 * pad, p(34), "Показать все анимации", false, Hit::CatPref(3));
+
+        // болтливость
+        let x1 = x0 + w2 + gap;
+        card(c, &self.pal, x1, y, w2, h0, self.dpi);
+        text(c, "Болтливость", self.fonts.head, x1 + pad, y + pad, self.pal.sub);
+        let names = [("Молчун", "только важное: диск, интернет, батарея"), ("Иногда", "реагирует, но не надоедает"), ("Болтун", "говорит чаще и сам заводит разговор")];
+        let bw3 = (w2 - 2 * pad - p(16)) / 3;
+        for (i, (n, _)) in names.iter().enumerate() {
+            self.button(c, x1 + pad + i as i32 * (bw3 + p(8)), y + p(44), bw3, p(34), n, st.chatty == i as u8, Hit::Chatty(i as u8));
+        }
+        para(c, names[st.chatty.min(2) as usize].1, self.fonts.small, x1 + pad, y + p(90), w2 - 2 * pad, self.pal.sub);
+        para(
+            c,
+            "Пока идёт игра, видео на весь экран или звонок, котик молчит.",
+            self.fonts.small,
+            x1 + pad,
+            y + h0 - pad - p(34),
+            w2 - 2 * pad,
+            self.pal.sub,
+        );
+        y += h0;
+
+        if weather_on {
+            y += gap;
+            y = self.cat_weather(c, &st, x0, y, cw);
+        }
+        if holidays_on {
+            y += gap;
+            y = self.cat_holidays(c, &st, x0, y, cw);
+        }
+        if !weather_on || !holidays_on {
+            y += gap;
+            let h = p(64);
+            card(c, &self.pal, x0, y, cw, h, self.dpi);
+            let missing = match (weather_on, holidays_on) {
+                (false, false) => "Погода и праздники",
+                (false, true) => "Погода",
+                _ => "Праздники",
+            };
+            text_w(c, &format!("{missing} — в Магазине игрушек."), self.fonts.body, x0 + pad, y + (h - p(18)) / 2, cw - 2 * pad - p(170), self.pal.sub);
+            self.button(c, x0 + cw - pad - p(160), y + (h - p(34)) / 2, p(160), p(34), "Открыть магазин", false, Hit::Nav(Page::Shop));
+            y += h;
+        }
+        y
+    }
+
+    fn cat_weather(&mut self, c: &mut Canvas, st: &crate::app::CatState, x0: i32, y: i32, cw: i32) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let pad = p(16);
         let mut h1 = p(48) + p(40);
         h1 += self.found.len() as i32 * p(42);
         if !self.note.is_empty() {
@@ -105,10 +180,15 @@ impl Home {
                 );
             }
         }
-        y += h1 + gap;
+        y + h1
+    }
 
-        // день рождения и болтливость
-        let w2 = (cw - gap) / 2;
+    fn cat_holidays(&mut self, c: &mut Canvas, st: &crate::app::CatState, x0: i32, mut y: i32, cw: i32) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let pad = p(16);
+        let gap = p(14);
+        let w2 = cw;
         let h2 = p(190);
         card(c, &self.pal, x0, y, w2, h2, self.dpi);
         let hot = self.hit(x0, y, w2, p(56), Hit::BdayOn);
@@ -135,27 +215,8 @@ impl Home {
             para(c, &line, self.fonts.small, x0 + pad, y + h2 - pad - p(34), w2 - 2 * pad, self.pal.sub);
         }
 
-        let x1 = x0 + w2 + gap;
-        card(c, &self.pal, x1, y, w2, h2, self.dpi);
-        text(c, "Болтливость", self.fonts.head, x1 + pad, y + pad, self.pal.sub);
-        let names = [("Молчун", "только важное: диск, интернет, батарея"), ("Иногда", "реагирует, но не надоедает"), ("Болтун", "говорит чаще и сам заводит разговор")];
-        let bw3 = (w2 - 2 * pad - p(16)) / 3;
-        for (i, (n, _)) in names.iter().enumerate() {
-            self.button(c, x1 + pad + i as i32 * (bw3 + p(8)), y + p(44), bw3, p(34), n, st.chatty == i as u8, Hit::Chatty(i as u8));
-        }
-        para(c, names[st.chatty.min(2) as usize].1, self.fonts.small, x1 + pad, y + p(90), w2 - 2 * pad, self.pal.sub);
-        para(
-            c,
-            "Пока идёт игра, видео на весь экран или звонок, котик молчит.",
-            self.fonts.small,
-            x1 + pad,
-            y + h2 - pad - p(34),
-            w2 - 2 * pad,
-            self.pal.sub,
-        );
         y += h2 + gap;
 
-        // праздники
         let h3 = p(96);
         card(c, &self.pal, x0, y, cw, h3, self.dpi);
         text(c, "Праздники", self.fonts.head, x0 + pad, y + pad, self.pal.sub);

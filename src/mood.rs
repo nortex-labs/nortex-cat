@@ -269,6 +269,8 @@ pub struct Mood {
     /// Твой день рождения (день, месяц) и когда котик поселился у тебя (ГГГГММДД).
     pub birthday: Option<(u8, u8)>,
     pub cat_born: u32,
+    /// Игрушка «Праздники»: пятница, праздники, дни рождения.
+    pub holidays: bool,
     /// Когда день рождения поменяли в окне: пока листаешь даты, котик не поздравляет.
     birthday_set: Option<Instant>,
     /// Про каких «блох» котик уже сказал.
@@ -316,6 +318,7 @@ impl Mood {
             dnd: false,
             birthday: None,
             cat_born: 0,
+            holidays: false,
             birthday_set: None,
             fleas_seen: HashSet::new(),
         }
@@ -642,13 +645,13 @@ impl Mood {
                 return Some(a);
             }
         }
-        if c.weekday == 5 && c.hour >= 17 {
+        if self.holidays && c.weekday == 5 && c.hour >= 17 {
             if let Some(a) = once(self, "friday") {
                 return Some(a);
             }
         }
         // дни рождения и праздники — раз в день, когда ты за компьютером
-        if self.warm(now) {
+        if self.holidays && self.warm(now) {
             let settled = self.birthday_set.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(15));
             for (key, line2) in self.today(c) {
                 if key == "birthday" && !settled {
@@ -663,7 +666,7 @@ impl Mood {
             }
         }
         let holidays = (c.month == 12 && c.day >= 20) || (c.month == 1 && c.day <= 7);
-        if holidays && self.warm(now) {
+        if holidays && self.holidays && self.warm(now) {
             return self.fire("newyear", String::new(), now);
         }
         if self.chatty >= 2 && self.warm(now) && !self.dnd {
@@ -1026,7 +1029,9 @@ mod tests {
 
     fn warm_mood() -> (Mood, Instant) {
         let t0 = Instant::now();
-        (Mood::new(1, t0), t0 + WARMUP)
+        let mut m = Mood::new(1, t0);
+        m.holidays = true;
+        (m, t0 + WARMUP)
     }
 
     #[test]

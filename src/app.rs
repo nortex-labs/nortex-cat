@@ -12,6 +12,7 @@ use crate::hook::{self, COPYDATA_MAGIC, WIDGET_CLASS};
 use crate::scene::{self, art_size, px, Face};
 use crate::sprites::Sprites;
 use crate::state::{fmt_secs, Display, Notice, State};
+use crate::toys::Toy;
 use crate::text::{Fonts, TextCache};
 use crate::win::{
     ensure_surface, Surface, autostart_enabled, focus_window, light_taskbar, pick_folder, play_sound, set_autostart, short_path, spawn, trim_memory, wide,
@@ -83,6 +84,7 @@ const IDM_HOME: usize = 7;
 const IDM_EYE: usize = 8;
 const IDM_CHATTY: usize = 9;
 const IDM_CAT_VOICE: usize = 12;
+const IDM_SHOP: usize = 13;
 // меню терминалов (двойной клик)
 const IDM_TERM_HOME: usize = 20;
 const IDM_TERM_ADD: usize = 21;
@@ -729,6 +731,9 @@ impl App {
 
     /// Claude закончил или ждёт тебя — в Telegram, с последним ответом и кнопкой «Ответить».
     fn tg_claude(&self, n: &Notice) {
+        if !self.cfg.toys.has(Toy::Telegram) {
+            return;
+        }
         let (want, mut from) = match n {
             Notice::Done { from, .. } => (self.cfg.tg_done, from.clone()),
             Notice::Need { from, .. } => (self.cfg.tg_need, from.clone()),
@@ -807,6 +812,9 @@ impl App {
     }
 
     fn tg_tick(&mut self) {
+        if !self.cfg.toys.has(Toy::Telegram) {
+            return;
+        }
         self.tg_pc();
         let ringing = crate::ring::status().filter(|s| s.0 != 0);
         if let Some((id, ..)) = self.tg_ring {
@@ -937,6 +945,10 @@ impl App {
             let s: Vec<f32> = b.get(44..).unwrap_or(&[]).chunks(2).filter(|c| c.len() == 2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
             self.voice_recognize(s);
         } else {
+            // без игрушки «Нейросети за работой» котик на Claude не смотрит
+            if !self.cfg.toys.has(Toy::Claude) {
+                return;
+            }
             let ev = Ev::from_json(&v);
             if let Some(n) = self.state.apply(&ev, now) {
                 self.notify(n);
@@ -1218,30 +1230,32 @@ unsafe fn show_menu(hwnd: HWND) {
     let Some(notify) = with_app(|a| a.cfg.notify) else {
         return;
     };
-    let auto = autostart_enabled();
     let (place, dpi) = menu_place();
-    let (eye_on, eye_key, chatty, cat_voice) =
-        with_app(|a| (a.cfg.overlay.on, a.cfg.overlay.hotkey.clone(), a.cfg.chatty, a.cfg.cat_voice)).unwrap_or_default();
-    let chatty_name = ["молчун", "иногда", "болтун"][chatty.min(2) as usize];
-    let items = vec![
-        menu::Item::new(IDM_HOME, "Кошкин дом").hint("Мурометр, Блохи, Уши"),
+    let (eye_on, eye_key, claude, toys) =
+        with_app(|a| (a.cfg.overlay.on, a.cfg.overlay.hotkey.clone(), a.cfg.toys.has(Toy::Claude), a.cfg.toys.count())).unwrap_or_default();
+    let shop_hint = if toys == 0 { String::new() } else { format!("включено {toys}") };
+    let mut items = vec![
+        menu::Item::new(IDM_HOME, "Кошкин дом"),
         menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key),
-        menu::Item::new(IDM_OPEN, "Открыть терминал…").hint("2× клик"),
+        menu::Item::new(IDM_SHOP, "Магазин игрушек").hint(&shop_hint),
+    ];
+    if claude {
+        items.push(menu::Item::new(IDM_OPEN, "Открыть терминал…").hint("2× клик"));
+    }
+    items.extend([
         menu::Item::sep(),
-        menu::Item::new(IDM_NOTIFY, "Звук и уведомления").checked(notify),
-        menu::Item::new(IDM_CAT_VOICE, "Голос котика").checked(cat_voice).hint("мяу вместо сигналов").enabled(notify),
-        menu::Item::new(IDM_CHATTY, "Болтливость").hint(chatty_name),
-        menu::Item::new(IDM_AUTOSTART, "Запускать вместе с Windows").checked(auto),
-        menu::Item::new(IDM_DEMO, "Показать все анимации"),
+        menu::Item::new(IDM_NOTIFY, "Без звука").checked(!notify),
         menu::Item::new(IDM_RESET, "Вернуть на место"),
         menu::Item::sep(),
         menu::Item::new(IDM_EXIT, "Выход"),
-    ];
+    ]);
     let Some(cmd) = menu::show(items, place, dpi) else { return };
     if cmd == IDM_EXIT {
         DestroyWindow(hwnd);
     } else if cmd == IDM_OPEN {
         show_terminals();
+    } else if cmd == IDM_SHOP {
+        home::open(Some(home::Page::Shop));
     } else if cmd == IDM_HOME {
         home::open(None);
     } else if cmd == IDM_EYE {
@@ -1423,7 +1437,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_DBL => {
                     KillTimer(hwnd, T_DBL);
                     if with_app(|a| std::mem::take(&mut a.menu_pending)).unwrap_or(false) {
-                        show_terminals();
+                        if crate::toys::on(Toy::Claude) {
+                            show_terminals();
+                        } else {
+                            home::open(None);
+                        }
                     }
                     None
                 }
@@ -1494,6 +1512,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 7 => Some(home::Page::Switch),
                 8 => Some(home::Page::Tips),
                 9 => Some(home::Page::Updates),
+                10 => Some(home::Page::Shop),
                 _ => None,
             });
             return 0;
@@ -1545,7 +1564,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_INUSE => {
             let f = Box::from_raw(lp as *mut crate::inuse::Found);
-            file_in_use(*f);
+            if crate::toys::on(Toy::InUse) {
+                file_in_use(*f);
+            }
             return 0;
         }
         WM_APP_TG => {
@@ -1631,8 +1652,9 @@ fn sensors_tick() {
         }
         // погода: спрашиваем раз в полчаса в фоне, смотрим на неё раз в 5 секунд
         if slow {
-            a.weather.tick(a.cfg.city.as_ref(), online);
-            if let (Some(w), Some(c)) = (a.weather.latest(), a.cfg.city.as_ref()) {
+            let city = a.cfg.city.as_ref().filter(|_| a.cfg.toys.has(Toy::Weather));
+            a.weather.tick(city, online);
+            if let (Some(w), Some(c)) = (a.weather.latest(), city) {
                 alerts.push(a.mood.on_weather(&w, &c.name, clock, idle, now));
             }
             // «блохи»: фоновый осмотр раз в минуту
@@ -2165,8 +2187,37 @@ pub(crate) fn change_cat(f: impl FnOnce(&mut Config)) {
         a.cfg.save();
         a.mood.chatty = a.cfg.chatty;
         a.mood.set_birthday(a.cfg.birthday, Instant::now());
-        a.weather.tick(a.cfg.city.as_ref(), true);
+        a.weather.tick(a.cfg.city.as_ref().filter(|_| a.cfg.toys.has(Toy::Weather)), true);
     });
+}
+
+/// Включает или выключает игрушку из магазина.
+pub(crate) fn set_toy(t: Toy, on: bool) {
+    with_app(|a| {
+        a.cfg.toys.set(t, on);
+        a.cfg.save();
+        crate::toys::publish(&a.cfg.toys);
+        match t {
+            Toy::Telegram => crate::telegram::connect(if on { &a.cfg.tg_token } else { "" }, a.cfg.tg_chat),
+            Toy::Holidays => a.mood.holidays = on,
+            Toy::Weather => a.weather.tick(a.cfg.city.as_ref().filter(|_| on), true),
+            Toy::Claude if !on => a.state = State::new(),
+            _ => {}
+        }
+        crate::mood::note(&format!("магазин: {} {}", t.code(), if on { "включена" } else { "выключена" }));
+        a.render(Instant::now());
+    });
+}
+
+/// Настройки страницы «Котик»: звук, голос, болтливость, автозапуск.
+pub(crate) fn cat_prefs() -> Option<(bool, bool, bool)> {
+    with_app(|a| (a.cfg.notify, a.cfg.cat_voice, autostart_enabled()))
+}
+
+/// Пункт настроек котика: 0 — звук, 1 — голос, 2 — автозапуск, 3 — показать анимации.
+pub(crate) fn cat_pref(i: u8) {
+    let cmd = [IDM_NOTIFY, IDM_CAT_VOICE, IDM_AUTOSTART, IDM_DEMO][i.min(3) as usize];
+    with_app(|a| a.menu_command(cmd));
 }
 
 /// Настройки Котоглаза и удалось ли занять его горячую клавишу.
@@ -2219,6 +2270,7 @@ fn page_code(p: &str) -> usize {
         "switch" => 7,
         "tips" => 8,
         "updates" => 9,
+        "shop" => 10,
         _ => 0,
     }
 }
@@ -2341,7 +2393,12 @@ pub fn run_with(demo: bool, open_home: bool) {
         SetTimer(hwnd, T_SENSORS, 1000, None);
         crate::fleas::start();
         crate::litter::start();
-        with_app(|a| crate::telegram::start(hwnd as usize, WM_APP_TG, &a.cfg.tg_token, a.cfg.tg_chat));
+        with_app(|a| {
+            crate::toys::publish(&a.cfg.toys);
+            a.mood.holidays = a.cfg.toys.has(Toy::Holidays);
+            let token = if a.cfg.toys.has(Toy::Telegram) { a.cfg.tg_token.clone() } else { String::new() };
+            crate::telegram::start(hwnd as usize, WM_APP_TG, &token, a.cfg.tg_chat);
+        });
         with_app(|a| a.sync_switcher());
         crate::switcher::start(hwnd as usize, WM_APP_SWITCH);
         crate::inuse::start(hwnd as usize, WM_APP_INUSE);

@@ -74,6 +74,8 @@ pub struct Config {
     pub sw_hotkey: String,
     /// Котик мяукает сам (Claude закончил, ждёт, ошибка, важное о ПК) вместо сигналов Windows.
     pub cat_voice: bool,
+    /// Включённые игрушки из магазина. Нет в файле (старая версия) — всё выключено.
+    pub toys: crate::toys::Toys,
 }
 
 /// Город из поиска Open-Meteo.
@@ -320,6 +322,7 @@ impl Config {
                 .and_then(crate::keys::Combo::parse)
                 .map_or_else(|| DEFAULT_SWITCH_KEY.to_string(), |c| c.code()),
             cat_voice: v["cat_voice"].as_bool().unwrap_or(true),
+            toys: crate::toys::Toys::from_value(&v["toys"]),
         }
     }
 
@@ -368,6 +371,7 @@ impl Config {
             "sw_skip": self.sw_skip,
             "sw_hotkey": self.sw_hotkey,
             "cat_voice": self.cat_voice,
+            "toys": self.toys.to_value(),
         })
     }
 

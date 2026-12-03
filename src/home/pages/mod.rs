@@ -11,3 +11,4 @@ mod tips;
 mod updates;
 mod cat;
 mod eye;
+mod shop;

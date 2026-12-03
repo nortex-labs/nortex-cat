@@ -46,6 +46,7 @@ fn main() {
         temp: Some(56.0),
         battery: Some(Battery { percent: 78, on_ac: false, charging: false, rate_w: Some(-23.4), health: Some(91.0), secs_left: Some(2 * 3600 + 15 * 60) }),
         uptime: 3 * 86400 + 5 * 3600,
+        fps: Default::default(),
     };
     let mut hist = History::default();
     for i in 0..HISTORY {
@@ -120,7 +121,13 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
-    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Tips, "tips"), (Page::Updates, "updates")];
+    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Tips, "tips"), (Page::Updates, "updates"), (Page::Shop, "shop")];
+    // витрина: часть игрушек включена
+    let mut toys = claudecat::toys::Toys::default();
+    for t in [claudecat::toys::Toy::Claude, claudecat::toys::Toy::Weather, claudecat::toys::Toy::Holidays] {
+        toys.set(t, true);
+    }
+    claudecat::toys::publish(&toys);
     for (page, name) in pages.into_iter().filter(|(_, n)| only.is_empty() || *n == only) {
         for (light, theme) in [(false, "dark"), (true, "light")] {
             let c = render_page(page, &snap, &hist, &eye, &ears, &kitty, fleas.as_ref(), Some(&litter), light, 120);
