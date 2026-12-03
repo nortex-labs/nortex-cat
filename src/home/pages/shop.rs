@@ -54,6 +54,7 @@ impl Home {
             None if icon == "gift" => gift_icon(c, cx, cy, dpi),
             None if icon == "ai" => ai_icon(c, cx, cy, dpi),
             None if icon == "keyboard" => keyboard_icon(c, cx, cy, dpi),
+            None if icon == "picker" => picker_icon(c, cx, cy, dpi),
             None => c.paw(cx as f32, cy as f32, p(13) as f32, self.pal.accent),
         }
     }
@@ -70,6 +71,21 @@ fn keyboard_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
         }
     }
     c.ellipse(x + p(17.5), y - p(3.0), p(2.0), p(2.0), 0xFF38_D86A);
+}
+
+/// Значок «Пипетка»: наклонная пипетка с цветной каплей.
+fn picker_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32, cy as f32);
+    // стеклянная трубка от правого верхнего угла к левому нижнему
+    let (ax, ay, bx, by) = (x + p(6.0), y - p(6.0), x - p(5.0), y + p(5.0));
+    let w = p(2.6);
+    c.poly(&[(ax - w, ay - w * 0.2), (ax + w * 0.2, ay + w), (bx + w * 0.4, by + w * 0.6), (bx - w * 0.6, by - w * 0.4)], 0xFFC9_D6E4);
+    c.poly(&[(bx + w * 0.4, by + w * 0.6), (bx - w * 0.6, by - w * 0.4), (bx - p(3.2), by + p(3.2))], 0xFF8F_9CAD);
+    // резиновая груша
+    c.ellipse(ax + p(2.2), ay - p(2.2), p(4.0), p(4.0), 0xFF4B_515B);
+    // капля цвета
+    c.ellipse(bx - p(4.0), by + p(5.5), p(2.6), p(2.6), 0xFFFF_6FA8);
 }
 
 /// Значок «Погода»: солнце за тучкой.

@@ -55,6 +55,10 @@ const HOTKEY_EYE: i32 = 1;
 const HOTKEY_VOICE: i32 = 2;
 /// Проба: свободно ли сочетание (сразу отпускаем).
 const HOTKEY_PROBE: i32 = 3;
+/// Пипетка: Ctrl+Alt+C, пока игрушка включена.
+const HOTKEY_PICK: i32 = 4;
+/// Пипетка ответила: wParam — `pick::PICKED | цвет` или 0.
+const WM_APP_PICK: u32 = WM_APP + 10;
 const T_VOICE: usize = 5;
 const WM_APP_VOICE: u32 = WM_APP + 4;
 /// Пришло из Telegram (в коробке `telegram::Incoming`).
@@ -359,6 +363,8 @@ struct App {
     /// Какая горячая клавиша Котоглаза занята нами (пусто — никакая).
     hotkey: String,
     hotkey_ok: bool,
+    /// Ctrl+Alt+C занят пипеткой.
+    pick_key: bool,
     /// Голос: запись, что сейчас происходит, удалось ли занять Ctrl+Alt+Пробел.
     rec: Option<crate::voice::Recorder>,
     voice: VoicePhase,
@@ -405,6 +411,33 @@ impl App {
             });
         }
         self.hotkey = want;
+    }
+
+    /// Ctrl+Alt+C занят, только пока пипетка включена. Занят другой
+    /// программой — пробуем снова на следующем кадре.
+    fn sync_pick_key(&mut self) {
+        let want = self.cfg.toys.has(Toy::Picker);
+        if want == self.pick_key {
+            return;
+        }
+        unsafe {
+            if want {
+                self.pick_key = RegisterHotKey(self.hwnd, HOTKEY_PICK, (crate::keys::CTRL | crate::keys::ALT) as HOT_KEY_MODIFIERS | MOD_NOREPEAT, b'C' as u32) != 0;
+            } else {
+                UnregisterHotKey(self.hwnd, HOTKEY_PICK);
+                self.pick_key = false;
+            }
+        }
+    }
+
+    /// Пипетка взяла цвет: код в буфер обмена, котик говорит цвет.
+    fn picked(&mut self, rgb: u32) {
+        let hex = crate::pick::hex(rgb);
+        crate::switcher::clipboard_set(&hex);
+        crate::mood::note(&format!("пипетка: {hex}"));
+        self.bubble_claude = false;
+        self.show_bubble(&format!("Цвет {hex}"), &format!("Скопировал · RGB {}", crate::pick::rgb_text(rgb)), Face::Happy, 6);
+        self.render(Instant::now());
     }
 
     /// Ctrl+Alt+Пробел занят, только пока голос включён и модель скачана.
@@ -589,6 +622,7 @@ impl App {
         self.state.check_interrupts(now);
         self.state.update_tokens(now);
         self.try_hotkey();
+        self.sync_pick_key();
         if show && now.duration_since(self.last_top) >= Duration::from_secs(2) {
             self.raise();
         }
@@ -1636,6 +1670,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| a.voice_done(*r));
             return 0;
         }
+        WM_HOTKEY if wp as i32 == HOTKEY_PICK => {
+            if crate::toys::on(Toy::Picker) {
+                crate::pick::start(hwnd, WM_APP_PICK);
+            }
+            return 0;
+        }
+        WM_APP_PICK => {
+            if wp & crate::pick::PICKED != 0 {
+                with_app(|a| a.picked((wp & 0xFF_FFFF) as u32));
+            }
+            return 0;
+        }
         WM_HOTKEY if wp as i32 == HOTKEY_EYE => {
             change_overlay(|o| o.on = !o.on);
             return 0;
@@ -2434,6 +2480,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             weather: crate::weather::Service::default(),
             hotkey: String::new(),
             hotkey_ok: false,
+            pick_key: false,
             rec: None,
             voice: VoicePhase::Idle,
             voice_key: None,

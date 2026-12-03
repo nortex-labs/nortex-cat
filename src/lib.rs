@@ -25,6 +25,7 @@ pub mod meow;
 pub mod mood;
 pub mod net;
 pub mod overlay;
+pub mod pick;
 pub mod ring;
 pub mod scene;
 pub mod sensors;
