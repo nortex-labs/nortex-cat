@@ -29,6 +29,7 @@ pub mod ocr;
 pub mod overlay;
 pub mod pick;
 pub mod ring;
+pub mod sched;
 pub mod scene;
 pub mod sensors;
 pub mod sprites;

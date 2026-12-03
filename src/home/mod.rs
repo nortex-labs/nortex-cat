@@ -163,6 +163,8 @@ enum Hit {
     /// Блохи: вкладка прожорливых (процессор, память, видеокарта, диск, сеть) и «Все программы».
     FleaTab(u8),
     FleaAll,
+    /// Задание Планировщика: включить или выключить.
+    TaskToggle(u16),
     VoiceOn,
     VoiceRetry,
     VoiceDelete,
@@ -537,6 +539,9 @@ struct Home {
     /// Блохи: какая вкладка прожорливых, открыт ли полный список.
     flea_tab: u8,
     flea_all: bool,
+    /// Задания и службы как нарисованы; что ответил Планировщик.
+    auto_rows: Vec<fleas::Auto>,
+    auto_note: String,
     /// Голос: включён, удалось ли занять клавишу, что с моделью.
     voice_on: bool,
     voice_key: Option<bool>,
@@ -586,7 +591,7 @@ pub fn update(snap: &Snapshot, hist: &History) {
             h.refresh_kitty();
         }
         // пока мышь над списком, строки не переставляем — чтобы не нажать не туда
-        if h.page == Page::Fleas && !matches!(h.hover, Some(Hit::Inspect(_) | Hit::StartToggle(_) | Hit::StartDel(_) | Hit::StartBack(_) | Hit::FleaTab(_) | Hit::FleaAll)) {
+        if h.page == Page::Fleas && !matches!(h.hover, Some(Hit::Inspect(_) | Hit::StartToggle(_) | Hit::StartDel(_) | Hit::StartBack(_) | Hit::FleaTab(_) | Hit::FleaAll | Hit::TaskToggle(_))) {
             h.fleas = fleas::latest();
         }
         if h.page == Page::Litter {
@@ -1182,6 +1187,8 @@ pub fn open(page: Option<Page>) {
             removed: Vec::new(),
             flea_tab: 0,
             flea_all: false,
+            auto_rows: Vec::new(),
+            auto_note: String::new(),
             voice_on: false,
             voice_key: None,
             voice_model: crate::voice::Model::Missing,
@@ -1697,6 +1704,25 @@ fn click(hit: Hit) {
                 h.invalidate();
             });
         }
+        Hit::TaskToggle(i) => {
+            with_home(|h| {
+                let Some(t) = h.auto_rows.get(i as usize).cloned() else { return };
+                match crate::sched::set_enabled(&t.id, !t.on) {
+                    Ok(()) => {
+                        h.auto_note.clear();
+                        if let Some(r) = h.fleas.as_mut() {
+                            for x in r.autos.iter_mut().filter(|x| x.task && x.id == t.id) {
+                                x.on = !t.on;
+                            }
+                        }
+                        fleas::startup_changed();
+                        crate::mood::note(&format!("задание: «{}» {}", t.name, if t.on { "выключил" } else { "включил" }));
+                    }
+                    Err(e) => h.auto_note = e,
+                }
+                h.invalidate();
+            });
+        }
         Hit::FleaAll => {
             with_home(|h| {
                 h.flea_all = !h.flea_all;
@@ -1934,6 +1960,8 @@ pub fn render_page(
         removed: Vec::new(),
         flea_tab: 0,
         flea_all: false,
+        auto_rows: Vec::new(),
+        auto_note: String::new(),
         voice_on: true,
         voice_key: Some(true),
         voice_model: crate::voice::Model::Downloading { done: 61 << 20, total: 147 << 20 },

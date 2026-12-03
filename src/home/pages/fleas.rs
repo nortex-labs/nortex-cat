@@ -232,6 +232,73 @@ impl Home {
         h
     }
 
+    /// Задания Планировщика и службы: что ещё запускается само.
+    fn autos_card(&mut self, c: &mut Canvas, r: &fleas::Report, x0: i32, y: i32, cw: i32) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let pad = p(16);
+        self.auto_rows = r.autos.clone();
+        let n = r.autos.len() as i32;
+        let note_h = if self.auto_note.is_empty() { 0 } else { p(40) };
+        let h = p(44) + n.max(1) * p(50) + note_h + p(54);
+        card(c, &self.pal, x0, y, cw, h, self.dpi);
+        text(c, "Задания и службы", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        text_r(c, "запускаются сами: по расписанию или вместе с Windows", self.fonts.small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
+        if n == 0 {
+            text(c, "Ничего чужого — только Windows", self.fonts.body, x0 + pad, y + p(50), self.pal.sub);
+        }
+        let ctl = p(70);
+        for (i, a) in r.autos.iter().enumerate() {
+            let ry = y + p(42) + i as i32 * p(50);
+            let mut parts: Vec<String> = Vec::new();
+            parts.push(if a.task { "задание".into() } else { "служба".into() });
+            if a.running {
+                parts.push("работает сейчас".into());
+            } else if a.task && !a.on {
+                parts.push("выключено".into());
+            }
+            if !a.when.is_empty() {
+                parts.push(a.when.clone());
+            }
+            let mut col = self.pal.sub;
+            if !a.reasons.is_empty() {
+                parts.insert(0, a.reasons.join("; "));
+                if a.suspicious {
+                    col = self.pal.warn;
+                }
+            } else if let fleas::Sign::Signed(pb) = &a.sign {
+                parts.push(pb.clone());
+            }
+            let sub = parts.join(" · ");
+            let row_w = if a.task { cw - p(12) - ctl } else { cw - p(12) };
+            if a.exists {
+                self.prog_row(c, x0 + p(6), ry, row_w, &a.path, &a.name, &sub, col, "", Vec::new());
+            } else {
+                text_w(c, &a.name, self.fonts.bold, x0 + p(48), ry + p(4), row_w - p(60), self.pal.sub);
+                text_w(c, &sub, self.fonts.small, x0 + p(48), ry + p(24), row_w - p(60), self.pal.sub);
+            }
+            if a.running {
+                c.ellipse((x0 + p(36)) as f32, (ry + p(34)) as f32, p(5) as f32, p(5) as f32, self.pal.card);
+                c.ellipse((x0 + p(36)) as f32, (ry + p(34)) as f32, p(4) as f32, p(4) as f32, 0xFF3FB950);
+            }
+            if a.task {
+                let sx = x0 + cw - pad - p(44);
+                let hot = self.hit(sx - p(4), ry + p(8), p(52), p(32), Hit::TaskToggle(i as u16));
+                if hot {
+                    c.round_rect(sx - p(4), ry + p(8), p(52), p(32), p(16) as f32, self.pal.hover);
+                }
+                self.switch(c, sx, ry + p(12), a.on);
+            }
+        }
+        let by = y + p(42) + n.max(1) * p(50);
+        if !self.auto_note.is_empty() {
+            text_w(c, &self.auto_note.clone(), self.fonts.small, x0 + pad, by + p(10), cw - 2 * pad, self.pal.warn);
+        }
+        self.button(c, x0 + pad, y + h - p(46), p(210), p(32), "Планировщик заданий", false, Hit::Settings("taskschd.msc"));
+        self.button(c, x0 + pad + p(220), y + h - p(46), p(110), p(32), "Службы", false, Hit::Settings("services.msc"));
+        h
+    }
+
     pub(in crate::home) fn flea_page(&mut self, c: &mut Canvas) -> i32 {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
@@ -251,7 +318,8 @@ impl Home {
         // подозрительные
         let sus: Vec<&fleas::Prog> = r.progs.iter().filter(|p| p.suspicious).collect();
         let sus_start: Vec<&fleas::Startup> = r.startup.iter().filter(|s| s.suspicious).collect();
-        let n = (sus.len() + sus_start.len()) as i32;
+        let sus_auto: Vec<&fleas::Auto> = r.autos.iter().filter(|s| s.suspicious).collect();
+        let n = (sus.len() + sus_start.len() + sus_auto.len()) as i32;
         let hs = p(44) + n.max(1) * p(50) + if n == 0 { p(18) } else { p(6) };
         card(c, &self.pal, x0, y, cw, hs, self.dpi);
         text(c, "Подозрительные", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
@@ -270,6 +338,11 @@ impl Home {
         }
         for s in sus_start {
             let why = format!("автозагрузка: {}", s.reasons.join("; "));
+            self.prog_row(c, x0 + p(6), ry, cw - p(12), &s.path, &s.name, &why, self.pal.warn, "Проверить", Vec::new());
+            ry += p(50);
+        }
+        for s in sus_auto {
+            let why = format!("{}: {}", if s.task { "задание" } else { "служба" }, s.reasons.join("; "));
             self.prog_row(c, x0 + p(6), ry, cw - p(12), &s.path, &s.name, &why, self.pal.warn, "Проверить", Vec::new());
             ry += p(50);
         }
@@ -361,7 +434,8 @@ impl Home {
             text_w(c, &self.start_note.clone(), self.fonts.small, x0 + pad, by + p(10), cw - 2 * pad, self.pal.warn);
         }
         self.button(c, x0 + pad, y + ha - p(46), p(270), p(32), "Автозагрузка в настройках Windows", false, Hit::Settings("ms-settings:startupapps"));
-        y += ha + p(10);
+        y += ha + p(14);
+        y += self.autos_card(c, &r, x0, y, cw) + p(10);
         y + para(
             c,
             "Нажми на программу, чтобы проверить её: подпись и издатель, Защитник Windows на этом компьютере и VirusTotal в браузере. Котик пишет «подозрительный», а не «вирус», и ничего не удаляет и не закрывает сам.",

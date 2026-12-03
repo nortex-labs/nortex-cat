@@ -85,10 +85,32 @@ pub struct Startup {
     pub loc: crate::autorun::Loc,
 }
 
+/// Задание Планировщика или служба: тоже запускаются сами.
+#[derive(Clone, Debug)]
+pub struct Auto {
+    /// Задание (иначе служба).
+    pub task: bool,
+    /// Путь задания или имя службы.
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub command: String,
+    /// Когда срабатывает задание.
+    pub when: String,
+    pub on: bool,
+    pub running: bool,
+    pub exists: bool,
+    pub sign: Sign,
+    pub reasons: Vec<String>,
+    pub suspicious: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     pub progs: Vec<Prog>,
     pub startup: Vec<Startup>,
+    /// Задания и службы не от Windows.
+    pub autos: Vec<Auto>,
     /// Сколько процессов посмотрели и сколько Windows не показала.
     pub seen: usize,
     pub hidden: usize,
@@ -174,6 +196,7 @@ struct Scanner {
     gpu: Option<crate::sensors::Pdh>,
     startup: Vec<Startup>,
     startup_at: Option<Instant>,
+    autos: Vec<Auto>,
 }
 
 impl Scanner {
@@ -301,9 +324,48 @@ impl Scanner {
                     s
                 })
                 .collect();
+            self.autos = self.scan_autos();
             self.startup_at = Some(Instant::now());
         }
-        Report { progs, startup: self.startup.clone(), seen, hidden }
+        Report { progs, startup: self.startup.clone(), autos: self.autos.clone(), seen, hidden }
+    }
+
+    /// Задания Планировщика (не из папки Windows) и службы с автозапуском не от Microsoft.
+    fn scan_autos(&mut self) -> Vec<Auto> {
+        let mut out = Vec::new();
+        for t in crate::sched::tasks() {
+            let path = resolve(&t.exe);
+            out.push(self.auto(true, t.id, t.name, path, t.command, t.when, t.on, t.running));
+        }
+        for s in crate::sched::services() {
+            let path = resolve(&s.exe);
+            let a = self.auto(false, s.id, s.name, path, s.command, String::new(), true, s.running);
+            // службы самой Windows и Microsoft — не про блох
+            if matches!(&a.sign, Sign::Signed(p) if p.contains("Microsoft")) {
+                continue;
+            }
+            out.push(a);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn auto(&mut self, task: bool, id: String, name: String, path: String, command: String, when: String, on: bool, running: bool) -> Auto {
+        let exists = !path.is_empty() && std::path::Path::new(&path).is_file();
+        let mut a = Auto { task, id, name, path, command, when, on, running, exists, sign: Sign::Unknown, reasons: Vec::new(), suspicious: false };
+        if exists {
+            a.sign = self.sign(&a.path);
+            let (mut r, mut sus) = judge(&a.path, &a.sign);
+            if let Some(why) = script_launcher(&a.command) {
+                r.push(why);
+                sus = true;
+            }
+            a.reasons = r;
+            a.suspicious = sus && a.on;
+        } else if !a.path.is_empty() {
+            a.reasons = vec!["файла уже нет".into()];
+        }
+        a
     }
 }
 
@@ -409,6 +471,15 @@ fn processes() -> Vec<(u32, String)> {
         CloseHandle(snap);
     }
     out
+}
+
+/// `conhost.exe` без папки — из System32.
+fn resolve(exe: &str) -> String {
+    if exe.is_empty() || exe.contains('\\') {
+        return exe.to_string();
+    }
+    let sys = expand(r"%SystemRoot%\System32\");
+    format!("{sys}{exe}")
 }
 
 /// Сам котик: `claudecat.exe` или его прежний файл после обновления
