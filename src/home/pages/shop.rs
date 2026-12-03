@@ -55,6 +55,7 @@ impl Home {
             None if icon == "ai" => ai_icon(c, cx, cy, dpi),
             None if icon == "keyboard" => keyboard_icon(c, cx, cy, dpi),
             None if icon == "picker" => picker_icon(c, cx, cy, dpi),
+            None if icon == "ocr" => ocr_icon(c, cx, cy, dpi),
             None => c.paw(cx as f32, cy as f32, p(13) as f32, self.pal.accent),
         }
     }
@@ -71,6 +72,23 @@ fn keyboard_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
         }
     }
     c.ellipse(x + p(17.5), y - p(3.0), p(2.0), p(2.0), 0xFF38_D86A);
+}
+
+/// Значок «Текст с экрана»: уголки рамки и строчки текста.
+fn ocr_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| (v * dpi as f32 / 96.0) as i32;
+    let (x, y) = (cx - p(10.0), cy - p(9.0));
+    let (s, t, l) = (p(20.0), p(2.0).max(1), p(6.0));
+    let o = 0xFFFF_B347;
+    for (ax, ay) in [(x, y), (x + s - l, y), (x, y + s - t), (x + s - l, y + s - t)] {
+        c.fill_rect(ax, ay, l, t, o);
+    }
+    for (ax, ay) in [(x, y), (x + s - t, y), (x, y + s - l), (x + s - t, y + s - l)] {
+        c.fill_rect(ax, ay, t, l, o);
+    }
+    for (i, w) in [12.0, 9.0, 11.0].iter().enumerate() {
+        c.round_rect(x + p(4.0), y + p(5.0) + p(4.0 * i as f32), p(*w), p(2.0).max(1), 1.0, 0xFFC9_CED6);
+    }
 }
 
 /// Значок «Пипетка»: наклонная пипетка с цветной каплей.

@@ -17,6 +17,8 @@ path = "src/main.rs"
 serde_json = { version = "1", features = ["preserve_order"] }
 png = "0.18"
 whisper-rs = "0.16"
+# только встроенное распознавание текста Windows (Windows.Media.Ocr)
+windows = { version = "0.62", default-features = false, features = ["Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Security_Cryptography", "Storage_Streams"] }
 
 [dependencies.windows-sys]
 version = "0.61"

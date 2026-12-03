@@ -57,7 +57,10 @@ const HOTKEY_VOICE: i32 = 2;
 const HOTKEY_PROBE: i32 = 3;
 /// Пипетка: Ctrl+Alt+C, пока игрушка включена.
 const HOTKEY_PICK: i32 = 4;
-/// Пипетка ответила: wParam — `pick::PICKED | цвет` или 0.
+/// Текст с экрана: Ctrl+Alt+T, пока игрушка включена.
+const HOTKEY_OCR: i32 = 5;
+/// Пипетка или «Текст с экрана» ответили: wParam — `pick::PICKED | цвет`,
+/// `pick::AREA` (текст в коробке в lParam) или 0.
 const WM_APP_PICK: u32 = WM_APP + 10;
 const T_VOICE: usize = 5;
 const WM_APP_VOICE: u32 = WM_APP + 4;
@@ -365,6 +368,8 @@ struct App {
     hotkey_ok: bool,
     /// Ctrl+Alt+C занят пипеткой.
     pick_key: bool,
+    /// Ctrl+Alt+T занят «Текстом с экрана».
+    ocr_key: bool,
     /// Голос: запись, что сейчас происходит, удалось ли занять Ctrl+Alt+Пробел.
     rec: Option<crate::voice::Recorder>,
     voice: VoicePhase,
@@ -416,18 +421,37 @@ impl App {
     /// Ctrl+Alt+C занят, только пока пипетка включена. Занят другой
     /// программой — пробуем снова на следующем кадре.
     fn sync_pick_key(&mut self) {
-        let want = self.cfg.toys.has(Toy::Picker);
-        if want == self.pick_key {
-            return;
-        }
-        unsafe {
+        let hwnd = self.hwnd;
+        let sync = |held: &mut bool, want: bool, id: i32, vk: u8| unsafe {
+            if want == *held {
+                return;
+            }
             if want {
-                self.pick_key = RegisterHotKey(self.hwnd, HOTKEY_PICK, (crate::keys::CTRL | crate::keys::ALT) as HOT_KEY_MODIFIERS | MOD_NOREPEAT, b'C' as u32) != 0;
+                *held = RegisterHotKey(hwnd, id, (crate::keys::CTRL | crate::keys::ALT) as HOT_KEY_MODIFIERS | MOD_NOREPEAT, vk as u32) != 0;
             } else {
-                UnregisterHotKey(self.hwnd, HOTKEY_PICK);
-                self.pick_key = false;
+                UnregisterHotKey(hwnd, id);
+                *held = false;
+            }
+        };
+        sync(&mut self.pick_key, self.cfg.toys.has(Toy::Picker), HOTKEY_PICK, b'C');
+        sync(&mut self.ocr_key, self.cfg.toys.has(Toy::Ocr), HOTKEY_OCR, b'T');
+    }
+
+    /// «Текст с экрана» прочитал (или нет).
+    fn read_text(&mut self, r: Result<String, String>) {
+        self.bubble_claude = false;
+        match r {
+            Ok(t) => {
+                crate::switcher::clipboard_set(&t);
+                crate::mood::note(&format!("текст с экрана: {} симв.", t.chars().count()));
+                self.show_bubble("Скопировал текст", &crate::ocr::preview(&t, 34), Face::Happy, 6);
+            }
+            Err(e) => {
+                crate::mood::note(&format!("текст с экрана: {e}"));
+                self.show_bubble("Не прочитал", &e, Face::Sad, 6);
             }
         }
+        self.render(Instant::now());
     }
 
     /// Пипетка взяла цвет: код в буфер обмена, котик говорит цвет.
@@ -1672,13 +1696,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_HOTKEY if wp as i32 == HOTKEY_PICK => {
             if crate::toys::on(Toy::Picker) {
-                crate::pick::start(hwnd, WM_APP_PICK);
+                crate::pick::start(hwnd, WM_APP_PICK, crate::pick::Mode::Color);
+            }
+            return 0;
+        }
+        WM_HOTKEY if wp as i32 == HOTKEY_OCR => {
+            if crate::toys::on(Toy::Ocr) {
+                crate::pick::start(hwnd, WM_APP_PICK, crate::pick::Mode::Area);
             }
             return 0;
         }
         WM_APP_PICK => {
             if wp & crate::pick::PICKED != 0 {
                 with_app(|a| a.picked((wp & 0xFF_FFFF) as u32));
+            } else if wp & crate::pick::AREA != 0 {
+                let r = Box::from_raw(lp as *mut Result<String, String>);
+                with_app(|a| a.read_text(*r));
             }
             return 0;
         }
@@ -2481,6 +2514,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             hotkey: String::new(),
             hotkey_ok: false,
             pick_key: false,
+            ocr_key: false,
             rec: None,
             voice: VoicePhase::Idle,
             voice_key: None,

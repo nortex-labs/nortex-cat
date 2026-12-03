@@ -16,6 +16,7 @@ pub enum Toy {
     Holidays,
     Keyboard,
     Picker,
+    Ocr,
 }
 
 pub struct Card {
@@ -49,6 +50,13 @@ pub const ALL: &[Card] = &[
         name: "Пипетка",
         about: "Ctrl+Alt+C — экран замирает, у курсора лупа. Щёлкни по точке: код цвета скопирован, котик скажет его. Стрелки — на пиксель, Esc — отмена.",
         icon: "picker",
+    },
+    Card {
+        toy: Toy::Ocr,
+        code: "ocr",
+        name: "Текст с экрана",
+        about: "Ctrl+Alt+T — обведи рамкой картинку, видео, кнопку, скан: котик прочитает текст и положит в буфер обмена. Без интернета, языки — из Windows.",
+        icon: "ocr",
     },
     Card {
         toy: Toy::Telegram,
