@@ -50,6 +50,9 @@ fn main() {
         }
         // скачанный exe: сначала предложить установку
         _ if claudecat::install::offer() => report(claudecat::install::install()),
-        _ => claudecat::app::run(false),
+        _ => {
+            claudecat::install::remove_old_copies();
+            claudecat::app::run(false)
+        }
     }
 }

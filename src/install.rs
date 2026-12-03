@@ -135,6 +135,18 @@ fn close_widget() {
     std::thread::sleep(std::time::Duration::from_millis(150));
 }
 
+/// Убирает старые копии котика, которые установка отодвинула в сторону
+/// (пока их держал браузер). Занятые остаются до следующего раза.
+pub fn remove_old_copies() {
+    let Ok(rd) = std::fs::read_dir(install_dir()) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with("claudecat.old-") && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 pub fn install() -> Result<String, String> {
     let dir = install_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Не получилось создать {}: {e}", dir.display()))?;
@@ -149,6 +161,12 @@ pub fn install() -> Result<String, String> {
         let mut tries = 0;
         while let Err(e) = std::fs::copy(&me, &target) {
             tries += 1;
+            // файл держит котик-посредник браузера (расширение Nortex Cat):
+            // запущенный exe нельзя перезаписать, но можно переименовать
+            if tries == 10 {
+                let old = dir.join(format!("claudecat.old-{}.exe", std::process::id()));
+                let _ = std::fs::rename(&target, old);
+            }
             if tries >= 50 {
                 return Err(format!("Не получилось скопировать программу: {e}"));
             }
