@@ -160,6 +160,78 @@ impl Home {
         }
     }
 
+    /// Карточка «Прожорливые»: вкладки, топ по выбранному, по кнопке — все программы с поиском.
+    fn hungry_card(&mut self, c: &mut Canvas, r: &fleas::Report, x0: i32, y: i32, cw: i32) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let pad = p(16);
+        let tab = Tab::ALL.get(self.flea_tab as usize).copied().unwrap_or(Tab::Cpu);
+        let mut list: Vec<&fleas::Prog> = r.progs.iter().collect();
+        list.sort_by(|a, b| tab.of(b).total_cmp(&tab.of(a)));
+        let busy: Vec<&fleas::Prog> = list.iter().copied().filter(|p| tab.of(p) >= tab.least()).collect();
+        let top = busy.len().min(8) as i32;
+        // полный список: поиск по имени программы и её файла
+        let q = if self.flea_all && !self.edit.is_null() {
+            let mut buf = [0u16; 128];
+            let n = unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32) };
+            String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let all: Vec<&fleas::Prog> = if self.flea_all {
+            list.iter().copied().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.path.rsplit('\\').next().unwrap_or("").to_lowercase().contains(&q)).collect()
+        } else {
+            Vec::new()
+        };
+        // топ или все программы (с поиском)
+        let rows = if self.flea_all { all.len().max(1) as i32 + 1 } else { top.max(1) };
+        let h = p(96) + rows * p(48) + p(10);
+        card(c, &self.pal, x0, y, cw, h, self.dpi);
+        text(c, "Прожорливые", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        let note = match tab {
+            Tab::Net => "сколько соединений держит · трафик Windows показывает только администратору",
+            Tab::Disk => "чтение и запись файлов",
+            _ => "",
+        };
+        text_r(c, note, self.fonts.small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
+        // вкладки, справа — «Все программы»
+        let mut tx = x0 + pad;
+        for (i, t) in Tab::ALL.iter().enumerate() {
+            let w = mask_of(t.title(), self.fonts.bold, 4000).w + p(28);
+            self.button(c, tx, y + p(42), w, p(32), t.title(), i as u8 == self.flea_tab, Hit::FleaTab(i as u8));
+            tx += w + p(8);
+        }
+        let label = if self.flea_all { "Только самые".to_string() } else { format!("Все программы ({})", r.progs.len()) };
+        let bw = mask_of(&label, self.fonts.body, 4000).w + p(28);
+        self.button(c, x0 + cw - pad - bw, y + p(42), bw, p(32), &label, false, Hit::FleaAll);
+        let mut ry = y + p(86);
+        if self.flea_all {
+            let fw = cw - 2 * pad;
+            c.round_rect(x0 + pad, ry + p(4), fw, p(36), p(9) as f32, self.pal.track);
+            let eh = p(22);
+            self.edit_want = (x0 + pad + p(12), ry + p(4) + (p(36) - eh) / 2, fw - p(24), eh);
+            ry += p(48);
+            if all.is_empty() {
+                text(c, "Такой программы сейчас нет", self.fonts.body, x0 + pad, ry + p(12), self.pal.sub);
+            }
+            for pr in all {
+                let sub = summary(pr);
+                self.prog_row(c, x0 + p(6), ry, cw - p(12), &pr.path, &pr.name, &sub, self.pal.sub, &tab.value(pr), pr.pids.clone());
+                ry += p(48);
+            }
+            return h;
+        }
+        if busy.is_empty() {
+            text(c, tab.quiet(), self.fonts.body, x0 + pad, ry + p(12), self.pal.sub);
+        }
+        for pr in busy.iter().take(8) {
+            let count = if pr.pids.len() > 1 { format!("{} процессов", pr.pids.len()) } else { String::new() };
+            self.prog_row(c, x0 + p(6), ry, cw - p(12), &pr.path, &pr.name, &count, self.pal.sub, &tab.value(pr), pr.pids.clone());
+            ry += p(48);
+        }
+        h
+    }
+
     pub(in crate::home) fn flea_page(&mut self, c: &mut Canvas) -> i32 {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
@@ -203,31 +275,8 @@ impl Home {
         }
         y += hs + gap;
 
-        // прожорливые
-        let w2 = (cw - gap) / 2;
-        let top = 7usize;
-        let rows = r.progs.len().min(top) as i32;
-        let hh = p(44) + rows.max(1) * p(48) + p(8);
-        card(c, &self.pal, x0, y, w2, hh, self.dpi);
-        text(c, "Больше всего памяти", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
-        let mem: Vec<fleas::Prog> = r.progs.iter().take(top).cloned().collect();
-        for (i, pr) in mem.iter().enumerate() {
-            let count = if pr.pids.len() > 1 { format!("{} процессов", pr.pids.len()) } else { String::new() };
-            self.prog_row(c, x0 + p(6), y + p(42) + i as i32 * p(48), w2 - p(12), &pr.path, &pr.name, &count, self.pal.sub, &fmt_bytes(pr.mem), pr.pids.clone());
-        }
-        let x1 = x0 + w2 + gap;
-        card(c, &self.pal, x1, y, w2, hh, self.dpi);
-        text(c, "Больше всего процессора", self.fonts.head, x1 + pad, y + pad, self.pal.sub);
-        let mut cpu: Vec<fleas::Prog> = r.progs.iter().filter(|p| p.cpu >= 0.1).cloned().collect();
-        cpu.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
-        if cpu.is_empty() {
-            text(c, "Сейчас все отдыхают", self.fonts.body, x1 + pad, y + p(50), self.pal.sub);
-        }
-        for (i, pr) in cpu.iter().take(top).enumerate() {
-            let v = format!("{:.1}%", pr.cpu).replace('.', ",");
-            self.prog_row(c, x1 + p(6), y + p(42) + i as i32 * p(48), w2 - p(12), &pr.path, &pr.name, "", self.pal.sub, &v, pr.pids.clone());
-        }
-        y += hh + gap;
+        // прожорливые: вкладки как в «Диспетчере задач»
+        y += self.hungry_card(c, &r, x0, y, cw) + gap;
 
         // автозагрузка
         self.start_rows = r.startup.clone();
@@ -322,5 +371,118 @@ impl Home {
             cw,
             self.pal.sub,
         )
+    }
+}
+
+/// Вкладки «Прожорливых».
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    Cpu,
+    Mem,
+    Gpu,
+    Disk,
+    Net,
+}
+
+impl Tab {
+    const ALL: [Tab; 5] = [Tab::Cpu, Tab::Mem, Tab::Gpu, Tab::Disk, Tab::Net];
+
+    fn title(self) -> &'static str {
+        match self {
+            Tab::Cpu => "Процессор",
+            Tab::Mem => "Память",
+            Tab::Gpu => "Видеокарта",
+            Tab::Disk => "Диск",
+            Tab::Net => "Сеть",
+        }
+    }
+
+    /// По чему сортировать.
+    fn of(self, p: &fleas::Prog) -> f64 {
+        match self {
+            Tab::Cpu => p.cpu as f64,
+            Tab::Mem => p.mem as f64,
+            Tab::Gpu => p.gpu as f64,
+            Tab::Disk => p.disk,
+            Tab::Net => p.net as f64,
+        }
+    }
+
+    /// Меньше этого — «отдыхает», в топ не попадает.
+    fn least(self) -> f64 {
+        match self {
+            Tab::Cpu | Tab::Gpu => 0.1,
+            Tab::Mem => 1.0,
+            Tab::Disk => 1024.0,
+            Tab::Net => 1.0,
+        }
+    }
+
+    fn value(self, p: &fleas::Prog) -> String {
+        match self {
+            Tab::Cpu => pct(p.cpu),
+            Tab::Mem => fmt_bytes(p.mem),
+            Tab::Gpu => pct(p.gpu),
+            Tab::Disk if p.disk < 1024.0 => "0".into(),
+            Tab::Disk => fmt_rate(p.disk),
+            Tab::Net => connections(p.net),
+        }
+    }
+
+    fn quiet(self) -> &'static str {
+        match self {
+            Tab::Cpu => "Сейчас все отдыхают",
+            Tab::Mem => "Котик ещё считает память",
+            Tab::Gpu => "Видеокарту сейчас никто не грузит",
+            Tab::Disk => "С диском сейчас никто не работает",
+            Tab::Net => "Сейчас никто не на связи",
+        }
+    }
+}
+
+fn pct(v: f32) -> String {
+    format!("{:.1}%", v).replace('.', ",")
+}
+
+/// «3 соединения».
+fn connections(n: u32) -> String {
+    let w = match (n % 10, n % 100) {
+        (1, x) if x != 11 => "соединение",
+        (2..=4, x) if !(12..=14).contains(&x) => "соединения",
+        _ => "соединений",
+    };
+    format!("{n} {w}")
+}
+
+/// Всё о программе одной строкой — для полного списка.
+fn summary(p: &fleas::Prog) -> String {
+    let mut v = vec![format!("ЦП {}", pct(p.cpu)), fmt_bytes(p.mem)];
+    if p.gpu >= 0.1 {
+        v.push(format!("видеокарта {}", pct(p.gpu)));
+    }
+    if p.disk >= 1024.0 {
+        v.push(format!("диск {}", fmt_rate(p.disk)));
+    }
+    if p.net > 0 {
+        v.push(connections(p.net));
+    }
+    if p.pids.len() > 1 {
+        v.push(format!("{} процессов", p.pids.len()));
+    }
+    v.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words() {
+        assert_eq!(connections(1), "1 соединение");
+        assert_eq!(connections(3), "3 соединения");
+        assert_eq!(connections(11), "11 соединений");
+        assert_eq!(connections(22), "22 соединения");
+        assert_eq!(connections(25), "25 соединений");
+        assert_eq!(pct(12.34), "12,3%");
     }
 }

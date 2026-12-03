@@ -160,6 +160,9 @@ enum Hit {
     StartToggle(u16),
     StartDel(u16),
     StartBack(u16),
+    /// Блохи: вкладка прожорливых (процессор, память, видеокарта, диск, сеть) и «Все программы».
+    FleaTab(u8),
+    FleaAll,
     VoiceOn,
     VoiceRetry,
     VoiceDelete,
@@ -531,6 +534,9 @@ struct Home {
     start_confirm: Option<(String, Instant)>,
     start_note: String,
     removed: Vec<crate::autorun::Removed>,
+    /// Блохи: какая вкладка прожорливых, открыт ли полный список.
+    flea_tab: u8,
+    flea_all: bool,
     /// Голос: включён, удалось ли занять клавишу, что с моделью.
     voice_on: bool,
     voice_key: Option<bool>,
@@ -580,7 +586,7 @@ pub fn update(snap: &Snapshot, hist: &History) {
             h.refresh_kitty();
         }
         // пока мышь над списком, строки не переставляем — чтобы не нажать не туда
-        if h.page == Page::Fleas && !matches!(h.hover, Some(Hit::Inspect(_) | Hit::StartToggle(_) | Hit::StartDel(_) | Hit::StartBack(_))) {
+        if h.page == Page::Fleas && !matches!(h.hover, Some(Hit::Inspect(_) | Hit::StartToggle(_) | Hit::StartDel(_) | Hit::StartBack(_) | Hit::FleaTab(_) | Hit::FleaAll)) {
             h.fleas = fleas::latest();
         }
         if h.page == Page::Litter {
@@ -838,7 +844,10 @@ impl Home {
 
     /// Поле ввода города — обычное поле Windows поверх нарисованной страницы.
     fn sync_edit(&mut self) {
-        let want = (matches!(self.page, Page::Alarm | Page::Switch) || (self.page == Page::Cat && crate::toys::on_any_thread(crate::toys::Toy::Weather))) && !self.hwnd.is_null();
+        let want = (matches!(self.page, Page::Alarm | Page::Switch)
+            || (self.page == Page::Cat && crate::toys::on_any_thread(crate::toys::Toy::Weather))
+            || (self.page == Page::Fleas && self.flea_all))
+            && !self.hwnd.is_null();
         unsafe {
             // другая страница — другая подсказка в поле: пересоздаём
             if !self.edit.is_null() && self.edit_page != Some(self.page) {
@@ -856,6 +865,7 @@ impl Home {
                     let cue = wide(match self.page {
                         Page::Alarm => "Например: через 20 мин чай",
                         Page::Switch => "Набери в английской раскладке: ghbdtn rfr ltkf",
+                        Page::Fleas => "Найти программу",
                         _ => "Например, Киев",
                     });
                     SendMessageW(self.edit, 0x1501 /* EM_SETCUEBANNER */, 1, cue.as_ptr() as isize);
@@ -1170,6 +1180,8 @@ pub fn open(page: Option<Page>) {
             start_confirm: None,
             start_note: String::new(),
             removed: Vec::new(),
+            flea_tab: 0,
+            flea_all: false,
             voice_on: false,
             voice_key: None,
             voice_model: crate::voice::Model::Missing,
@@ -1335,6 +1347,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 h.apply_theme();
                 h.invalidate();
             });
+        }
+        // поиск по программам на «Блохах» — сразу по мере набора
+        WM_COMMAND if (wp >> 16) as u32 == 0x0300 /* EN_CHANGE */ => {
+            with_home(|h| {
+                if h.page == Page::Fleas {
+                    h.invalidate();
+                }
+            });
+            return 0;
         }
         WM_CTLCOLOREDIT => {
             let (brush, fg, bg) = EDIT_COLORS.with(|c| c.get());
@@ -1670,6 +1691,19 @@ fn click(hit: Hit) {
                 h.invalidate();
             });
         }
+        Hit::FleaTab(t) => {
+            with_home(|h| {
+                h.flea_tab = t;
+                h.invalidate();
+            });
+        }
+        Hit::FleaAll => {
+            with_home(|h| {
+                h.flea_all = !h.flea_all;
+                h.sync_edit();
+                h.invalidate();
+            });
+        }
         Hit::StartBack(i) => {
             with_home(|h| {
                 match crate::autorun::restore(i as usize) {
@@ -1898,6 +1932,8 @@ pub fn render_page(
         start_confirm: None,
         start_note: String::new(),
         removed: Vec::new(),
+        flea_tab: 0,
+        flea_all: false,
         voice_on: true,
         voice_key: Some(true),
         voice_model: crate::voice::Model::Downloading { done: 61 << 20, total: 147 << 20 },

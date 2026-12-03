@@ -56,6 +56,12 @@ pub struct Prog {
     pub cpu: f32,
     /// Личная память процессов, байты.
     pub mem: u64,
+    /// Видеокарта, % (самый загруженный её блок, как в «Диспетчере задач»).
+    pub gpu: f32,
+    /// Чтение и запись, байт в секунду.
+    pub disk: f64,
+    /// Открытых соединений с интернетом и сетью.
+    pub net: u32,
     pub sign: Sign,
     pub reasons: Vec<String>,
     pub suspicious: bool,
@@ -162,6 +168,10 @@ struct Scanner {
     names: HashMap<String, String>,
     /// pid → (время процессора, когда замерили).
     times: HashMap<u32, (u64, Instant)>,
+    /// pid → (прочитано и записано байт, когда замерили).
+    io: HashMap<u32, (u64, Instant)>,
+    /// Видеокарта по процессам — только пока страница открыта (счётчик не бесплатный).
+    gpu: Option<crate::sensors::Pdh>,
     startup: Vec<Startup>,
     startup_at: Option<Instant>,
 }
@@ -193,12 +203,22 @@ impl Scanner {
         let mut by_path: HashMap<String, Prog> = HashMap::new();
         let (mut seen, mut hidden) = (0, 0);
         let mut alive = Vec::new();
+        if fast && self.gpu.is_none() {
+            self.gpu = crate::sensors::Pdh::new(&[("gpu", r"\GPU Engine(*)\Utilization Percentage")]);
+        } else if !fast {
+            self.gpu = None;
+        }
+        let gpu = self.gpu.as_ref().map_or_else(HashMap::new, |q| {
+            q.collect();
+            gpu_by_pid(&q.array("gpu"))
+        });
+        let net = connections();
         for (pid, _exe) in processes() {
             if pid <= 4 || pid == me {
                 continue;
             }
             seen += 1;
-            let Some((path, cpu_time, mem)) = (unsafe { probe(pid) }) else {
+            let Some((path, cpu_time, mem, io)) = (unsafe { probe(pid) }) else {
                 hidden += 1;
                 continue;
             };
@@ -210,6 +230,10 @@ impl Scanner {
                 }
                 _ => 0.0,
             };
+            let disk = match self.io.insert(pid, (io, now)) {
+                Some((prev, at)) if now > at && io >= prev => (io - prev) as f64 / now.duration_since(at).as_secs_f64(),
+                _ => 0.0,
+            };
             let key = path.to_lowercase();
             let e = by_path.entry(key).or_insert_with(|| Prog {
                 path: path.clone(),
@@ -217,6 +241,9 @@ impl Scanner {
                 pids: Vec::new(),
                 cpu: 0.0,
                 mem: 0,
+                gpu: 0.0,
+                disk: 0.0,
+                net: 0,
                 sign: Sign::Unknown,
                 reasons: Vec::new(),
                 suspicious: false,
@@ -224,13 +251,17 @@ impl Scanner {
             e.pids.push(pid);
             e.cpu += cpu;
             e.mem += mem;
+            e.gpu = (e.gpu + gpu.get(&pid).copied().unwrap_or(0.0)).min(100.0);
+            e.disk += disk;
+            e.net += net.get(&pid).copied().unwrap_or(0);
         }
         self.times.retain(|p, _| alive.contains(p));
+        self.io.retain(|p, _| alive.contains(p));
         let own = crate::win::exe_path().to_lowercase();
         let mut progs: Vec<Prog> = by_path
             .into_iter()
             // сам котик (и его копия — второй котик, сборка) — не блоха
-            .filter(|(k, _)| *k != own && !k.ends_with("\\claudecat.exe"))
+            .filter(|(k, _)| *k != own && !is_cat(k))
             .map(|(_, mut p)| {
                 p.name = self.name(&p.path);
                 p.sign = self.sign(&p.path);
@@ -251,7 +282,7 @@ impl Scanner {
         if STARTUP_DIRTY.swap(false, Ordering::Relaxed) || self.startup_at.is_none_or(|t| t.elapsed() >= every) {
             self.startup = startup_items()
                 .into_iter()
-                .filter(|s| s.path.to_lowercase() != own && !s.path.to_lowercase().ends_with("\\claudecat.exe"))
+                .filter(|s| s.path.to_lowercase() != own && !is_cat(&s.path))
                 .map(|mut s| {
                     s.exists = !s.path.is_empty() && std::path::Path::new(&s.path).is_file();
                     if s.exists {
@@ -276,8 +307,68 @@ impl Scanner {
     }
 }
 
-/// Путь, время процессора (100 нс) и личная память процесса.
-unsafe fn probe(pid: u32) -> Option<(String, u64, u64)> {
+/// Видеокарта по процессам из «GPU Engine»: экземпляры вида
+/// `pid_1234_luid_0x…_phys_0_eng_3_engtype_3D`. Блоки одного типа складываются,
+/// у процесса — самый загруженный тип (как в «Диспетчере задач»).
+fn gpu_by_pid(items: &[(String, f64)]) -> HashMap<u32, f32> {
+    let mut by: HashMap<(u32, String), f64> = HashMap::new();
+    for (name, v) in items {
+        let lower = name.to_ascii_lowercase();
+        let Some(pid) = lower.strip_prefix("pid_").and_then(|r| r.split('_').next()).and_then(|n| n.parse().ok()) else { continue };
+        let luid = lower.split("luid_").nth(1).and_then(|r| r.split("_phys").next()).unwrap_or("");
+        let eng = lower.rsplit("engtype_").next().unwrap_or("");
+        *by.entry((pid, format!("{luid}/{eng}"))).or_default() += v;
+    }
+    let mut out: HashMap<u32, f32> = HashMap::new();
+    for ((pid, _), v) in by {
+        let e = out.entry(pid).or_default();
+        *e = e.max(v.clamp(0.0, 100.0) as f32);
+    }
+    out
+}
+
+/// Открытые соединения по процессам (TCP, IPv4 и IPv6). Сколько данных идёт —
+/// Windows без прав администратора не говорит, а кто и сколько держит — да.
+fn connections() -> HashMap<u32, u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::*;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    let mut out: HashMap<u32, u32> = HashMap::new();
+    for af in [AF_INET, AF_INET6] {
+        let mut size = 0u32;
+        unsafe {
+            GetExtendedTcpTable(null_mut(), &mut size, 0, af as u32, TCP_TABLE_OWNER_PID_ALL, 0);
+            if size == 0 {
+                continue;
+            }
+            let mut buf = vec![0u64; (size as usize).div_ceil(8) + 1];
+            if GetExtendedTcpTable(buf.as_mut_ptr() as _, &mut size, 0, af as u32, TCP_TABLE_OWNER_PID_ALL, 0) != 0 {
+                continue;
+            }
+            let n = *(buf.as_ptr() as *const u32) as usize;
+            // 5 — соединение установлено (MIB_TCP_STATE_ESTAB); слушающие порты не в счёт
+            if af == AF_INET {
+                let t = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                for r in std::slice::from_raw_parts(t.table.as_ptr(), n) {
+                    if r.dwState == 5 && r.dwRemoteAddr != 0x0100_007F {
+                        *out.entry(r.dwOwningPid).or_default() += 1;
+                    }
+                }
+            } else {
+                let t = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                for r in std::slice::from_raw_parts(t.table.as_ptr(), n) {
+                    let local = r.ucRemoteAddr[..15].iter().all(|b| *b == 0) && r.ucRemoteAddr[15] == 1;
+                    if r.dwState == 5 && !local {
+                        *out.entry(r.dwOwningPid).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Путь, время процессора (100 нс), личная память и сколько байт прочитано и записано.
+unsafe fn probe(pid: u32) -> Option<(String, u64, u64, u64)> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if h.is_null() {
@@ -293,8 +384,10 @@ unsafe fn probe(pid: u32) -> Option<(String, u64, u64)> {
     let mut pm: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
     pm.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     let mem = if K32GetProcessMemoryInfo(h, &mut pm as *mut _ as _, pm.cb) != 0 { pm.PrivateUsage as u64 } else { 0 };
+    let mut io: windows_sys::Win32::System::Threading::IO_COUNTERS = std::mem::zeroed();
+    let io = if GetProcessIoCounters(h, &mut io) != 0 { io.ReadTransferCount + io.WriteTransferCount } else { 0 };
     CloseHandle(h);
-    Some((path?, cpu, mem))
+    Some((path?, cpu, mem, io))
 }
 
 fn processes() -> Vec<(u32, String)> {
@@ -316,6 +409,14 @@ fn processes() -> Vec<(u32, String)> {
         CloseHandle(snap);
     }
     out
+}
+
+/// Сам котик: `claudecat.exe` или его прежний файл после обновления
+/// (`claudecat.old-1234.exe` — так его переименовывает установка, а мост
+/// расширения браузера, запущенный до обновления, работает дальше).
+fn is_cat(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    name == "claudecat.exe" || (name.starts_with("claudecat.old-") && name.ends_with(".exe"))
 }
 
 fn stem(path: &str) -> String {
@@ -845,6 +946,29 @@ pub fn reveal(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cat_is_not_a_flea() {
+        assert!(is_cat(r"C:\Users\a\AppData\Local\ClaudeCat\claudecat.exe"));
+        assert!(is_cat(r"C:\Users\a\AppData\Local\ClaudeCat\claudecat.old-2188.exe"));
+        assert!(!is_cat(r"C:\Temp\notclaudecat.exe"));
+        assert!(!is_cat(r"C:\Temp\claudecat.old-1.dll"));
+    }
+
+    #[test]
+    fn gpu_per_process() {
+        let items = vec![
+            ("pid_100_luid_0x0_0x1_phys_0_eng_0_engtype_3D".to_string(), 20.0),
+            ("pid_100_luid_0x0_0x1_phys_0_eng_1_engtype_3D".to_string(), 15.0),
+            ("pid_100_luid_0x0_0x1_phys_0_eng_5_engtype_VideoDecode".to_string(), 30.0),
+            ("pid_7_luid_0x0_0x1_phys_0_eng_0_engtype_Copy".to_string(), 2.0),
+            ("_Total".to_string(), 99.0),
+        ];
+        let g = gpu_by_pid(&items);
+        assert_eq!(g.get(&100), Some(&35.0));
+        assert_eq!(g.get(&7), Some(&2.0));
+        assert_eq!(g.len(), 2);
+    }
 
     #[test]
     fn judging() {

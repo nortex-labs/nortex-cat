@@ -113,13 +113,13 @@ fn push(q: &mut VecDeque<f32>, v: f32) {
 
 const FMT: u32 = PDH_FMT_DOUBLE | 0x8000; // PDH_FMT_NOCAP100: «% Processor Utility» бывает больше 100
 
-struct Pdh {
+pub(crate) struct Pdh {
     q: PDH_HQUERY,
     c: HashMap<&'static str, PDH_HCOUNTER>,
 }
 
 impl Pdh {
-    fn new(list: &[(&'static str, &str)]) -> Option<Pdh> {
+    pub(crate) fn new(list: &[(&'static str, &str)]) -> Option<Pdh> {
         let mut q: PDH_HQUERY = null_mut();
         if unsafe { PdhOpenQueryW(null(), 0, &mut q) } != 0 {
             return None;
@@ -135,7 +135,7 @@ impl Pdh {
         Some(Pdh { q, c })
     }
 
-    fn collect(&self) {
+    pub(crate) fn collect(&self) {
         unsafe { PdhCollectQueryData(self.q) };
     }
 
@@ -146,7 +146,7 @@ impl Pdh {
         (ok && (v.CStatus == 0 || v.CStatus == PDH_CSTATUS_NEW_DATA)).then_some(unsafe { v.Anonymous.doubleValue })
     }
 
-    fn array(&self, key: &str) -> Vec<(String, f64)> {
+    pub(crate) fn array(&self, key: &str) -> Vec<(String, f64)> {
         let Some(&h) = self.c.get(key) else { return Vec::new() };
         let (mut size, mut count) = (0u32, 0u32);
         unsafe {
