@@ -2,3 +2,5 @@
 __pycache__/
 *.pyc
 /dist
+browser/sign-log.txt
+browser/.amo-upload-uuid

@@ -90,13 +90,20 @@ Write-Host "Отправляю расширение в Mozilla на подпис
 $src = $PSScriptRoot
 $out = Join-Path $env:TEMP "nortex-cat-sign"
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+# весь вывод — ещё и в sign-log.txt (ключи в нём заменены на ***), чтобы прислать Claude
+$log = Join-Path $src "sign-log.txt"
+Set-Content $log "" -Encoding UTF8
 & npx --yes web-ext@8 sign --source-dir $src --artifacts-dir $out --channel unlisted `
-    --ignore-files "nortex-cat.xpi" "sign-firefox.ps1" "sign-firefox.cmd" `
-    --api-key $iss --api-secret $sec
+    --ignore-files "nortex-cat.xpi" "sign-firefox.ps1" "sign-firefox.cmd" "sign-log.txt" ".amo-upload-uuid" `
+    --api-key $iss --api-secret $sec 2>&1 | ForEach-Object {
+    $line = "$_".Replace($sec, "***").Replace($iss, "***")
+    Write-Host $line
+    Add-Content $log $line -Encoding UTF8
+}
 $code = $LASTEXITCODE
 $xpi = Get-ChildItem $out -Filter *.xpi -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
 if ($code -ne 0 -or -not $xpi) {
-    Show-Note "Подпись не удалась. Текст ошибки — в чёрном окне; пришли его Claude." "Error"; exit 1
+    Show-Note "Подпись не удалась. Напиши Claude «готово» — он прочитает ошибку в browser\sign-log.txt." "Error"; exit 1
 }
 Copy-Item $xpi.FullName (Join-Path $src "nortex-cat.xpi") -Force
 Show-Note "Готово! Скажи Claude, что подпись есть, — он пересоберёт котика, и Firefox будет ставить расширение одной кнопкой."
