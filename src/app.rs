@@ -748,8 +748,8 @@ impl App {
             return;
         }
         let (head, project) = match n {
-            Notice::Done { project, failed: true, .. } => (format!("⚠️ Claude остановился с ошибкой · {project}"), project.clone()),
-            Notice::Done { project, secs, .. } => (format!("✅ Claude закончил · {project} · {}", fmt_secs(*secs)), project.clone()),
+            Notice::Done { project, failed: true, .. } => (format!("⚠️ {} остановился с ошибкой · {project}", from.who), project.clone()),
+            Notice::Done { project, secs, .. } => (format!("✅ {} закончил · {project} · {}", from.who, fmt_secs(*secs)), project.clone()),
             Notice::Need { project, text, .. } => (format!("⏳ {text} · {project}"), project.clone()),
         };
         let can_reply = self.cfg.tg_reply && from.pid != 0;
@@ -991,19 +991,20 @@ impl App {
         };
         self.bubble_claude = true;
         match n {
-            Notice::Done { project, secs, failed, .. } => {
+            Notice::Done { project, secs, failed, from } => {
+                let who = from.who;
                 if failed {
                     play_sound(crate::meow::Voice::Sad, "Windows Notify Messaging.wav");
-                    self.show_bubble("Claude остановился с ошибкой", &project, Face::Sad, 8);
+                    self.show_bubble(&format!("{who} остановился с ошибкой"), &project, Face::Sad, 8);
                 } else {
                     play_sound(crate::meow::Voice::Happy, "Windows Notify System Generic.wav");
                     let sub = format!("{project} · {}", fmt_secs(secs));
-                    self.show_bubble("Claude закончил ✓", &sub, Face::Happy, 6);
+                    self.show_bubble(&format!("{who} закончил ✓"), &sub, Face::Happy, 6);
                 }
             }
-            Notice::Need { project, text, .. } => {
+            Notice::Need { project, text, from } => {
                 play_sound(crate::meow::Voice::Need, "Windows Notify Messaging.wav");
-                let sub = format!("{project} · Claude ждёт тебя");
+                let sub = format!("{project} · {} ждёт тебя", from.who);
                 self.show_bubble(&text, &sub, Face::Alert, 12);
             }
         }

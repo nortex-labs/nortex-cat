@@ -12,3 +12,5 @@ mod updates;
 mod cat;
 mod eye;
 mod shop;
+mod ai;
+pub(in crate::home) use ai::toggle_agent;

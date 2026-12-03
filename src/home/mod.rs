@@ -88,6 +88,7 @@ pub enum Page {
     Tips,
     Updates,
     Shop,
+    Ai,
 }
 
 /// Разделы боковой панели. Без страницы — «скоро».
@@ -101,6 +102,7 @@ const SECTIONS: &[(Option<Page>, &str, &str, Option<crate::toys::Toy>)] = &[
     (Some(Page::Alarm), "Будильник", "alarm", None),
     (Some(Page::Switch), "Мяу-свитчер", "keys", None),
     (Some(Page::Cat), "Котик", "paw", None),
+    (Some(Page::Ai), "Нейросети", "ai", Some(crate::toys::Toy::Claude)),
     (Some(Page::Tips), "Советы кота", "tips", Some(crate::toys::Toy::Tips)),
     (Some(Page::Updates), "Обновления", "upd", Some(crate::toys::Toy::Updates)),
     (Some(Page::Tg), "Telegram", "tg", Some(crate::toys::Toy::Telegram)),
@@ -118,6 +120,8 @@ enum Hit {
     CatPref(u8),
     Toy(u8),
     ToyOff(u8),
+    AgentOn(u8),
+    AgentOff(u8),
     EyeOn,
     Corner(u8),
     Dx(i32),
@@ -546,6 +550,8 @@ struct Home {
     sw_note: (String, bool),
     sw_rows: Vec<String>,
     capture_sw: bool,
+    /// Что сказать под нейросетью после «Подключить».
+    ai_note: Vec<(crate::agents::Agent, String)>,
 }
 
 thread_local! {
@@ -704,6 +710,7 @@ impl Home {
             Page::Tips => self.tips_page(&mut c),
             Page::Updates => self.updates_page(&mut c),
             Page::Shop => self.shop_page(&mut c),
+            Page::Ai => self.ai_page(&mut c),
         };
         self.content_h = bottom + self.scroll + self.p(28);
         if self.content_h > h {
@@ -1165,6 +1172,7 @@ pub fn open(page: Option<Page>) {
             sw_note: (String::new(), false),
             sw_rows: Vec::new(),
             capture_sw: false,
+            ai_note: Vec::new(),
         };
         home.set_dpi(dpi);
         home.apply_theme();
@@ -1387,6 +1395,15 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn click(hit: Hit) {
     match hit {
+        Hit::AgentOn(i) | Hit::AgentOff(i) => {
+            let Some(a) = crate::agents::ALL.into_iter().find(|a| *a as u8 == i) else { return };
+            let note = pages::toggle_agent(a, matches!(hit, Hit::AgentOn(_)));
+            with_home(|h| {
+                h.ai_note.retain(|(x, _)| *x != a);
+                h.ai_note.push((a, note));
+                h.invalidate();
+            });
+        }
         Hit::CatPref(i) => {
             crate::app::cat_pref(i);
             with_home(|h| h.invalidate());
@@ -1865,6 +1882,7 @@ pub fn render_page(
         sw_note: (String::new(), false),
         sw_rows: Vec::new(),
         capture_sw: false,
+        ai_note: Vec::new(),
     };
     let sprites = Sprites::new(px(58, dpi), px(30, dpi));
     h.cat = sprites.frame("idle", 0).map(clone_img);
@@ -1884,6 +1902,7 @@ pub fn render_page(
         Page::Tips => h.tips_page(&mut c),
         Page::Updates => h.updates_page(&mut c),
         Page::Shop => h.shop_page(&mut c),
+        Page::Ai => h.ai_page(&mut c),
     };
     let full = (bottom + px(28, dpi)).max(hh);
     let mut c = Canvas::new(w, full, h.pal.bg);
@@ -1901,6 +1920,7 @@ pub fn render_page(
         Page::Tips => h.tips_page(&mut c),
         Page::Updates => h.updates_page(&mut c),
         Page::Shop => h.shop_page(&mut c),
+        Page::Ai => h.ai_page(&mut c),
     };
     h.sidebar(&mut c, full);
     c

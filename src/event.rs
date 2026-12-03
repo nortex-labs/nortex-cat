@@ -156,6 +156,16 @@ pub fn last_reply(transcript: &str) -> String {
     String::new()
 }
 
+/// Текст целиком, но не длиннее `n` символов.
+fn clip(t: &str, n: usize) -> String {
+    let t = t.trim();
+    if t.chars().count() > n {
+        t.chars().take(n).collect::<String>() + "…"
+    } else {
+        t.to_string()
+    }
+}
+
 /// Сжимает событие хука до того, что нужно виджету.
 pub fn compact(v: &Value) -> Value {
     let e = s(v, "hook_event_name");
@@ -174,6 +184,13 @@ pub fn compact(v: &Value) -> Value {
     }
     if e == "PermissionRequest" || (e == "PreToolUse" && matches!(tool, "AskUserQuestion" | "ExitPlanMode")) {
         out["ask"] = json!(ask_text(tool, input));
+    }
+    // Codex и Gemini: последний ответ и вопрос приходят прямо в событии
+    if let Some(m) = v["last_message"].as_str().filter(|m| !m.trim().is_empty()) {
+        out["lm"] = json!(clip(m, 3000));
+    }
+    if let Some(a) = v["ask_text"].as_str().filter(|a| !a.trim().is_empty()) {
+        out["ask"] = json!(clip(a, 1500));
     }
     if e == "Notification" {
         out["nt"] = json!(s(v, "notification_type"));
@@ -234,6 +251,10 @@ pub struct Ev {
     pub cp: u32,
     /// Что Claude спрашивает (разрешение, вопрос, план).
     pub ask: String,
+    /// Кто: «codex», «gemini» (пусто — Claude Code).
+    pub ag: String,
+    /// Последний ответ (Codex и Gemini присылают его в событии конца хода).
+    pub lm: String,
 }
 
 impl Ev {
@@ -259,6 +280,8 @@ impl Ev {
             w: v["w"].as_i64().unwrap_or(0) as isize,
             cp: v["cp"].as_u64().unwrap_or(0) as u32,
             ask: st("ask"),
+            ag: st("ag"),
+            lm: st("lm"),
         }
     }
 }

@@ -31,8 +31,8 @@ pub const ALL: &[Card] = &[
         toy: Toy::Claude,
         code: "claude",
         name: "Нейросети за работой",
-        about: "Котик показывает, что делает Claude Code: думает, пишет, ждёт тебя. Двойной клик — терминал с проектом.",
-        icon: "paw",
+        about: "Котик показывает, что делают Claude Code, Codex и Gemini CLI: думают, пишут код, ждут тебя. Двойной клик — терминал с проектом.",
+        icon: "ai",
     },
     Card {
         toy: Toy::Telegram,

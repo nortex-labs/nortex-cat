@@ -52,6 +52,7 @@ impl Home {
             None if icon == "upd" => upd_icon(c, cx, cy, dpi),
             None if icon == "weather" => weather_icon(c, cx, cy, dpi),
             None if icon == "gift" => gift_icon(c, cx, cy, dpi),
+            None if icon == "ai" => ai_icon(c, cx, cy, dpi),
             None => c.paw(cx as f32, cy as f32, p(13) as f32, self.pal.accent),
         }
     }
@@ -76,4 +77,16 @@ fn gift_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
     c.fill_rect((x - p(1.5)) as i32, (y - p(7.0)) as i32, p(3.0) as i32, p(15.0) as i32, 0xFFFF_D45C);
     c.ellipse(x - p(3.5), y - p(9.0), p(3.0), p(2.0), 0xFFFF_D45C);
     c.ellipse(x + p(3.5), y - p(9.0), p(3.0), p(2.0), 0xFFFF_D45C);
+}
+
+/// Значок «Нейросети»: две звёздочки-искры.
+fn ai_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let star = |c: &mut Canvas, x: f32, y: f32, r: f32, col: u32| {
+        let k = r * 0.28;
+        c.poly(&[(x, y - r), (x + k, y - k), (x + r, y), (x + k, y + k), (x, y + r), (x - k, y + k), (x - r, y), (x - k, y - k)], col);
+    };
+    let (x, y) = (cx as f32, cy as f32);
+    star(c, x - p(2.0), y + p(1.5), p(8.5), 0xFF8B_6CF0);
+    star(c, x + p(6.0), y - p(6.0), p(4.5), 0xFFC4_A8FF);
 }

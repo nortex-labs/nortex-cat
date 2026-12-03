@@ -22,7 +22,7 @@ fn report(result: Result<String, String>) {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("hook") => claudecat::hook::run(),
+        Some("hook") => claudecat::hook::run(std::env::args().nth(2).as_deref().and_then(claudecat::agents::Agent::from_code).unwrap_or(claudecat::agents::Agent::Claude)),
         Some("fps-helper") => {
             let mut a = std::env::args().skip(2);
             if let (Some(pid), Some(out)) = (a.next().and_then(|p| p.parse().ok()), a.next()) {

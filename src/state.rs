@@ -53,6 +53,8 @@ struct Session {
     hwnd: isize,
     /// Процесс Claude Code.
     pid: u32,
+    /// Кто работает: Claude Code, Codex, Gemini.
+    agent: crate::agents::Agent,
 }
 
 impl Session {
@@ -76,6 +78,7 @@ impl Session {
             tok_msgs: HashMap::new(),
             hwnd: 0,
             pid: 0,
+            agent: crate::agents::Agent::Claude,
         }
     }
 
@@ -173,7 +176,10 @@ impl Session {
     fn stats(&self, secs: u64, with_project: bool) -> String {
         let mut out = String::new();
         if with_project {
-            out.push_str(self.project());
+            out.push_str(&self.label());
+            out.push_str(" · ");
+        } else if self.agent != crate::agents::Agent::Claude {
+            out.push_str(self.agent.name());
             out.push_str(" · ");
         }
         out.push_str(&fmt_secs(secs));
@@ -208,9 +214,18 @@ impl Session {
 
     fn project(&self) -> &str {
         if self.project.is_empty() {
-            "Claude"
+            self.agent.name()
         } else {
             &self.project
+        }
+    }
+
+    /// Подпись проекта: у Codex и Gemini — с именем нейросети.
+    fn label(&self) -> String {
+        match self.agent {
+            crate::agents::Agent::Claude => self.project().to_string(),
+            a if self.project.is_empty() => a.name().to_string(),
+            a => format!("{} · {}", a.name(), self.project),
         }
     }
 }
@@ -226,8 +241,11 @@ pub enum Notice {
 pub struct From {
     pub transcript: String,
     pub pid: u32,
-    /// Что Claude спрашивает (для «ждёт тебя»).
+    /// Что Claude спрашивает (для «ждёт тебя»); у Codex и Gemini в «закончил» —
+    /// их последний ответ.
     pub ask: String,
+    /// Кто: «Claude», «Codex», «Gemini».
+    pub who: String,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -368,6 +386,7 @@ impl State {
         if ev.cp != 0 {
             s.pid = ev.cp;
         }
+        s.agent = crate::agents::Agent::from_ev(&ev.ag);
         s.last = now;
         s.last_sys = SystemTime::now();
         let mut notice = None;
@@ -375,7 +394,7 @@ impl State {
             if s.phase != Phase::Need(text.to_string()) {
                 s.phase = Phase::Need(text.to_string());
                 let ask = if ev.ask.is_empty() { ev.m.clone() } else { ev.ask.clone() };
-                let from = From { transcript: s.transcript.clone(), pid: s.pid, ask };
+                let from = From { transcript: s.transcript.clone(), pid: s.pid, ask, who: s.agent.name().into() };
                 notice = Some(Notice::Need { project: s.project().to_string(), text: text.to_string(), from });
             }
         };
@@ -458,7 +477,7 @@ impl State {
                             project: s.project().to_string(),
                             secs: s.turn_secs,
                             failed: s.failed,
-                            from: From { transcript: s.transcript.clone(), pid: s.pid, ask: String::new() },
+                            from: From { transcript: s.transcript.clone(), pid: s.pid, ask: ev.lm.clone(), who: s.agent.name().into() },
                         });
                     }
                 }
@@ -572,7 +591,7 @@ impl State {
                 Phase::Need(text) => {
                     d.anim = Anim::Alert;
                     d.line1 = text.clone();
-                    d.line2 = s.project().to_string();
+                    d.line2 = s.label();
                     d.accent = true;
                 }
                 Phase::Working => {
@@ -629,7 +648,7 @@ impl State {
                         d.anim = Anim::Idle;
                         d.line1 = "Жду задачу".into();
                         d.fit = true;
-                        d.line2 = s.project().to_string();
+                        d.line2 = s.label();
                     }
                 }
             }
@@ -891,5 +910,35 @@ mod tests {
         assert_eq!(fmt_secs(245), "4 мин 5 с");
         assert_eq!(fmt_secs(3900), "1 ч 5 мин");
         assert_eq!(fmt_tokens(1_260_000), "1.3M");
+    }
+
+    #[test]
+    fn codex_session_is_named() {
+        // настоящий путь: JSON хука Codex → перевод → сжатие → котик
+        let raw = |e: &str, extra: serde_json::Value| {
+            let mut v = serde_json::json!({"hook_event_name": e, "session_id": "cx", "cwd": "D:/Work/Site"});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            let n = crate::agents::normalize(crate::agents::Agent::Codex, &v).unwrap();
+            let mut c = crate::event::compact(&n);
+            c["ag"] = serde_json::json!("codex");
+            Ev::from_json(&c)
+        };
+        let mut st = State::new();
+        let t0 = Instant::now();
+        st.apply(&raw("UserPromptSubmit", serde_json::json!({"prompt": "fix"})), t0);
+        st.apply(&raw("PreToolUse", serde_json::json!({"tool_name": "apply_patch", "tool_input": {"command": "*** Update File: index.html
+"}})), t0);
+        let d = st.display(t0);
+        assert_eq!(d.line1, "Правит index.html");
+        assert!(d.line2.starts_with("Codex · "), "{}", d.line2);
+        let n = st.apply(&raw("Stop", serde_json::json!({"last_assistant_message": "Поправил вёрстку"})), t0 + Duration::from_secs(30));
+        match n {
+            Some(Notice::Done { project, from, .. }) => {
+                assert_eq!((project.as_str(), from.who.as_str(), from.ask.as_str()), ("Site", "Codex", "Поправил вёрстку"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

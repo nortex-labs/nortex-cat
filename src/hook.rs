@@ -53,7 +53,15 @@ fn log(msg: &str) {
     }
 }
 
-pub fn run() {
+pub fn run(agent: crate::agents::Agent) {
+    use crate::agents::Agent;
+    // Gemini CLI ждёт на выходе JSON (пустой объект — «ничего не делать»)
+    if agent == Agent::Gemini {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        // родитель мог уже закрыть канал — не падать
+        let _ = out.write_all(b"{}\n").and_then(|_| out.flush());
+    }
     // Служебные запуски Claude самим котиком (CLAUDECAT_SKIP) не показываем.
     if std::env::var_os("CLAUDECAT_SKIP").is_some() {
         return;
@@ -68,7 +76,13 @@ pub fn run() {
             return;
         }
     };
+    let Some(v) = crate::agents::normalize(agent, &v) else { return };
     let mut ev = event::compact(&v);
+    if agent != Agent::Claude {
+        ev["ag"] = serde_json::json!(agent.code());
+        // журнал у них в своём формате — котик читает только журнал Claude
+        ev["tp"] = serde_json::json!("");
+    }
     // Окно, где идёт эта сессия: по клику котик переключит туда. Для частых
     // событий инструментов не ищем — окно не меняется, а хук должен быть быстрым.
     if !matches!(ev["e"].as_str(), Some("PreToolUse" | "PostToolUse" | "PostToolUseFailure")) {
@@ -77,7 +91,7 @@ pub fn run() {
             ev["w"] = serde_json::json!(w as isize as i64);
         }
         // процесс Claude: ответ из Telegram котик напечатает в его терминал
-        let cp = crate::win::claude_pid();
+        let cp = if agent == Agent::Claude { crate::win::claude_pid() } else { 0 };
         if cp != 0 {
             ev["cp"] = serde_json::json!(cp);
         }
