@@ -92,6 +92,8 @@ const IDM_TERM_REMOVE: usize = 22;
 /// Проекты: IDM_PROJECT + номер в списке.
 const IDM_PROJECT: usize = 100;
 
+/// Кадр мини-мира (дождь, снег, ветер), мс.
+const WORLD_MS: u32 = 100;
 const DEMO_STEP: Duration = Duration::from_millis(3000);
 /// Пока котик спрятан вместе с панелью задач, проверяем её 10 раз в секунду,
 /// чтобы котик появлялся одновременно с ней.
@@ -872,6 +874,16 @@ impl App {
         self.render(now);
     }
 
+    /// Мини-мир над котиком: погода, если включена игрушка «Погода» и выбран город.
+    fn world(&self) -> scene::World {
+        if self.demo.is_some() || !self.cfg.toys.has(Toy::Weather) || self.cfg.city.is_none() {
+            return scene::World::default();
+        }
+        let Some(w) = self.weather.latest() else { return scene::World::default() };
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        scene::World { t: (ms % 1_000_000_000) as u32, ..w.world() }
+    }
+
     fn render(&mut self, now: Instant) {
         let Some(l) = self.layout else { return };
         if !self.visible {
@@ -890,7 +902,10 @@ impl App {
                 self.trimmed = false;
             }
         }
-        self.set_interval(self.anim.frame_ms());
+        let world = self.world();
+        // дождь, снег и ветер двигаются плавно, даже когда котик спит
+        let ms = if world.moving() { self.anim.frame_ms().min(WORLD_MS) } else { self.anim.frame_ms() };
+        self.set_interval(ms);
         self.ensure_sprites(&l);
         let grow = self.grow_for(&d, &l);
         if grow != self.grow {
@@ -899,7 +914,7 @@ impl App {
         }
         let Some(l) = self.layout else { return };
         let (Some(fonts), Some(sprites)) = (self.fonts.as_ref(), self.sprites.as_ref()) else { return };
-        let canvas = scene::widget(&d, self.anim, self.tick, self.flip && self.anim == Anim::Walk, l.w, l.h, self.light, fonts, &mut self.cache, sprites);
+        let canvas = scene::widget(&d, self.anim, self.tick, self.flip && self.anim == Anim::Walk, l.w, l.h, self.light, fonts, &mut self.cache, sprites, &world);
         let hash = canvas.hash() ^ ((l.x as u64) << 40) ^ ((l.y as u64) << 20);
         if hash == self.last_hash {
             return;

@@ -80,7 +80,7 @@ fn main() {
     };
     let kitty = CatState {
         city: Some(City { name: "Лондон".into(), full: "Лондон, Англия, Британия".into(), lat: 51.5, lon: -0.12 }),
-        weather: Some(Weather { temp: 6.4, code: 61, is_day: true, soon_code: 61, soon_prob: 80 }),
+        weather: Some(Weather { temp: 6.4, code: 61, is_day: true, soon_code: 61, soon_prob: 80, wind: 12.0 }),
         birthday: Some((14, 3)),
         born: 20261126,
         chatty: 1,

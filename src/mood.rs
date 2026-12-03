@@ -1428,7 +1428,7 @@ mod tests {
     #[test]
     fn weather_reactions() {
         let (mut m, t) = warm_mood();
-        let w = |temp: f32, code: u8| Weather { temp, code, is_day: true, soon_code: code, soon_prob: 0 };
+        let w = |temp: f32, code: u8| Weather { temp, code, is_day: true, soon_code: code, soon_prob: 0, wind: 0.0 };
         let noon = day(2026, 7, 1, 3);
         m.on_weather(&w(12.0, 61), "Киев", noon, 3, t);
         let r = m.current(t).unwrap();

@@ -18,6 +18,8 @@ pub struct Weather {
     /// Самый «мокрый» код погоды в ближайшие 3 часа и вероятность осадков.
     pub soon_code: u8,
     pub soon_prob: u8,
+    /// Ветер, км/ч.
+    pub wind: f32,
 }
 
 impl Weather {
@@ -39,11 +41,30 @@ impl Weather {
         is_rain(self.code) || (is_rain(self.soon_code) && self.soon_prob >= 60)
     }
 
+    /// Мир над котиком: что сейчас на улице.
+    pub fn world(&self) -> crate::scene::World {
+        use crate::scene::Sky;
+        let sky = match self.code {
+            95..=99 => Sky::Storm,
+            65 | 67 | 81 | 82 => Sky::Downpour,
+            c if is_rain(c) => Sky::Rain,
+            c if is_snow(c) => Sky::Snow,
+            45 | 48 => Sky::Fog,
+            2 | 3 => Sky::Clouds,
+            _ if self.is_day => Sky::Sun,
+            _ => Sky::Moon,
+        };
+        crate::scene::World { sky: Some(sky), wind: self.wind >= WINDY, t: 0 }
+    }
+
     /// Ясно или малооблачно, тепло, но не жарко, и светло.
     pub fn nice(&self) -> bool {
         self.code <= 2 && (15.0..=27.0).contains(&self.temp) && self.is_day
     }
 }
+
+/// С какого ветра (км/ч) над котиком видно ветер.
+pub const WINDY: f32 = 25.0;
 
 fn is_rain(code: u8) -> bool {
     matches!(code, 51..=67 | 80..=82)
@@ -165,7 +186,7 @@ pub fn parse_cities(text: &str) -> Vec<City> {
 pub fn fetch(c: &City) -> Option<Weather> {
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}\
-         &current=temperature_2m,weather_code,is_day&hourly=precipitation_probability,weather_code\
+         &current=temperature_2m,weather_code,is_day,wind_speed_10m&hourly=precipitation_probability,weather_code\
          &forecast_hours=3&timezone=auto",
         c.lat, c.lon
     );
@@ -186,6 +207,7 @@ pub fn parse_weather(text: &str) -> Option<Weather> {
         is_day: cur["is_day"].as_u64().unwrap_or(1) == 1,
         soon_code,
         soon_prob: probs.map_or(0, |a| a.iter().filter_map(|p| p.as_u64()).max().unwrap_or(0) as u8),
+        wind: cur["wind_speed_10m"].as_f64().unwrap_or(0.0) as f32,
     })
 }
 
@@ -273,6 +295,24 @@ mod tests {
         assert_eq!(cities.len(), 1);
         assert_eq!(cities[0].full, "Киев, Украина");
         assert_eq!(urlencode("Киев 1"), "%D0%9A%D0%B8%D0%B5%D0%B2%201");
+    }
+
+    #[test]
+    fn world_over_the_cat() {
+        use crate::scene::Sky;
+        let w = |code: u8, is_day: bool, wind: f32| Weather { temp: 5.0, code, is_day, soon_code: code, soon_prob: 0, wind }.world();
+        assert_eq!(w(0, true, 5.0).sky, Some(Sky::Sun));
+        assert_eq!(w(1, false, 5.0).sky, Some(Sky::Moon));
+        assert_eq!(w(3, true, 5.0).sky, Some(Sky::Clouds));
+        assert_eq!(w(61, true, 5.0).sky, Some(Sky::Rain));
+        assert_eq!(w(82, true, 5.0).sky, Some(Sky::Downpour));
+        assert_eq!(w(95, true, 5.0).sky, Some(Sky::Storm));
+        assert_eq!(w(73, true, 5.0).sky, Some(Sky::Snow));
+        assert_eq!(w(45, true, 5.0).sky, Some(Sky::Fog));
+        assert!(!w(0, true, 10.0).wind && w(0, true, 40.0).wind);
+        assert!(!w(0, true, 5.0).moving() && w(61, true, 5.0).moving() && w(0, true, 40.0).moving());
+        let v = parse_weather(r#"{"current":{"temperature_2m":1,"weather_code":0,"is_day":1,"wind_speed_10m":31.5}}"#).unwrap();
+        assert_eq!(v.wind, 31.5);
     }
 
     /// Живой запрос: cargo test live_weather -- --ignored --nocapture

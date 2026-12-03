@@ -102,6 +102,7 @@ pub fn widget(
     fonts: &Fonts,
     cache: &mut TextCache,
     sprites: &Sprites,
+    world: &World,
 ) -> Canvas {
     let th = theme(light);
     let dpi = fonts.dpi;
@@ -110,6 +111,8 @@ pub fn widget(
     let ground = h - (h * 6 / 100).max(1);
     let anim = anim.resolve();
     let (frame, lift) = anim.pose(tick);
+    let room = Room { x: ax as f32, w: sprites.box_w as f32, top: (ground - sprites.unit) as f32, ground: ground as f32, unit: sprites.unit as f32 };
+    world_back(&mut c, world, room, light);
     if let Some(img) = sprites.frame(anim.key(), frame) {
         let lift = (lift * sprites.unit as f32).round() as i32;
         let y = ground + img.oy - lift;
@@ -124,6 +127,7 @@ pub fn widget(
             zzz(&mut c, x + img.w / 2, y - sprites.unit / 6, sprites.unit, tick, th.zzz);
         }
     }
+    world_front(&mut c, world, room, light);
 
     let tx = ax + sprites.box_w + px(3, dpi);
     let max_w = w - tx - px(2, dpi);
@@ -217,4 +221,207 @@ pub fn bubble(
         c.mask(m2, tx, y, th.sub);
     }
     c
+}
+
+// ---------------------------------------------------------------- мир котика
+
+/// Небо над котиком: по нему видно, что на улице.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sky {
+    Sun,
+    Moon,
+    Clouds,
+    Rain,
+    Downpour,
+    Storm,
+    Snow,
+    Fog,
+}
+
+/// Мини-мир котика: небо, ветер и время для анимации (мс).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct World {
+    pub sky: Option<Sky>,
+    pub wind: bool,
+    pub t: u32,
+}
+
+impl World {
+    /// Мир движется (капли, снег, ветер) — кадры нужны чаще.
+    pub fn moving(&self) -> bool {
+        self.wind || matches!(self.sky, Some(Sky::Rain | Sky::Downpour | Sky::Storm | Sky::Snow | Sky::Fog))
+    }
+}
+
+/// Псевдослучайное 0..1 для частицы `i` (каждый раз одно и то же).
+fn rnd(i: u32, salt: u32) -> f32 {
+    let mut x = i.wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2C1B_3C6D);
+    x ^= x >> 12;
+    (x & 0xFFFF) as f32 / 65535.0
+}
+
+/// Место котика на плашке: (левый край, ширина, верх головы, земля, рост).
+#[derive(Clone, Copy)]
+struct Room {
+    x: f32,
+    w: f32,
+    top: f32,
+    ground: f32,
+    unit: f32,
+}
+
+fn cloud(c: &mut Canvas, cx: f32, cy: f32, s: f32, body: u32, shade: u32) {
+    // низ потемнее, сверху «шапки»
+    c.round_rect((cx - 1.0 * s) as i32, (cy - 0.05 * s) as i32, (2.0 * s) as i32, (0.55 * s).max(2.0) as i32, 0.27 * s, shade);
+    c.ellipse(cx - 0.5 * s, cy, 0.48 * s, 0.38 * s, body);
+    c.ellipse(cx + 0.15 * s, cy - 0.2 * s, 0.58 * s, 0.48 * s, body);
+    c.ellipse(cx + 0.7 * s, cy + 0.05 * s, 0.38 * s, 0.32 * s, body);
+    c.round_rect((cx - 0.95 * s) as i32, (cy - 0.05 * s) as i32, (1.9 * s) as i32, (0.4 * s).max(2.0) as i32, 0.2 * s, body);
+}
+
+/// Где туча: центр и размер. Над головой, не на ушах.
+fn cloud_at(w: &World, r: Room) -> (f32, f32, f32) {
+    let drift = (w.t as f32 / 3000.0).sin() * r.unit * 0.05;
+    (r.x + r.w * 0.5 + drift, r.top - r.unit * 0.1, r.unit * 0.26)
+}
+
+/// Задний план: небо, капли и ветер за котиком.
+fn world_back(c: &mut Canvas, w: &World, r: Room, light: bool) {
+    let t = w.t as f32;
+    let u = r.unit;
+    if w.wind {
+        // ветер: черточки за котиком летят слева направо
+        let col = if light { 0xA040_4A56 } else { 0xA0E6_ECF2 };
+        let period = 1100.0;
+        for i in 0..4u32 {
+            let ph = ((t + rnd(i, 5) * period) % period) / period;
+            let len = u * (0.2 + 0.15 * rnd(i, 6));
+            let x = r.x - len + ph * (r.w + len * 2.0);
+            let y = r.top + (r.ground - r.top) * (0.1 + 0.25 * i as f32);
+            let fade = (1.0 - (ph * 2.0 - 1.0).abs()) * 255.0;
+            let a = ((col >> 24) as f32 * fade / 255.0) as u32;
+            c.round_rect(x as i32, y as i32, len as i32, 1.max((u * 0.03) as i32), 1.0, (a << 24) | (col & 0x00FF_FFFF));
+        }
+    }
+    let Some(sky) = w.sky else { return };
+    match sky {
+        Sky::Sun => {
+            let (cx, cy, rad) = (r.x + r.w * 0.86, r.top - u * 0.02, u * 0.13);
+            let pulse = 0.5 + 0.5 * (t / 900.0).sin();
+            c.ellipse(cx, cy, rad * (1.7 + 0.15 * pulse), rad * (1.7 + 0.15 * pulse), 0x30FF_C83D);
+            c.ellipse(cx, cy, rad, rad, 0xFFFF_C83D);
+            c.ellipse(cx - rad * 0.3, cy - rad * 0.3, rad * 0.35, rad * 0.35, 0xFFFF_E9A0);
+        }
+        Sky::Moon => {
+            let (cx, cy, rad) = (r.x + r.w * 0.86, r.top - u * 0.02, u * 0.11);
+            let (moon, crater) = if light { (0xFFE8_C860, 0xFFCF_AE45) } else { (0xFFF2_EBC8, 0xFFD9_D0AA) };
+            c.ellipse(cx, cy, rad * 1.6, rad * 1.6, (0x26 << 24) | (moon & 0x00FF_FFFF));
+            c.ellipse(cx, cy, rad, rad, moon);
+            c.ellipse(cx + rad * 0.3, cy - rad * 0.2, rad * 0.25, rad * 0.25, crater);
+            c.ellipse(cx - rad * 0.25, cy + rad * 0.35, rad * 0.18, rad * 0.18, crater);
+            // звёзды мерцают
+            for i in 0..3u32 {
+                let a = (0.5 + 0.5 * (t / 700.0 + i as f32 * 2.1).sin()) * 255.0;
+                let (sx, sy) = (r.x + r.w * (0.12 + 0.28 * i as f32), r.top - u * (0.12 - 0.07 * (i % 2) as f32));
+                let col = ((a as u32) << 24) | if light { 0x00B0_9030 } else { 0x00FF_F6D8 };
+                let s = (u * 0.03).max(1.0);
+                c.fill_rect((sx - s) as i32, sy as i32, (2.0 * s + 1.0) as i32, 1, col);
+                c.fill_rect(sx as i32, (sy - s) as i32, 1, (2.0 * s + 1.0) as i32, col);
+            }
+        }
+        Sky::Rain | Sky::Downpour | Sky::Storm => {
+            let (n, period) = match sky {
+                Sky::Rain => (9u32, 650.0),
+                _ => (15u32, 420.0),
+            };
+            let (ccx, ccy, cs) = cloud_at(w, r);
+            let top = ccy + cs * 0.3;
+            let slant = if w.wind { u * 0.25 } else { u * 0.04 };
+            let col = if light { 0xE030_70B8 } else { 0xE09A_CCF4 };
+            let len = (u * 0.12).max(3.0);
+            let thick = if u >= 36.0 { 2 } else { 1 };
+            for i in 0..n {
+                let x0 = ccx - cs * 0.9 + cs * 1.8 * (i as f32 + rnd(i, 1)) / n as f32;
+                let ph = ((t + rnd(i, 2) * period) % period) / period;
+                let y = top + ph * (r.ground - top);
+                let x = x0 + ph * slant;
+                let dx = slant / (r.ground - top) * len;
+                for k in 0..len as i32 {
+                    let f = k as f32 / len;
+                    for q in 0..thick {
+                        c.blend((x + dx * f) as i32 + q, (y + k as f32) as i32, col, if q == 0 { 255 } else { 120 });
+                    }
+                }
+                // брызги у земли
+                if ph > 0.92 {
+                    c.blend(x as i32 - 1, r.ground as i32 - 1, col, 160);
+                    c.blend(x as i32 + 1, r.ground as i32 - 1, col, 160);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Передний план: туча, снег, сугроб, ветер — поверх котика.
+fn world_front(c: &mut Canvas, w: &World, r: Room, light: bool) {
+    let t = w.t as f32;
+    let u = r.unit;
+    if let Some(sky) = w.sky {
+        let (cx, cy, s) = cloud_at(w, r);
+        match sky {
+            Sky::Clouds | Sky::Rain => {
+                let (body, shade) = if light { (0xFFB4_BFCB, 0xFF94_A1AF) } else { (0xFFE9_EEF3, 0xFFC2_CBD5) };
+                cloud(c, cx, cy, s, body, shade);
+            }
+            Sky::Downpour => {
+                let (body, shade) = if light { (0xFF8E_9AA8, 0xFF73_7F8D) } else { (0xFFA9_B4C0, 0xFF8A_96A4) };
+                cloud(c, cx, cy, s, body, shade);
+            }
+            Sky::Fog => {
+                // туман: мягкие полосы поверх котика, медленно плывут
+                for i in 0..3u32 {
+                    let y = r.top + (r.ground - r.top) * (0.15 + 0.32 * i as f32);
+                    let drift = ((t / 2600.0 + i as f32 * 1.7).sin()) * r.w * 0.12;
+                    let col = if light { 0x4890_99A4 } else { 0x38D8_DEE6 };
+                    c.round_rect((r.x - r.w * 0.05 + drift) as i32, y as i32, (r.w * 1.1) as i32, (u * 0.1).max(3.0) as i32, u * 0.05, col);
+                }
+            }
+            Sky::Storm => {
+                // молния — короткая вспышка раз в 3,5 с
+                if (w.t % 3500) < 160 {
+                    let (lx, ly) = (cx + s * 0.1, cy + s * 0.2);
+                    c.poly(
+                        &[(lx, ly), (lx - s * 0.35, ly + s * 0.55), (lx - s * 0.05, ly + s * 0.55), (lx - s * 0.3, ly + s * 1.1), (lx + s * 0.3, ly + s * 0.4), (lx + s * 0.02, ly + s * 0.4), (lx + s * 0.2, ly)],
+                        0xFFFF_E066,
+                    );
+                }
+                cloud(c, cx, cy, s, 0xFF6E_7886, 0xFF55_5E6B);
+            }
+            Sky::Snow => {
+                // сугроб под котиком и снежинки
+                let (snow, drift_col) = if light { (0xFF9F_B6CF, 0xFFC4_D3E3) } else { (0xFFFF_FFFF, 0xE0F2_F6FA) };
+                c.ellipse(r.x + r.w * 0.5, r.ground, r.w * 0.46, (u * 0.05).max(2.0), drift_col);
+                let period = 2600.0;
+                for i in 0..10u32 {
+                    let ph = ((t + rnd(i, 3) * period) % period) / period;
+                    let base = r.x + r.w * (0.05 + 0.9 * (i as f32 + rnd(i, 4)) / 10.0);
+                    let sway = (t / 450.0 + i as f32).sin() * u * 0.04 + if w.wind { ph * u * 0.3 } else { 0.0 };
+                    let (x, y) = (base + sway, r.top - u * 0.15 + ph * (r.ground - r.top + u * 0.15));
+                    let rad = (u * if i % 3 == 0 { 0.035 } else { 0.025 }).max(1.0);
+                    c.ellipse(x, y, rad, rad, snow);
+                }
+            }
+            _ => {}
+        }
+    }
+    if w.wind {
+        // листик летит мимо котика
+        let ph = (w.t % 2300) as f32 / 2300.0;
+        let lx = r.x - u * 0.1 + ph * (r.w + u * 0.2);
+        let ly = r.top + (r.ground - r.top) * 0.45 + (t / 180.0).sin() * u * 0.08;
+        c.ellipse(lx, ly, (u * 0.06).max(1.5), (u * 0.035).max(1.0), 0xFFE0_8A3A);
+    }
 }
