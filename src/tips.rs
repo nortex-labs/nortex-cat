@@ -141,7 +141,8 @@ const fn r(key: &'static str, name: &'static str, val: u32, missing: u32) -> Reg
 
 const ADV: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const CDM: &str = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
-const SS: &str = r"Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy";
+const SEARCH: &str = r"Software\Microsoft\Windows\CurrentVersion\Search";
+const SS: &str =r"Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy";
 
 /// Системные параметры, которые меняются не реестром.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -186,7 +187,7 @@ const TWEAKS: &[TweakDef] = &[
         id: "ads",
         short: "реклама Windows",
         title: "Убрать рекламу и «советы» Windows",
-        why: "Пропадут предложения в Пуске, в Параметрах и на экране блокировки — меньше отвлекает и не ставит лишнего.",
+        why: "Пропадут предложения в Пуске и в Параметрах — меньше отвлекает, и Windows сама не ставит лишних программ.",
         regs: &[
             r(CDM, "SubscribedContent-338388Enabled", 0, 1),
             r(CDM, "SubscribedContent-338389Enabled", 0, 1),
@@ -196,6 +197,61 @@ const TWEAKS: &[TweakDef] = &[
             r(CDM, "SoftLandingEnabled", 0, 1),
             r(CDM, "SilentInstalledAppsEnabled", 0, 1),
         ],
+        sys: &[],
+        when: always,
+    },
+    TweakDef {
+        id: "bing",
+        short: "Bing в поиске",
+        title: "Искать в Пуске только на компьютере",
+        why: "Поиск в Пуске перестанет отправлять набранное в Bing и подмешивать сайты — найдёт программы и файлы быстрее.",
+        regs: &[r(SEARCH, "BingSearchEnabled", 0, 1), r(SEARCH, "CortanaConsent", 0, 1), r(r"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1)],
+        sys: &[],
+        when: always,
+    },
+    TweakDef {
+        id: "startrec",
+        short: "рекомендации в Пуске",
+        title: "Убрать рекомендации из Пуска",
+        why: "В Пуске пропадут «советы», предложения приложений и напоминания про учётную запись Microsoft — останется то, что ты закрепил.",
+        regs: &[r(ADV, "Start_IrisRecommendations", 0, 1), r(ADV, "Start_AccountNotifications", 0, 1)],
+        sys: &[],
+        when: always,
+    },
+    TweakDef {
+        id: "lockads",
+        short: "экран блокировки",
+        title: "Без советов на экране блокировки",
+        why: "На экране блокировки останутся картинка и часы, без «интересных фактов», советов и рекламы поверх.",
+        regs: &[r(CDM, "RotatingLockScreenOverlayEnabled", 0, 1), r(CDM, "SubscribedContent-338387Enabled", 0, 1)],
+        sys: &[],
+        when: always,
+    },
+    TweakDef {
+        id: "scoobe",
+        short: "«Давайте завершим настройку»",
+        title: "Не показывать «Давайте завершим настройку устройства»",
+        why: "После обновлений Windows больше не будет открывать на весь экран окно с предложениями OneDrive, Microsoft 365 и учётной записи.",
+        regs: &[r(r"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement", "ScoobeSystemSettingEnabled", 0, 1), r(CDM, "SubscribedContent-310093Enabled", 0, 1)],
+        sys: &[],
+        when: always,
+    },
+    TweakDef {
+        id: "onedriveads",
+        short: "реклама в Проводнике",
+        title: "Убрать рекламу OneDrive и Microsoft 365 в Проводнике",
+        why: "Проводник перестанет показывать сверху предложения купить место в OneDrive и подписку.",
+        regs: &[r(ADV, "ShowSyncProviderNotifications", 0, 1)],
+        sys: &[],
+        when: always,
+    },
+    TweakDef {
+        id: "copilot",
+        short: "кнопка Copilot",
+        title: "Убрать кнопку Copilot с панели задач",
+        why: "Кнопка занимает место на панели и случайно открывает Copilot. Понадобится — он есть в Пуске.",
+        // нет значения — кнопки нет (в новых Windows Copilot — обычная программа)
+        regs: &[r(ADV, "ShowCopilotButton", 0, 0)],
         sys: &[],
         when: always,
     },
@@ -780,6 +836,12 @@ fn tweak_locked(id: &str) -> bool {
                 .any(|k| k.starts_with("MicrosoftWindows.Client.WebExperience"));
             let ucpd = reg_dword(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\UCPD", "Start").is_some_and(|s| s != 4);
             policy || !installed || ucpd
+        }
+        // поиск в интернете уже выключен правилом
+        "bing" => {
+            test_root().is_none()
+                && (reg_dword(HKEY_CURRENT_USER, r"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions") == Some(1)
+                    || reg_dword(HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions") == Some(1))
         }
         _ => false,
     }
