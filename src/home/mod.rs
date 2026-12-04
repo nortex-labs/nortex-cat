@@ -195,6 +195,14 @@ enum Hit {
     UpdOne(u16),
     UpdStore,
     HealthScan,
+    /// Что занимает место: посмотреть, зайти в папку, назад, открыть папку.
+    SpaceScan,
+    SpaceInto(u32),
+    SpaceUp,
+    SpaceOpen,
+    /// Файл (вид: 0 — большие, 1 — одинаковые, 2 — «Загрузки»; номер; номер в группе).
+    SpaceShow(u8, u16, u16),
+    SpaceTrash(u8, u16, u16),
     WeekBack(i8),
     WeekFacts,
     NewsDay(i8),
@@ -535,6 +543,9 @@ struct Home {
     tip_confirm: Option<(u16, Instant)>,
     /// «Кошачья неделя»: сколько недель назад смотрим.
     week_back: u32,
+    /// «Что занимает место»: какая папка открыта и что ждёт подтверждения.
+    space_node: usize,
+    space_confirm: Option<((u8, u16, u16), Instant)>,
     /// Страницу только что открыли — пересчитать мусор.
     litter_seen: bool,
     /// Страница «Будильник»: список, звук, что ответил котик на фразу.
@@ -1192,7 +1203,7 @@ pub fn open(page: Option<Page>) {
             litter_total: 0,
             litter_busy: false,
             litter_done: None,
-            bin_confirm: None, tip_confirm: None, week_back: 0,
+            bin_confirm: None, tip_confirm: None, week_back: 0, space_node: 0, space_confirm: None,
             litter_seen: false,
             alarms: Vec::new(),
             alarm_sound: true,
@@ -1885,6 +1896,57 @@ fn click(hit: Hit) {
         }
         Hit::UpdStore => crate::win::open_uri("ms-windows-store://pdp/?productid=9NBLGGH4NNS1"),
         Hit::HealthScan => crate::health::scan(),
+        Hit::SpaceScan => {
+            crate::space::scan();
+            with_home(|h| h.space_node = 0);
+        }
+        Hit::SpaceInto(k) => {
+            with_home(|h| {
+                h.space_node = k as usize;
+                h.invalidate();
+            });
+        }
+        Hit::SpaceUp => {
+            let up = crate::space::view().report.and_then(|r| with_home(|h| r.nodes.get(h.space_node).and_then(|n| n.parent)).flatten());
+            with_home(|h| {
+                h.space_node = up.unwrap_or(0);
+                h.invalidate();
+            });
+        }
+        Hit::SpaceOpen => {
+            let path = crate::space::view().report.and_then(|r| with_home(|h| r.nodes.get(h.space_node).map(|n| n.path.clone())).flatten());
+            if let Some(p) = path.filter(|p| !p.is_empty()) {
+                crate::win::open_uri(&p);
+            }
+        }
+        Hit::SpaceShow(k, a, b) => {
+            if let Some((path, _)) = with_home(|h| pages::space_path(h, k, a, b)).flatten() {
+                fleas::reveal(&path);
+            }
+        }
+        Hit::SpaceTrash(k, a, b) => {
+            let id = (k, a, b);
+            let sure = with_home(|h| h.space_confirm.is_some_and(|(x, at)| x == id && at.elapsed() < Duration::from_secs(5))).unwrap_or(false);
+            if !sure {
+                with_home(|h| {
+                    h.space_confirm = Some((id, Instant::now()));
+                    h.invalidate();
+                });
+                return;
+            }
+            let got = with_home(|h| {
+                h.space_confirm = None;
+                pages::space_path(h, k, a, b).map(|p| (p, h.hwnd))
+            })
+            .flatten();
+            if let Some(((path, true), hwnd)) = got {
+                crate::space::trash(&path, hwnd);
+                if k == 2 {
+                    litter::recount();
+                }
+            }
+            with_home(|h| h.invalidate());
+        }
         Hit::WeekBack(d) => with_home(|h| {
             h.week_back = (h.week_back as i32 + d as i32).clamp(0, 9) as u32;
             h.invalidate();
@@ -2008,7 +2070,7 @@ pub fn render_page(
         litter_total: 25 << 30,
         litter_busy: false,
         litter_done: None,
-        bin_confirm: None, tip_confirm: None, week_back: 0,
+        bin_confirm: None, tip_confirm: None, week_back: 0, space_node: 0, space_confirm: None,
         litter_seen: false,
         alarms: demo_alarms(),
         alarm_sound: true,

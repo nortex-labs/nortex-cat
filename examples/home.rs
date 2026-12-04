@@ -121,6 +121,13 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
+    if only == "litter" && std::env::var_os("CLAUDECAT_SPACE_ROOT").is_some() {
+        claudecat::space::scan();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        while claudecat::space::view().scanning {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
     if only.is_empty() || only == "health" {
         claudecat::health::scan();
         for _ in 0..300 {

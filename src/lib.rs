@@ -33,6 +33,7 @@ pub mod ring;
 pub mod sched;
 pub mod scene;
 pub mod sensors;
+pub mod space;
 pub mod sprites;
 pub mod telegram;
 pub mod state;

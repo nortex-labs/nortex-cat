@@ -15,4 +15,6 @@ mod shop;
 mod ai;
 mod health;
 mod week;
+mod space;
+pub(in crate::home) use space::space_path;
 pub(in crate::home) use ai::toggle_agent;

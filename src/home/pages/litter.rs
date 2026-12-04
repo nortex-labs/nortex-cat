@@ -91,6 +91,9 @@ impl Home {
         }
         y += hb + gap;
 
+        // что занимает место
+        y = self.space_cards(c, x0, y, cw);
+
         // старое в «Загрузках»
         let top = r.downloads.len().min(8);
         let hd = p(44) + (top.max(1) as i32) * p(48) + p(56);
@@ -109,9 +112,13 @@ impl Home {
         for (i, o) in r.downloads.iter().take(top).enumerate() {
             let ry = y + p(42) + i as i32 * p(48);
             let (rx, rw, rh) = (x0 + p(6), cw - p(12), p(46));
-            if self.hit(rx, ry, rw, rh, Hit::OldFile(i as u16)) {
-                c.round_rect(rx, ry, rw, rh, p(9) as f32, self.pal.hover);
+            if self.hit(rx, ry, rw - p(140), rh, Hit::OldFile(i as u16)) {
+                c.round_rect(rx, ry, rw - p(140), rh, p(9) as f32, self.pal.hover);
             }
+            let id = (2u8, i as u16, 0u16);
+            let sure = self.space_confirm.is_some_and(|(k, at)| k == id && at.elapsed() < Duration::from_secs(5));
+            self.button(c, x0 + cw - pad - p(130), ry + p(7), p(130), p(32), if sure { "Точно?" } else { "В Корзину" }, sure, Hit::SpaceTrash(2, i as u16, 0));
+            let rw = rw - p(140);
             let is = p(22);
             let exe = !o.dir && o.name.to_lowercase().ends_with(".exe");
             match if exe { self.exe_icon(&o.path) } else { None } {
@@ -137,7 +144,7 @@ impl Home {
         }
         let by = y + hd - p(46);
         self.button(c, x0 + pad, by, p(200), p(32), "Открыть «Загрузки»", false, Hit::OpenDownloads);
-        text_w(c, "Котик отсюда ничего не удаляет. Нажми на файл — покажу его в папке.", self.fonts.small, x0 + pad + p(214), by + p(8), cw - 2 * pad - p(214), self.pal.sub);
+        text_w(c, "Нажми на файл — покажу его в папке. Убранное лежит в Корзине.", self.fonts.small, x0 + pad + p(214), by + p(8), cw - 2 * pad - p(214), self.pal.sub);
         y += hd + gap;
 
         // что не трогаем
