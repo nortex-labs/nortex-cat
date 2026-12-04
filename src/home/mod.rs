@@ -90,6 +90,7 @@ pub enum Page {
     Shop,
     Ai,
     Health,
+    Week,
 }
 
 /// Разделы боковой панели. Без страницы — «скоро».
@@ -105,6 +106,7 @@ const SECTIONS: &[(Option<Page>, &str, &str, Option<crate::toys::Toy>)] = &[
     (Some(Page::Cat), "Котик", "paw", None),
     (Some(Page::Ai), "Нейросети", "ai", Some(crate::toys::Toy::Claude)),
     (Some(Page::Tips), "Советы кота", "tips", Some(crate::toys::Toy::Tips)),
+    (Some(Page::Week), "Кошачья неделя", "news", Some(crate::toys::Toy::Week)),
     (Some(Page::Health), "Здоровье ПК", "health", Some(crate::toys::Toy::Health)),
     (Some(Page::Updates), "Обновления", "upd", Some(crate::toys::Toy::Updates)),
     (Some(Page::Tg), "Telegram", "tg", Some(crate::toys::Toy::Telegram)),
@@ -193,6 +195,10 @@ enum Hit {
     UpdOne(u16),
     UpdStore,
     HealthScan,
+    WeekBack(i8),
+    WeekFacts,
+    NewsDay(i8),
+    NewsHour(i8),
     HealthFix(u16),
 }
 
@@ -527,6 +533,8 @@ struct Home {
     bin_confirm: Option<Instant>,
     /// «Точно?» у «Удалить…» в Советах: какой совет и когда нажали.
     tip_confirm: Option<(u16, Instant)>,
+    /// «Кошачья неделя»: сколько недель назад смотрим.
+    week_back: u32,
     /// Страницу только что открыли — пересчитать мусор.
     litter_seen: bool,
     /// Страница «Будильник»: список, звук, что ответил котик на фразу.
@@ -740,6 +748,7 @@ impl Home {
             Page::Shop => self.shop_page(&mut c),
             Page::Ai => self.ai_page(&mut c),
             Page::Health => self.health_page(&mut c),
+            Page::Week => self.week_page(&mut c),
         };
         self.content_h = bottom + self.scroll + self.p(28);
         if self.content_h > h {
@@ -1183,7 +1192,7 @@ pub fn open(page: Option<Page>) {
             litter_total: 0,
             litter_busy: false,
             litter_done: None,
-            bin_confirm: None, tip_confirm: None,
+            bin_confirm: None, tip_confirm: None, week_back: 0,
             litter_seen: false,
             alarms: Vec::new(),
             alarm_sound: true,
@@ -1876,6 +1885,14 @@ fn click(hit: Hit) {
         }
         Hit::UpdStore => crate::win::open_uri("ms-windows-store://pdp/?productid=9NBLGGH4NNS1"),
         Hit::HealthScan => crate::health::scan(),
+        Hit::WeekBack(d) => with_home(|h| {
+            h.week_back = (h.week_back as i32 + d as i32).clamp(0, 9) as u32;
+            h.invalidate();
+        })
+        .unwrap_or(()),
+        Hit::WeekFacts => crate::week::set(|s| s.facts = !s.facts),
+        Hit::NewsDay(d) => crate::week::set(|s| s.news_day = (s.news_day as i32 + d as i32).rem_euclid(7) as u8),
+        Hit::NewsHour(d) => crate::week::set(|s| s.news_hour = (s.news_hour as i32 + d as i32).rem_euclid(24) as u8),
         Hit::HealthFix(i) => {
             let Some(pr) = crate::health::view().problems.get(i as usize).cloned() else { return };
             match pr.fix {
@@ -1884,6 +1901,14 @@ fn click(hit: Hit) {
                 crate::health::Fix::Open { uri, .. } => crate::win::open_uri(&uri),
                 crate::health::Fix::Litter => with_home(|h| {
                         h.page = Page::Litter;
+                        h.scroll = 0;
+                        h.content_h = 0;
+                        h.sync_page();
+                        h.invalidate();
+                    })
+                    .unwrap_or(()),
+                crate::health::Fix::Fleas => with_home(|h| {
+                        h.page = Page::Fleas;
                         h.scroll = 0;
                         h.content_h = 0;
                         h.sync_page();
@@ -1983,7 +2008,7 @@ pub fn render_page(
         litter_total: 25 << 30,
         litter_busy: false,
         litter_done: None,
-        bin_confirm: None, tip_confirm: None,
+        bin_confirm: None, tip_confirm: None, week_back: 0,
         litter_seen: false,
         alarms: demo_alarms(),
         alarm_sound: true,
@@ -2040,6 +2065,7 @@ pub fn render_page(
         Page::Shop => h.shop_page(&mut c),
         Page::Ai => h.ai_page(&mut c),
         Page::Health => h.health_page(&mut c),
+        Page::Week => h.week_page(&mut c),
     };
     let full = (bottom + px(28, dpi)).max(hh);
     let mut c = Canvas::new(w, full, h.pal.bg);
@@ -2059,6 +2085,7 @@ pub fn render_page(
         Page::Shop => h.shop_page(&mut c),
         Page::Ai => h.ai_page(&mut c),
         Page::Health => h.health_page(&mut c),
+        Page::Week => h.week_page(&mut c),
     };
     h.sidebar(&mut c, full);
     c

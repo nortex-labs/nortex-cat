@@ -22,7 +22,7 @@ use crate::win::{ensure_surface, wide, Surface};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
@@ -332,6 +332,15 @@ pub fn judge(typed: &str, lang: Lang, mut ok: impl FnMut(Lang, &str) -> bool) ->
 // ---------------------------------------------------------------- снаружи
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// «Кошачья неделя» считает нажатия, клики и путь мыши — перехват нужен и без свитчера.
+static COUNT: AtomicBool = AtomicBool::new(false);
+static KEYS_N: AtomicU64 = AtomicU64::new(0);
+static CLICKS: AtomicU64 = AtomicU64::new(0);
+/// Путь мыши в пикселях.
+static MOUSE_PX: AtomicU64 = AtomicU64::new(0);
+static MOUSE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Какие клавиши сейчас зажаты: автоповтор не считаем.
+static KEY_HELD: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static PAW: AtomicBool = AtomicBool::new(false);
 static TAB_EATEN: AtomicBool = AtomicBool::new(false);
 static GAME: AtomicBool = AtomicBool::new(false);
@@ -416,6 +425,23 @@ pub fn configure(on: bool, skip: &[String], hotkey: Option<crate::keys::Combo>) 
     *lock(&HOTKEY) = hotkey;
     post(&HOOK_THREAD, M_CONFIG);
     post(&WORK_THREAD, M_CONFIG);
+}
+
+/// Считать ли нажатия, клики и путь мыши (только числа, без самих клавиш).
+pub fn set_counting(on: bool) {
+    if COUNT.swap(on, Ordering::Relaxed) != on {
+        post(&HOOK_THREAD, M_CONFIG);
+        post(&WORK_THREAD, M_CONFIG);
+    }
+}
+
+/// Сколько набежало с прошлого раза: (нажатия, клики, путь мыши в пикселях).
+pub fn take_counts() -> (u64, u64, u64) {
+    (KEYS_N.swap(0, Ordering::Relaxed), CLICKS.swap(0, Ordering::Relaxed), MOUSE_PX.swap(0, Ordering::Relaxed))
+}
+
+fn hooked() -> bool {
+    ON.load(Ordering::Relaxed) || COUNT.load(Ordering::Relaxed)
 }
 
 /// Идёт игра или видео во весь экран — лапку не показываем.
@@ -720,7 +746,7 @@ impl Work {
     /// не ответил вовремя (под нагрузкой, после сна), и никак об этом не сообщает.
     /// Замечаем так: Windows получала ввод, а перехват его не видел.
     fn watch(&mut self) {
-        if !ON.load(Ordering::Relaxed) {
+        if !hooked() {
             self.ping = None;
             return;
         }
@@ -1041,7 +1067,14 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         // тестовому котику (своя папка настроек) чужие можно — так его проверяют
         let injected = k.flags & LLKHF_INJECTED != 0 && (k.dwExtraInfo == OWN || !TEST.load(Ordering::Relaxed));
         let down = wp as u32 == WM_KEYDOWN || wp as u32 == WM_SYSKEYDOWN;
-        if !injected {
+        if !injected && COUNT.load(Ordering::Relaxed) {
+            let (slot, bit) = ((k.vkCode as usize / 64) & 3, 1u64 << (k.vkCode % 64));
+            let was = if down { KEY_HELD[slot].fetch_or(bit, Ordering::Relaxed) } else { KEY_HELD[slot].fetch_and(!bit, Ordering::Relaxed) };
+            if down && was & bit == 0 {
+                KEYS_N.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !injected && ON.load(Ordering::Relaxed) {
             if k.vkCode == VK_TAB as u32 {
                 let mods = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|v| GetAsyncKeyState(*v as i32) < 0);
                 if down && !mods && PAW.load(Ordering::Relaxed) {
@@ -1066,7 +1099,28 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && current_hook() {
         HOOK_SEEN.store(tick(), Ordering::Relaxed);
-        if matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let m = &*(lp as *const MSLLHOOKSTRUCT);
+        if COUNT.load(Ordering::Relaxed) && m.flags & LLMHF_INJECTED == 0 {
+            match wp as u32 {
+                WM_MOUSEMOVE => {
+                    let at = ((m.pt.x as u32 as u64) << 32) | m.pt.y as u32 as u64;
+                    let prev = MOUSE_AT.swap(at, Ordering::Relaxed);
+                    if prev != u64::MAX {
+                        let (dx, dy) = ((prev >> 32) as u32 as i32 - m.pt.x, prev as u32 as i32 - m.pt.y);
+                        let d = ((dx as f32).powi(2) + (dy as f32).powi(2)).sqrt();
+                        // прыжок через экраны (телепорт курсора) не считаем
+                        if d < 2000.0 {
+                            MOUSE_PX.fetch_add(d as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                    CLICKS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+        if ON.load(Ordering::Relaxed) && matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
             // клик переносит курсор ввода — прошлые нажатия уже не про это место
             match buf_now() {
                 Some(mut b) => b.reset(),
@@ -1102,7 +1156,7 @@ fn hook_main(gen: u32) {
             *mouse = null_mut();
         };
         let sync = |kb: &mut HHOOK, mouse: &mut HHOOK, again: bool| {
-            let on = ON.load(Ordering::Relaxed);
+            let on = hooked();
             if !on || again {
                 unhook(kb, mouse);
             }

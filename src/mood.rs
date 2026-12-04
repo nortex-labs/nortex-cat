@@ -92,6 +92,7 @@ const KINDS: &[Kind] = &[
     k("litter", Anim::Scoop, 8, 0, &["Лоток переполнен!", "Пора убрать лоток", "Мусор копится…", "Уберёмся?"]),
     user(k("cleaned", Anim::Happy, 6, 0, &["Чистота!", "Лоток чистый!", "Вот это порядок!", "Мур, как чисто!"])),
     k("flea", Anim::Scratch, 8, 0, &["Кажется, блоха!", "Чешется что-то…", "Блоха! Глянь", "Кто-то подозрительный"]),
+    k("news", Anim::Box, 3600, 0, &["Свежая газета!", "Кошачья неделя!", "Почта пришла!"]),
     important(k("health", Anim::Sad, 10, 0, &["Компьютеру нехорошо", "Что-то не так с ПК", "Глянь «Здоровье ПК»"])),
     // Мяу-свитчер
     k("layout", Anim::Confused, 5, 300, &["Мяу? Раскладка!", "Это по-марсиански?", "Не та раскладка!", "Абракадабра!"]),
@@ -334,6 +335,16 @@ impl Mood {
 
     /// Текущая реакция, если она ещё не закончилась. Закончилась — следующая
     /// из очереди, если котик свободен.
+    /// Котик держит газету — забрать её (клик по котику). Была ли газета.
+    pub fn take_news(&mut self, now: Instant) -> bool {
+        self.expire(now);
+        if self.cur.as_ref().is_some_and(|r| r.key == "news") {
+            self.cur = None;
+            return true;
+        }
+        false
+    }
+
     pub fn current(&mut self, now: Instant) -> Option<&Reaction> {
         self.expire(now);
         let settled = self.free_since.is_none_or(|t| now.duration_since(t) >= GRACE);

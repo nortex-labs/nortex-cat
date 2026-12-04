@@ -14,4 +14,5 @@ mod eye;
 mod shop;
 mod ai;
 mod health;
+mod week;
 pub(in crate::home) use ai::toggle_agent;

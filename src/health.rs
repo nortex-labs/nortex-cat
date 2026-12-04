@@ -25,6 +25,8 @@ pub enum Fix {
     Open { label: &'static str, uri: String },
     /// Открыть Лоток котика.
     Litter,
+    /// Открыть Блохи (кто ест память).
+    Fleas,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -343,8 +345,52 @@ fn collect() -> (Vec<Problem>, Vec<(String, String)>) {
         });
     }
 
+    history(&crate::week::last_days(7), &mut probs, &mut checked);
+
     probs.sort_by_key(|p| !p.urgent);
     (probs, checked)
+}
+
+/// Перегрев видеокарты и нехватка памяти — по истории «Кошачьей недели».
+fn history(days: &[crate::week::Day], probs: &mut Vec<Problem>, checked: &mut Vec<(String, String)>) {
+    let ddmm = |d: u32| format!("{:02}.{:02}", d % 100, (d / 100) % 100);
+    if days.iter().all(|d| d.active < 600) {
+        checked.push(("Перегрев и память за неделю".into(), "Нет истории. Включи игрушку «Кошачья неделя» — котик будет следить и за этим.".into()));
+        return;
+    }
+    let hot: Vec<&crate::week::Day> = days.iter().filter(|d| d.gpu_hot >= 300).collect();
+    let tight: Vec<&crate::week::Day> = days.iter().filter(|d| d.ram_n >= 3600 && d.ram_hi * 2 >= d.ram_n).collect();
+    let max_t = days.iter().map(|d| d.gpu_temp_max).fold(0.0f32, f32::max);
+    checked.push((
+        format!("Перегрев и память за {}", count(days.len() as u64, "день", "дня", "дней")),
+        format!(
+            "{}. Память занята на 90% и выше больше половины времени: {}.",
+            if max_t > 0.0 { format!("Видеокарта — до {max_t:.0}°C, горячее 88°C дольше 5 минут: {}", count(hot.len() as u64, "день", "дня", "дней")) } else { "Температуру видеокарты Windows не показывает".to_string() },
+            count(tight.len() as u64, "день", "дня", "дней")
+        ),
+    ));
+    if hot.len() >= 2 {
+        probs.push(Problem {
+            id: format!("gpuhot:{}", hot.last().map_or(0, |d| d.date)),
+            title: format!("Видеокарта перегревается: {} за неделю", count(hot.len() as u64, "день", "дня", "дней")),
+            proof: hot.iter().rev().take(4).map(|d| format!("{} — до {:.0}°C, горячее 88°C — {}", ddmm(d.date), d.gpu_temp_max, crate::week::dur(d.gpu_hot))).collect(),
+            risk: "От жары видеокарта сбрасывает частоты (игры тормозят), а со временем быстрее изнашивается.".into(),
+            todo: "Почисти компьютер от пыли, проверь, что вентиляторы видеокарты крутятся и корпусу есть чем дышать. В играх поставь ограничение кадров — например, по частоте монитора.".into(),
+            fix: Fix::None,
+            urgent: false,
+        });
+    }
+    if tight.len() >= 4 {
+        probs.push(Problem {
+            id: format!("ram:{}", tight.last().map_or(0, |d| d.date)),
+            title: format!("Памяти не хватает: {} из {}", count(tight.len() as u64, "день", "дня", "дней"), days.len()),
+            proof: tight.iter().rev().take(4).map(|d| format!("{} — занято 90% и выше {} из {}", ddmm(d.date), crate::week::dur(d.ram_hi), crate::week::dur(d.ram_n))).collect(),
+            risk: "Когда память кончается, Windows сбрасывает её на диск — всё тормозит, программы закрываются сами.".into(),
+            todo: "Посмотри в Блохах, кто ест память, и закрой лишнее. Если не помогает — добавь планку памяти.".into(),
+            fix: Fix::Fleas,
+            urgent: false,
+        });
+    }
 }
 
 // ---------------------------------------------------------------- журнал событий

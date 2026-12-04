@@ -388,6 +388,8 @@ struct App {
     sense_tick: u32,
     /// Уведомление про Claude (клик ведёт к нему) или от котика.
     bubble_claude: bool,
+    /// Облачко «Кошачьей недели»: клик открывает газету.
+    bubble_week: bool,
     /// Насколько котик сейчас расширен влево под длинную фразу (лог. пиксели).
     grow: i32,
     /// Последняя измеренная фраза: (текст, dpi, ширина).
@@ -1158,10 +1160,10 @@ impl App {
         let (Some(l), true) = (self.layout, self.visible) else { return };
         self.ensure_sprites(&l);
         let (Some(fonts), Some(sprites)) = (self.fonts.as_ref(), self.sprites.as_ref()) else { return };
-        // заголовок целиком: облачко расширяется под него (до 480)
+        // заголовок и подпись целиком: облачко расширяется под них (до 580)
         let face_w = sprites.frame(face.key(), 0).map_or(0, |i| i.w);
-        let need = px(24, l.dpi) + face_w + fonts.width(title, true) + px(12, l.dpi);
-        let w = need.clamp(px(260, l.dpi), px(480, l.dpi));
+        let need = px(24, l.dpi) + face_w + fonts.width(title, true).max(fonts.width(sub, false)) + px(12, l.dpi);
+        let w = need.clamp(px(260, l.dpi), px(580, l.dpi));
         let h = px(56, l.dpi);
         let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let x = (l.x + l.w - w).min(sw - w - px(8, l.dpi)).max(px(8, l.dpi));
@@ -1319,8 +1321,15 @@ impl App {
             } else if d.petted {
                 // гладили — никуда не переключаемся
             } else {
-                // Клик по котику — к окну Claude, которое ждёт тебя (или последнему).
                 let now = Instant::now();
+                // котик принёс газету — открываем её
+                if self.mood.take_news(now) {
+                    self.bubble_week = false;
+                    unsafe { PostMessageW(self.hwnd, WM_APP_HOME, 12, 0) };
+                    self.render(now);
+                    return;
+                }
+                // Клик по котику — к окну Claude, которое ждёт тебя (или последнему).
                 if let Some(h) = self.claude_window() {
                     focus_window(h);
                 }
@@ -1626,6 +1635,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // клик по уведомлению — переходим к этому Claude
                 if let Some(h) = with_app(|a| {
                     a.hide_bubble();
+                    if a.bubble_week {
+                        a.bubble_week = false;
+                        a.mood.take_news(Instant::now());
+                        PostMessageW(a.hwnd, WM_APP_HOME, 12, 0);
+                        return None;
+                    }
                     if a.bubble_claude { a.claude_window() } else { None }
                 })
                 .flatten()
@@ -1681,6 +1696,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 9 => Some(home::Page::Updates),
                 10 => Some(home::Page::Shop),
                 11 => Some(home::Page::Health),
+                12 => Some(home::Page::Week),
                 _ => None,
             });
             return 0;
@@ -1716,6 +1732,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.mood.fire("layout", "Tab — исправлю".into(), now);
                 } else {
                     a.mood.fire("layoutfix", String::new(), now);
+                    if a.cfg.toys.has(Toy::Week) {
+                        crate::week::bump_fix();
+                    }
                 }
                 a.render(now);
             });
@@ -1790,6 +1809,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| a.last_house = Instant::now() - Duration::from_secs(5));
         }
         WM_DESTROY if !is_bubble => {
+            crate::week::flush();
             PostQuitMessage(0);
             return 0;
         }
@@ -1835,10 +1855,19 @@ fn sensors_tick() {
         // модель докачалась — занимаем клавишу
         a.sync_voice_key();
         let mut alerts = vec![a.mood.on_clock(clock, idle, now), a.mood.on_net(online, now)];
+        // «Кошачья неделя»: счётчики раз в секунду; перехват клавиш и мыши нужен ей и без свитчера
+        let week = a.cfg.toys.has(Toy::Week);
+        crate::switcher::set_counting(week);
+        if week {
+            crate::week::tick(idle);
+        }
         // лоток: итог уборки — в счётчик и «Чистота!»
         if let Some(d) = crate::litter::take_news() {
             a.cfg.litter_total += d.bytes;
             a.cfg.save();
+            if week {
+                crate::week::bump_cleaned(d.bytes);
+            }
             if d.bytes > 0 {
                 alerts.push(a.mood.fire("cleaned", crate::sensors::fmt_bytes(d.bytes), now));
             }
@@ -1852,8 +1881,24 @@ fn sensors_tick() {
             }
             // «блохи»: фоновый осмотр раз в минуту
             if let Some(r) = crate::fleas::latest() {
+                if week {
+                    crate::week::on_fleas(&r);
+                }
                 let sus: Vec<(String, String)> = r.progs.iter().filter(|p| p.suspicious).map(|p| (p.path.clone(), p.name.clone())).collect();
                 alerts.push(a.mood.on_fleas(&sus, now));
+            }
+            // «Кошачья неделя»: вечером факт, в выбранный день — газета. Только когда ты здесь.
+            if week && idle < 60 && !a.mood.dnd() && a.bubble.is_none() {
+                if crate::week::take_news(clock.weekday) {
+                    a.mood.fire("news", "Кликни — открою".into(), now);
+                    a.bubble_claude = false;
+                    a.show_bubble("Кошачья неделя готова", "Кликни — открою газету", Face::Happy, 12);
+                    a.bubble_week = true;
+                } else if let Some(f) = crate::week::take_fact() {
+                    a.bubble_claude = false;
+                    a.show_bubble(&f, "Факт дня · кликни — вся неделя", Face::Happy, 14);
+                    a.bubble_week = true;
+                }
             }
             // «Здоровье ПК»: проверка раз в 6 часов, о новой беде — один раз
             if a.cfg.toys.has(Toy::Health) {
@@ -1886,6 +1931,9 @@ fn sensors_tick() {
             s.sample();
             if slow {
                 let snap = s.snap.clone();
+                if week {
+                    crate::week::on_snapshot(&snap, idle < 60);
+                }
                 alerts.push(a.mood.on_snapshot(&snap, now));
                 alerts.push(a.mood.on_download(mood::newest_download(), now));
             }
@@ -2480,6 +2528,7 @@ fn page_code(p: &str) -> usize {
         "updates" => 9,
         "shop" => 10,
         "health" => 11,
+        "week" => 12,
         _ => 0,
     }
 }
@@ -2593,6 +2642,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             menu_pending: false,
             sense_tick: 0,
             bubble_claude: true,
+            bubble_week: false,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| {

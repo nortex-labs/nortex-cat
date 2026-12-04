@@ -101,6 +101,7 @@ impl Home {
                 Fix::DefenderUpdate => "Обновить базы".to_string(),
                 Fix::Open { label, .. } => label.to_string(),
                 Fix::Litter => "Открыть Лоток".to_string(),
+                Fix::Fleas => "Открыть Блохи".to_string(),
                 Fix::None => String::new(),
             };
             let main = matches!(pr.fix, Fix::DefenderUpdate | Fix::Litter) && !v.busy;

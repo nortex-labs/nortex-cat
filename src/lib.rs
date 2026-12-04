@@ -44,6 +44,7 @@ pub mod toys;
 pub mod updates;
 pub mod watch;
 pub mod weather;
+pub mod week;
 pub mod voice;
 pub mod win;
 pub mod wmi;
