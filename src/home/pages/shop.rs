@@ -57,6 +57,7 @@ impl Home {
             None if icon == "picker" => picker_icon(c, cx, cy, dpi),
             None if icon == "ocr" => ocr_icon(c, cx, cy, dpi),
             None if icon == "bright" => bright_icon(c, cx, cy, dpi),
+            None if icon == "health" => health_icon(c, cx, cy, dpi),
             None => c.paw(cx as f32, cy as f32, p(13) as f32, self.pal.accent),
         }
     }
@@ -73,6 +74,26 @@ fn keyboard_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
         }
     }
     c.ellipse(x + p(17.5), y - p(3.0), p(2.0), p(2.0), 0xFF38_D86A);
+}
+
+/// Значок «Здоровье ПК»: красное сердце с белой линией пульса.
+fn health_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32, cy as f32);
+    let red = 0xFFE5_4B4B;
+    c.ellipse(x - p(4.6), y - p(3.0), p(5.4), p(5.2), red);
+    c.ellipse(x + p(4.6), y - p(3.0), p(5.4), p(5.2), red);
+    c.poly(&[(x - p(9.9), y - p(1.6)), (x + p(9.9), y - p(1.6)), (x, y + p(9.5))], red);
+    // пульс
+    let w = p(1.0);
+    let pts = [(-8.0, 0.0), (-3.5, 0.0), (-1.8, -4.0), (0.6, 4.0), (2.4, -1.5), (3.6, 0.0), (8.0, 0.0)];
+    for s in pts.windows(2) {
+        let (a, b) = ((x + p(s[0].0), y + p(s[0].1)), (x + p(s[1].0), y + p(s[1].1)));
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let l = (dx * dx + dy * dy).sqrt().max(0.01);
+        let (nx, ny) = (-dy / l * w, dx / l * w);
+        c.poly(&[(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)], 0xFFFF_FFFF);
+    }
 }
 
 /// Значок «Яркость»: солнце-половинка, светлая и тёмная.

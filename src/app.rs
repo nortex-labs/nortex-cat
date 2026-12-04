@@ -1680,6 +1680,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 8 => Some(home::Page::Tips),
                 9 => Some(home::Page::Updates),
                 10 => Some(home::Page::Shop),
+                11 => Some(home::Page::Health),
                 _ => None,
             });
             return 0;
@@ -1853,6 +1854,15 @@ fn sensors_tick() {
             if let Some(r) = crate::fleas::latest() {
                 let sus: Vec<(String, String)> = r.progs.iter().filter(|p| p.suspicious).map(|p| (p.path.clone(), p.name.clone())).collect();
                 alerts.push(a.mood.on_fleas(&sus, now));
+            }
+            // «Здоровье ПК»: проверка раз в 6 часов, о новой беде — один раз
+            if a.cfg.toys.has(Toy::Health) {
+                crate::health::scan_if_old();
+                let new = crate::health::take_new();
+                if let Some(first) = new.first() {
+                    let more = if new.len() > 1 { format!(" и ещё {}", new.len() - 1) } else { String::new() };
+                    alerts.push(a.mood.fire("health", format!("{}{more}", first.title), now));
+                }
             }
             // «Лоток переполнен!»: от 1 ГБ — раз в неделю, от 5 ГБ — раз в день; только когда ты здесь
             if let Some(r) = crate::litter::latest() {
@@ -2469,6 +2479,7 @@ fn page_code(p: &str) -> usize {
         "tips" => 8,
         "updates" => 9,
         "shop" => 10,
+        "health" => 11,
         _ => 0,
     }
 }

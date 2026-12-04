@@ -18,6 +18,7 @@ pub enum Toy {
     Picker,
     Ocr,
     Bright,
+    Health,
 }
 
 pub struct Card {
@@ -79,6 +80,13 @@ pub const ALL: &[Card] = &[
         name: "Советы кота",
         about: "Смотрит настройки и программы: убирает рекламу Windows, советует замены. Всё возвращается кнопкой.",
         icon: "tips",
+    },
+    Card {
+        toy: Toy::Health,
+        code: "health",
+        name: "Здоровье ПК",
+        about: "Ищет то, что реально не так: синие экраны, умирающий диск, выключенный антивирус, давно без обновлений. С датами и одной кнопкой, что сделать. Всё хорошо — молчит.",
+        icon: "health",
     },
     Card {
         toy: Toy::Updates,

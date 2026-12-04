@@ -89,6 +89,7 @@ pub enum Page {
     Updates,
     Shop,
     Ai,
+    Health,
 }
 
 /// Разделы боковой панели. Без страницы — «скоро».
@@ -104,6 +105,7 @@ const SECTIONS: &[(Option<Page>, &str, &str, Option<crate::toys::Toy>)] = &[
     (Some(Page::Cat), "Котик", "paw", None),
     (Some(Page::Ai), "Нейросети", "ai", Some(crate::toys::Toy::Claude)),
     (Some(Page::Tips), "Советы кота", "tips", Some(crate::toys::Toy::Tips)),
+    (Some(Page::Health), "Здоровье ПК", "health", Some(crate::toys::Toy::Health)),
     (Some(Page::Updates), "Обновления", "upd", Some(crate::toys::Toy::Updates)),
     (Some(Page::Tg), "Telegram", "tg", Some(crate::toys::Toy::Telegram)),
     (Some(Page::Shop), "Магазин игрушек", "shop", None),
@@ -190,6 +192,8 @@ enum Hit {
     UpdAll,
     UpdOne(u16),
     UpdStore,
+    HealthScan,
+    HealthFix(u16),
 }
 
 // ---------------------------------------------------------------- цвета и шрифты
@@ -735,6 +739,7 @@ impl Home {
             Page::Updates => self.updates_page(&mut c),
             Page::Shop => self.shop_page(&mut c),
             Page::Ai => self.ai_page(&mut c),
+            Page::Health => self.health_page(&mut c),
         };
         self.content_h = bottom + self.scroll + self.p(28);
         if self.content_h > h {
@@ -905,6 +910,9 @@ impl Home {
         }
         if self.page == Page::Updates && !self.hwnd.is_null() {
             crate::updates::refresh_if_old();
+        }
+        if self.page == Page::Health && !self.hwnd.is_null() && crate::health::view().scanned.is_none() {
+            crate::health::scan();
         }
         if self.page == Page::Tips && !self.hwnd.is_null() && crate::tips::view().scanned.is_none() {
             crate::tips::scan();
@@ -1867,6 +1875,33 @@ fn click(hit: Hit) {
             }
         }
         Hit::UpdStore => crate::win::open_uri("ms-windows-store://pdp/?productid=9NBLGGH4NNS1"),
+        Hit::HealthScan => crate::health::scan(),
+        Hit::HealthFix(i) => {
+            let Some(pr) = crate::health::view().problems.get(i as usize).cloned() else { return };
+            match pr.fix {
+                crate::health::Fix::None => {}
+                crate::health::Fix::DefenderUpdate => crate::health::defender_update(),
+                crate::health::Fix::Open { uri, .. } => crate::win::open_uri(&uri),
+                crate::health::Fix::Litter => with_home(|h| {
+                        h.page = Page::Litter;
+                        h.scroll = 0;
+                        h.content_h = 0;
+                        h.sync_page();
+                        h.invalidate();
+                    })
+                    .unwrap_or(()),
+                crate::health::Fix::Restart => {
+                    let sure = with_home(|h| h.tip_confirm.is_some_and(|(k, at)| k == 1000 + i && at.elapsed() < Duration::from_secs(5))).unwrap_or(false);
+                    if sure {
+                        with_home(|h| h.tip_confirm = None);
+                        crate::health::restart();
+                    } else {
+                        with_home(|h| h.tip_confirm = Some((1000 + i, Instant::now())));
+                    }
+                }
+            }
+            with_home(|h| h.invalidate());
+        }
         Hit::TgOff => {
             let sure = with_home(|h| {
                 if h.tg_confirm.is_some() {
@@ -2004,6 +2039,7 @@ pub fn render_page(
         Page::Updates => h.updates_page(&mut c),
         Page::Shop => h.shop_page(&mut c),
         Page::Ai => h.ai_page(&mut c),
+        Page::Health => h.health_page(&mut c),
     };
     let full = (bottom + px(28, dpi)).max(hh);
     let mut c = Canvas::new(w, full, h.pal.bg);
@@ -2022,6 +2058,7 @@ pub fn render_page(
         Page::Updates => h.updates_page(&mut c),
         Page::Shop => h.shop_page(&mut c),
         Page::Ai => h.ai_page(&mut c),
+        Page::Health => h.health_page(&mut c),
     };
     h.sidebar(&mut c, full);
     c

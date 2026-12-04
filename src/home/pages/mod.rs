@@ -13,4 +13,5 @@ mod cat;
 mod eye;
 mod shop;
 mod ai;
+mod health;
 pub(in crate::home) use ai::toggle_agent;

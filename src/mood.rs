@@ -92,6 +92,7 @@ const KINDS: &[Kind] = &[
     k("litter", Anim::Scoop, 8, 0, &["Лоток переполнен!", "Пора убрать лоток", "Мусор копится…", "Уберёмся?"]),
     user(k("cleaned", Anim::Happy, 6, 0, &["Чистота!", "Лоток чистый!", "Вот это порядок!", "Мур, как чисто!"])),
     k("flea", Anim::Scratch, 8, 0, &["Кажется, блоха!", "Чешется что-то…", "Блоха! Глянь", "Кто-то подозрительный"]),
+    important(k("health", Anim::Sad, 10, 0, &["Компьютеру нехорошо", "Что-то не так с ПК", "Глянь «Здоровье ПК»"])),
     // Мяу-свитчер
     k("layout", Anim::Confused, 5, 300, &["Мяу? Раскладка!", "Это по-марсиански?", "Не та раскладка!", "Абракадабра!"]),
     user(k("layoutfix", Anim::Happy, 3, 0, &["Исправил!", "Мур, так лучше", "Вот, по-человечески"])),
@@ -129,7 +130,7 @@ fn fresh(key: &str) -> Duration {
         // важное
         "disk" | "netlost" | "battery" => 10 * 60,
         // погода и блохи
-        "storm" | "rain" | "snow" | "frost" | "heat" | "nice" | "flea" | "litter" => 30 * 60,
+        "storm" | "rain" | "snow" | "frost" | "heat" | "nice" | "flea" | "litter" | "health" => 30 * 60,
         // время суток, праздники, дни рождения — до конца дня
         "morning" | "night" | "friday" | "newyear" | "uptime" | "birthday" | "catbday" | "valentine" | "catday"
         | "march8" | "april1" | "progday" | "sept1" | "halloween" | "friday13" | "spring" | "summer" | "autumn"

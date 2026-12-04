@@ -121,10 +121,19 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
-    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Tips, "tips"), (Page::Updates, "updates"), (Page::Shop, "shop"), (Page::Ai, "ai")];
+    if only.is_empty() || only == "health" {
+        claudecat::health::scan();
+        for _ in 0..300 {
+            if claudecat::health::view().scanned.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Tips, "tips"), (Page::Updates, "updates"), (Page::Shop, "shop"), (Page::Ai, "ai"), (Page::Health, "health")];
     // витрина: часть игрушек включена
     let mut toys = claudecat::toys::Toys::default();
-    for t in [claudecat::toys::Toy::Claude, claudecat::toys::Toy::Weather, claudecat::toys::Toy::Holidays] {
+    for t in [claudecat::toys::Toy::Claude, claudecat::toys::Toy::Weather, claudecat::toys::Toy::Holidays, claudecat::toys::Toy::Health] {
         toys.set(t, true);
     }
     claudecat::toys::publish(&toys);
