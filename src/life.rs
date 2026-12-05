@@ -69,6 +69,10 @@ const AWAY_SLEEP: u64 = 180;
 const WALK_SPEED: f32 = 26.0;
 /// Дальше этого от своего места котик не уходит.
 const WANDER_MAX: i32 = 160;
+/// Короче этого не гуляет.
+const WALK_MIN: i32 = 30;
+/// Ближе этого к своему месту — уже дома.
+const HOME_NEAR: f32 = 3.0;
 
 pub struct Life {
     act: Act,
@@ -189,12 +193,29 @@ impl Life {
         let night = ctx.hour < 6;
         let morning = (6..10).contains(&ctx.hour);
         let evening = ctx.hour >= 22;
-        let can_walk = ctx.room.is_some_and(|(lo, hi)| hi - lo >= 30);
-        let far = self.wander.abs() > 90.0;
+        let secs = |s: u64| Duration::from_secs(s);
+        // Прогулка — это «сходить и вернуться»: дошёл — постоял, огляделся
+        // и пошёл обратно на своё место. Где бы ни остановился (Claude отвлёк,
+        // уснул в гостях) — потом тоже идёт домой.
+        if ctx.room.is_some() && self.wander.abs() > HOME_NEAR {
+            if self.act == Act::Walk {
+                let stops = [(Act::Look, 4, 9), (Act::Sniff, 3, 6), (Act::Sit, 3, 8), (Act::Wash, 3, 5)];
+                let (a, lo, hi) = stops[(self.rand() % stops.len() as u64) as usize];
+                let s = self.range(lo, hi);
+                self.set(a, now, secs(s));
+            } else {
+                self.target = 0.0;
+                self.set(Act::Walk, now, secs(30));
+            }
+            return;
+        }
+        // куда можно отойти: влево (плюс) и вправо (минус) от своего места
+        let (room_l, room_r) = ctx.room.map_or((0, 0), |(lo, hi)| (hi.min(WANDER_MAX), (-lo).min(WANDER_MAX)));
+        let can_walk = room_l.max(room_r) >= WALK_MIN;
         let weights: [(Act, u32); 8] = [
             (Act::Sit, 26),
             (Act::Look, 18),
-            (Act::Walk, if !can_walk { 0 } else if far { 40 } else if night { 4 } else { 24 }),
+            (Act::Walk, if !can_walk { 0 } else if night { 4 } else { 24 }),
             (Act::Wash, 7),
             (Act::Yawn, if night || evening || morning { 10 } else { 4 }),
             (Act::Sniff, if night { 2 } else { 6 }),
@@ -215,21 +236,16 @@ impl Life {
             }
             pick -= w;
         }
-        let secs = |s: u64| Duration::from_secs(s);
         match act {
             Act::Walk => {
-                let (lo, hi) = ctx.room.unwrap_or((0, 0));
-                let (lo, hi) = (lo.max(-WANDER_MAX), hi.min(WANDER_MAX));
-                let target = if far {
-                    // далеко ушёл — идёт к своему месту
-                    self.range(0, 30) as i32 * if self.wander > 0.0 { 1 } else { -1 }
-                } else {
-                    let dist = self.range(30, 120) as i32;
-                    let left = self.rand() % 2 == 0;
-                    let t = self.wander() + if left { dist } else { -dist };
-                    if t > hi || t < lo { self.wander() - if left { dist } else { -dist } } else { t }
+                // сторона — поровну, если место есть с обеих; иначе туда, где есть
+                let left = match (room_l >= WALK_MIN, room_r >= WALK_MIN) {
+                    (true, true) => self.rand() % 2 == 0,
+                    (l, _) => l,
                 };
-                self.target = target.clamp(lo, hi) as f32;
+                let side = if left { room_l } else { room_r };
+                let dist = self.range(WALK_MIN as u64, side.min(120) as u64) as f32;
+                self.target = if left { dist } else { -dist };
                 // время — с запасом, дойдёт раньше
                 self.set(Act::Walk, now, secs(30));
             }
@@ -310,6 +326,46 @@ mod tests {
             }
         });
         assert!(max_far > 30, "котик никуда не ходил");
+    }
+
+    /// Место у трея: гулять можно только влево — уходит и возвращается,
+    /// большую часть времени сидит у себя.
+    #[test]
+    fn goes_out_and_returns_home() {
+        let mut t = Instant::now();
+        let mut l = Life::with_seed(t, 21);
+        let c = Ctx { away: 0, hour: 14, room: Some((0, 400)) };
+        let (mut home, mut total, mut trips, mut max_far) = (0u32, 0u32, 0u32, 0);
+        let mut was_home = true;
+        run(&mut l, &mut t, 4 * 3600, c, |_, l| {
+            let w = l.wander();
+            total += 1;
+            max_far = max_far.max(w);
+            let at_home = w == 0;
+            if at_home {
+                home += 1;
+                if !was_home {
+                    trips += 1;
+                }
+            }
+            was_home = at_home;
+        });
+        assert!(max_far >= 60 && max_far <= WANDER_MAX, "далеко ли ходил: {max_far}");
+        assert!(trips > 30, "мало возвращений: {trips}");
+        assert!(home * 100 / total > 60, "дома меньше 60% времени: {home}/{total}");
+    }
+
+    /// Место с обеих сторон — ходит и туда, и туда.
+    #[test]
+    fn walks_both_ways() {
+        let mut t = Instant::now();
+        let mut l = Life::with_seed(t, 33);
+        let (mut left, mut right) = (0, 0);
+        run(&mut l, &mut t, 4 * 3600, ctx(0, 14), |_, l| {
+            left = left.max(l.wander());
+            right = right.min(l.wander());
+        });
+        assert!(left > 30 && right < -30, "влево {left}, вправо {right}");
     }
 
     #[test]

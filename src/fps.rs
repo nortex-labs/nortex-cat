@@ -94,12 +94,21 @@ pub fn ensure(want: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
     let _ = std::fs::create_dir_all(crate::config::data_dir());
     let args = format!("fps-helper {} \"{}\"", std::process::id(), fps_file().display());
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    let (verb, file, par) = (crate::win::wide("runas"), crate::win::wide(&exe.to_string_lossy()), crate::win::wide(&args));
-    let r = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), par.as_ptr(), null(), 0) };
-    if r as usize > 32 {
-        LAUNCHED.store(now.max(1), Ordering::Relaxed);
-    }
+    // Запрос прав висит, пока человек не ответит. Ждём его в фоне: иначе котик
+    // всё это время занят и, например, Котоглаз не выключается по клавише.
+    LAUNCHED.store(now.max(1), Ordering::Relaxed);
+    std::thread::spawn(move || {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let (verb, file, par) = (crate::win::wide("runas"), crate::win::wide(&exe.to_string_lossy()), crate::win::wide(&args));
+        let r = unsafe {
+            CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+            ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), par.as_ptr(), null(), 0)
+        };
+        if r as usize <= 32 {
+            LAUNCHED.store(0, Ordering::Relaxed); // отказали — в следующий раз спросим снова
+        }
+    });
 }
 
 // ---------------------------------------------------------------- помощник

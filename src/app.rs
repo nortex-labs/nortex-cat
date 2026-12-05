@@ -63,6 +63,8 @@ const HOTKEY_OCR: i32 = 5;
 /// `pick::AREA` (текст в коробке в lParam) или 0.
 const WM_APP_PICK: u32 = WM_APP + 10;
 const T_VOICE: usize = 5;
+/// Нажали клавишу Котоглаза, когда котик был занят, — повторяем, а не теряем.
+const T_EYE_RETRY: usize = 6;
 const WM_APP_VOICE: u32 = WM_APP + 4;
 /// Пришло из Telegram (в коробке `telegram::Incoming`).
 const WM_APP_TG: u32 = WM_APP + 5;
@@ -1605,6 +1607,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     None
                 }
                 T_VOICE => with_app(|a| a.voice_tick()),
+                T_EYE_RETRY => {
+                    if try_change_overlay(|o| o.on = !o.on) {
+                        KillTimer(hwnd, T_EYE_RETRY);
+                    }
+                    None
+                }
                 T_DBL => {
                     KillTimer(hwnd, T_DBL);
                     if with_app(|a| std::mem::take(&mut a.menu_pending)).unwrap_or(false) {
@@ -1792,7 +1800,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 0;
         }
         WM_HOTKEY if wp as i32 == HOTKEY_EYE => {
-            change_overlay(|o| o.on = !o.on);
+            if !try_change_overlay(|o| o.on = !o.on) {
+                SetTimer(hwnd, T_EYE_RETRY, 150, None);
+            }
             return 0;
         }
         WM_APP_FG => {
@@ -2483,14 +2493,22 @@ pub(crate) fn overlay_state() -> Option<(crate::config::Overlay, bool)> {
 
 /// Меняет настройки Котоглаза, сохраняет их и сразу перерисовывает плашку.
 pub(crate) fn change_overlay(f: impl FnOnce(&mut crate::config::Overlay)) {
-    with_app(|a| {
+    try_change_overlay(f);
+}
+
+/// То же; false — котик был занят и ничего не поменялось.
+fn try_change_overlay(f: impl FnOnce(&mut crate::config::Overlay)) -> bool {
+    let fps = with_app(|a| {
         f(&mut a.cfg.overlay);
         a.cfg.save();
         a.try_hotkey();
-        crate::fps::ensure(a.cfg.overlay.on && a.cfg.overlay.has("fps"));
+        a.cfg.overlay.on && a.cfg.overlay.has("fps")
     });
+    let Some(fps) = fps else { return false };
+    crate::fps::ensure(fps);
     home::eye_changed();
     sensors_now();
+    true
 }
 
 unsafe fn register(class: &str, hinst: HINSTANCE) {
