@@ -392,6 +392,11 @@ struct App {
     bubble_claude: bool,
     /// Облачко «Кошачьей недели»: клик открывает газету.
     bubble_week: bool,
+    /// Облачко «Где ты живёшь?»: клик открывает страницу «Котик».
+    bubble_city: bool,
+    /// Первое знакомство: какую подсказку показать следующей (0 — всё показано) и когда.
+    hello: u8,
+    hello_at: Instant,
     /// Насколько котик сейчас расширен влево под длинную фразу (лог. пиксели).
     grow: i32,
     /// Последняя измеренная фраза: (текст, dpi, ширина).
@@ -410,7 +415,7 @@ impl App {
     /// Занимает горячую клавишу Котоглаза. Если её держит другая программа,
     /// пробуем снова раз в секунду.
     fn try_hotkey(&mut self) {
-        let want = self.cfg.overlay.hotkey.clone();
+        let want = if self.cfg.toys.has(Toy::Eye) { self.cfg.overlay.hotkey.clone() } else { String::new() };
         if self.hotkey_ok && self.hotkey == want {
             return;
         }
@@ -913,10 +918,35 @@ impl App {
         }
     }
 
+    /// Первое знакомство: три подсказки по очереди, когда ты у компьютера.
+    fn hello_tick(&mut self, idle: u64, now: Instant) {
+        if self.hello == 0 || now < self.hello_at || idle >= 60 || self.bubble.is_some() || self.mood.dnd() {
+            return;
+        }
+        crate::mood::note(&format!("знакомство: подсказка {} (виден: {})", self.hello, self.visible));
+        self.bubble_claude = false;
+        self.bubble_week = false;
+        let secs = 9;
+        match self.hello {
+            1 => self.show_bubble("Мяу! Теперь я живу у тебя", "Зажми на мне мышку — помурчу", Face::Happy, secs),
+            2 => self.show_bubble("Правый клик по мне — меню", "Там Кошкин дом и Магазин игрушек", Face::Happy, secs),
+            _ => {
+                if self.cfg.city.is_none() && self.cfg.toys.has(Toy::Weather) {
+                    self.show_bubble("Где ты живёшь?", "Кликни — покажу погоду над собой", Face::Happy, 14);
+                    self.bubble_city = true;
+                }
+                self.hello = 0;
+                return;
+            }
+        }
+        self.hello += 1;
+        self.hello_at = now + Duration::from_secs(secs + 2);
+    }
+
     /// Передать настройки Мяу-свитчера его потокам.
     fn sync_switcher(&self) {
         let combo = crate::keys::Combo::parse(&self.cfg.sw_hotkey);
-        crate::switcher::configure(self.cfg.sw_on, &self.cfg.sw_skip, combo);
+        crate::switcher::configure(self.cfg.sw_on && self.cfg.toys.has(Toy::Switch), &self.cfg.sw_skip, combo);
     }
 
     fn tg_tick(&mut self) {
@@ -1002,7 +1032,9 @@ impl App {
         if !self.visible {
             return;
         }
-        let d = self.display(now);
+        let world = self.world();
+        let mut d = self.display(now);
+        d.anim = world.dress(d.anim);
         if d.anim != self.anim {
             let urgent = matches!(d.anim, Anim::Alert | Anim::Happy | Anim::Sad | Anim::Meow | Anim::Wake)
                 || self.mood.current(now).is_some()
@@ -1015,7 +1047,6 @@ impl App {
                 self.trimmed = false;
             }
         }
-        let world = self.world();
         // дождь, снег и ветер двигаются плавно, даже когда котик спит
         let ms = if world.moving() { self.anim.frame_ms().min(if world.busy() { WORLD_FAST_MS } else { WORLD_MS }) } else { self.anim.frame_ms() };
         self.set_interval(ms);
@@ -1159,6 +1190,7 @@ impl App {
     }
 
     fn show_bubble(&mut self, title: &str, sub: &str, face: Face, secs: u64) {
+        self.bubble_city = false;
         let (Some(l), true) = (self.layout, self.visible) else { return };
         self.ensure_sprites(&l);
         let (Some(fonts), Some(sprites)) = (self.fonts.as_ref(), self.sprites.as_ref()) else { return };
@@ -1393,16 +1425,18 @@ unsafe fn show_menu(hwnd: HWND) {
         return;
     };
     let (place, dpi) = menu_place();
-    let (eye_on, eye_key, claude, toys) =
-        with_app(|a| (a.cfg.overlay.on, a.cfg.overlay.hotkey.clone(), a.cfg.toys.has(Toy::Claude), a.cfg.toys.count())).unwrap_or_default();
+    let (eye_on, eye_key, eye, claude, dbl, toys) = with_app(|a| {
+        (a.cfg.overlay.on, a.cfg.overlay.hotkey.clone(), a.cfg.toys.has(Toy::Eye), a.cfg.toys.has(Toy::Claude), a.cfg.dbl_term, a.cfg.toys.count())
+    })
+    .unwrap_or_default();
     let shop_hint = if toys == 0 { String::new() } else { format!("включено {toys}") };
-    let mut items = vec![
-        menu::Item::new(IDM_HOME, "Кошкин дом"),
-        menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key),
-        menu::Item::new(IDM_SHOP, "Магазин игрушек").hint(&shop_hint),
-    ];
+    let mut items = vec![menu::Item::new(IDM_HOME, "Кошкин дом").hint(if dbl { "" } else { "2× клик" })];
+    if eye {
+        items.push(menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key));
+    }
+    items.push(menu::Item::new(IDM_SHOP, "Магазин игрушек").hint(&shop_hint));
     if claude {
-        items.push(menu::Item::new(IDM_OPEN, "Открыть терминал…").hint("2× клик"));
+        items.push(menu::Item::new(IDM_OPEN, "Открыть терминал…").hint(if dbl { "2× клик" } else { "" }));
     }
     items.extend([
         menu::Item::sep(),
@@ -1616,7 +1650,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_DBL => {
                     KillTimer(hwnd, T_DBL);
                     if with_app(|a| std::mem::take(&mut a.menu_pending)).unwrap_or(false) {
-                        if crate::toys::on(Toy::Claude) {
+                        if crate::toys::on(Toy::Claude) && dbl_term() {
                             show_terminals();
                         } else {
                             home::open(None);
@@ -1647,6 +1681,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         a.bubble_week = false;
                         a.mood.take_news(Instant::now());
                         PostMessageW(a.hwnd, WM_APP_HOME, 12, 0);
+                        return None;
+                    }
+                    if std::mem::take(&mut a.bubble_city) {
+                        PostMessageW(a.hwnd, WM_APP_HOME, 2, 0);
                         return None;
                     }
                     if a.bubble_claude { a.claude_window() } else { None }
@@ -1894,8 +1932,10 @@ fn sensors_tick() {
                 if week {
                     crate::week::on_fleas(&r);
                 }
-                let sus: Vec<(String, String)> = r.progs.iter().filter(|p| p.suspicious).map(|p| (p.path.clone(), p.name.clone())).collect();
-                alerts.push(a.mood.on_fleas(&sus, now));
+                if a.cfg.toys.has(Toy::Fleas) {
+                    let sus: Vec<(String, String)> = r.progs.iter().filter(|p| p.suspicious).map(|p| (p.path.clone(), p.name.clone())).collect();
+                    alerts.push(a.mood.on_fleas(&sus, now));
+                }
             }
             // «Кошачья неделя»: вечером факт, в выбранный день — газета. Только когда ты здесь.
             if week && idle < 60 && !a.mood.dnd() && a.bubble.is_none() {
@@ -1920,7 +1960,7 @@ fn sensors_tick() {
                 }
             }
             // «Лоток переполнен!»: от 1 ГБ — раз в неделю, от 5 ГБ — раз в день; только когда ты здесь
-            if let Some(r) = crate::litter::latest() {
+            if let Some(r) = crate::litter::latest().filter(|_| a.cfg.toys.has(Toy::Litter)) {
                 let junk = r.junk();
                 let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 if crate::litter::nag_due(junk, unix.saturating_sub(a.cfg.litter_nag)) && idle < 60 && !a.mood.dnd() && !home::is_open() {
@@ -1930,6 +1970,7 @@ fn sensors_tick() {
                 }
             }
         }
+        a.hello_tick(idle, now);
         // игра, звонок, зависание, установка, кино — раз в 2 секунды
         if a.sense_tick % 2 == 0 {
             let world = a.watcher.look();
@@ -2462,6 +2503,16 @@ pub(crate) fn set_toy(t: Toy, on: bool) {
             Toy::Holidays => a.mood.holidays = on,
             Toy::Weather => a.weather.tick(a.cfg.city.as_ref().filter(|_| on), true),
             Toy::Claude if !on => a.state = State::new(),
+            Toy::Switch => a.sync_switcher(),
+            Toy::Eye => {
+                if !on {
+                    a.cfg.overlay.on = false;
+                    a.cfg.save();
+                }
+                a.try_hotkey();
+            }
+            Toy::Fleas | Toy::Week if on => crate::fleas::start(),
+            Toy::Litter if on => crate::litter::start(),
             Toy::Keyboard => {
                 crate::awake::listen(a.hwnd, WM_APP_AWAKE, on);
                 if !on && crate::awake::is_on() {
@@ -2472,6 +2523,23 @@ pub(crate) fn set_toy(t: Toy, on: bool) {
         }
         crate::mood::note(&format!("магазин: {} {}", t.code(), if on { "включена" } else { "выключена" }));
         a.render(Instant::now());
+    });
+    if t == Toy::Eye && !on {
+        crate::fps::ensure(false);
+        home::eye_changed();
+        sensors_now();
+    }
+}
+
+/// Двойной клик по котику открывает терминал (а не Кошкин дом).
+pub(crate) fn dbl_term() -> bool {
+    with_app(|a| a.cfg.dbl_term).unwrap_or(false)
+}
+
+pub(crate) fn set_dbl_term(on: bool) {
+    with_app(|a| {
+        a.cfg.dbl_term = on;
+        a.cfg.save();
     });
 }
 
@@ -2598,6 +2666,7 @@ pub fn run_with(demo: bool, open_home: bool) {
         TASKBAR_MSG.store(RegisterWindowMessageW(tb.as_ptr()), Ordering::Relaxed);
 
         let mut cfg = Config::load();
+        let fresh = cfg.born == 0;
         // день, когда котик поселился у тебя, — его день рождения
         if cfg.born == 0 {
             cfg.born = Clock::now().date();
@@ -2661,6 +2730,9 @@ pub fn run_with(demo: bool, open_home: bool) {
             sense_tick: 0,
             bubble_claude: true,
             bubble_week: false,
+            bubble_city: false,
+            hello: if fresh || std::env::var_os("CLAUDECAT_HELLO").is_some() { 1 } else { 0 },
+            hello_at: now + Duration::from_secs(4),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| {
@@ -2672,9 +2744,13 @@ pub fn run_with(demo: bool, open_home: bool) {
             a.on_frame();
         });
         SetTimer(hwnd, T_SENSORS, 1000, None);
-        crate::fleas::start();
-        crate::litter::start();
         with_app(|a| {
+            if a.cfg.toys.has(Toy::Fleas) || a.cfg.toys.has(Toy::Week) {
+                crate::fleas::start();
+            }
+            if a.cfg.toys.has(Toy::Litter) {
+                crate::litter::start();
+            }
             crate::toys::publish(&a.cfg.toys);
             a.mood.holidays = a.cfg.toys.has(Toy::Holidays);
             let token = if a.cfg.toys.has(Toy::Telegram) { a.cfg.tg_token.clone() } else { String::new() };

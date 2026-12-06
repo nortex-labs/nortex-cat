@@ -42,6 +42,8 @@ pub enum Anim {
     Facepalm,
     Call,
     Umbrella,
+    /// Идёт дождь: котик спокойно сидит под зонтиком (первые два кадра «Дождя»).
+    Rainy,
     Cold,
     Sun,
     Dance,
@@ -137,6 +139,7 @@ impl Anim {
             Anim::Facepalm => "Рука-лицо",
             Anim::Call => "Звонок",
             Anim::Umbrella => "Дождь",
+            Anim::Rainy => "Под зонтиком",
             Anim::Cold => "Холодно",
             Anim::Sun => "Солнышко",
             Anim::Dance => "Танцует",
@@ -184,7 +187,7 @@ impl Anim {
             Anim::Game => "game",
             Anim::Facepalm => "facepalm",
             Anim::Call => "call",
-            Anim::Umbrella => "umbrella",
+            Anim::Umbrella | Anim::Rainy => "umbrella",
             Anim::Cold => "cold",
             Anim::Sun => "sun",
             Anim::Dance => "dance",
@@ -267,6 +270,7 @@ impl Anim {
             Anim::Facepalm => &[(0, 6, 0), (1, 8, 0), (2, 8, 0), (3, 8, 0)],
             Anim::Call => &[(0, 5, 0), (1, 5, 0), (2, 5, 0), (3, 5, 0)],
             Anim::Umbrella => &[(0, 8, 0), (1, 8, 0), (2, 4, 0), (3, 4, 0)],
+            Anim::Rainy => &[(0, 40, 0), (1, 12, 0), (0, 30, 0), (1, 8, 0)],
             Anim::Cold => &[(0, 3, 0), (1, 3, 0), (2, 3, 0), (3, 3, 0)],
             Anim::Sun => &[(0, 8, 0), (1, 8, 0), (2, 8, 0), (3, 8, 0)],
             Anim::Dance => &[(0, 3, 0), (1, 3, 0), (2, 3, 0), (3, 3, 0)],
@@ -306,6 +310,9 @@ mod tests {
             for &(f, _, _) in anim.steps() {
                 assert!((f as usize) < n, "{anim:?}: кадр {f} из {n}");
             }
+        }
+        for &(f, _, _) in Anim::Rainy.steps() {
+            assert!((f as usize) < m.count(Anim::Rainy.key()), "Rainy: кадр {f}");
         }
         for face in ["face_happy", "face_alert", "face_sad"] {
             assert_eq!(m.count(face), 1, "{face}");

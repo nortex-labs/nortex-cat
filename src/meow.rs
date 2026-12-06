@@ -1,11 +1,10 @@
-//! Голос котика: мяуканье, мурлыканье и ворчание, собранные из гармоник
-//! прямо в коде (своих звуков кошки в Windows нет, а файлы с собой не носим).
+//! Голос котика — мультяшный: высокий чистый «мью!», тон взлетает и мягко
+//! опускается, как у котёнка из мультика. Звук собирается в коде из
+//! нескольких чистых тонов: без хрипа, шума дыхания и резких призвуков,
+//! чтобы уведомление не пугало.
 //!
-//! Голос — сумма гармоник основного тона, громкость каждой задают
-//! «форманты» (как рот открывается: м-и-а-у). Чтобы котик не звучал как
-//! запись, каждый раз немного меняются высота, длина и дрожание голоса,
-//! тон чуть «гуляет», слышно дыхание. «Мрр» в начале — голос, прерывистый
-//! ~22 раза в секунду при закрытом рте. Ворчание — низкий тон с дрожью.
+//! Чтобы котик не звучал как одна и та же запись, каждый раз чуть
+//! меняются высота и длина.
 
 use std::f32::consts::TAU;
 use std::sync::Mutex;
@@ -30,8 +29,9 @@ pub enum Voice {
     Alert,
 }
 
-/// Громкость уведомлений: тише системных сигналов (Будильник — громче).
-const QUIET: f32 = 0.3;
+/// Громкость уведомлений: как системный сигнал Windows (около −22 LUFS), Будильник — заметнее.
+const QUIET: f32 = 0.16;
+const LOUD: f32 = 0.3;
 
 /// Сыграть, не дожидаясь конца (поверх прошлого звука котика).
 pub fn play(v: Voice) {
@@ -52,200 +52,143 @@ pub fn play(v: Voice) {
 fn voice(v: Voice, seed: u32) -> Vec<f32> {
     let mut rng = Noise(seed);
     let mut j = |spread: f32| 1.0 + spread * rng.next();
-    let (p, d) = (j(0.05), j(0.08));
+    let (p, d) = (j(0.04), j(0.08));
     let mut out = match v {
-        Voice::Meow => call(&Call::meow(p, d), seed),
+        Voice::Meow => mew(&Mew::meow(p, d)),
         Voice::Urgent => {
-            let mut a = call(&Call::meow(p * 1.18, d * 0.8), seed);
-            gap(&mut a, 0.11);
-            a.extend(call(&Call::meow(p * 1.3, d), seed ^ 0x55));
+            let mut a = mew(&Mew::meow(p * 1.08, d * 0.8));
+            gap(&mut a, 0.09);
+            a.extend(mew(&Mew::meow(p * 1.16, d * 0.9)));
             a
         }
         Voice::Grumble => {
-            let mut a = call(&Call::meow(p * 0.92, d), seed);
-            gap(&mut a, 0.08);
-            a.extend(grumble(d, seed));
+            let mut a = mew(&Mew::meow(p * 0.94, d));
+            gap(&mut a, 0.06);
+            a.extend(hmph(d));
             a
         }
-        Voice::Happy => call(&Call::happy(p, d), seed),
-        Voice::Need => {
-            let mut a = call(&Call::question(p * 1.05, d * 0.75), seed);
-            gap(&mut a, 0.14);
-            a.extend(call(&Call::meow(p * 1.15, d * 0.8), seed ^ 0x77));
+        Voice::Happy => {
+            // «мью-мью!»
+            let mut a = mew(&Mew::chirp(p, d));
+            gap(&mut a, 0.04);
+            a.extend(mew(&Mew::chirp(p * 1.1, d * 1.15)));
             a
         }
-        Voice::Sad => call(&Call::sad(p, d), seed),
-        Voice::Alert => call(&Call::question(p, d), seed),
+        Voice::Need => mew(&Mew::question(p, d)),
+        Voice::Sad => mew(&Mew::sad(p, d)),
+        Voice::Alert => mew(&Mew::question(p * 1.05, d * 0.85)),
     };
     let peak = match v {
-        Voice::Meow | Voice::Urgent | Voice::Grumble => 0.5,
+        Voice::Meow | Voice::Urgent | Voice::Grumble => LOUD,
         _ => QUIET,
     };
     normalize(&mut out, peak);
     out
 }
 
-/// Как звучит одно «мяу»: кривые по времени t ∈ [0, 1].
-struct Call {
+/// Одно мультяшное «мью»: длина, тон (Гц) и «открытость рта» 0..1 по времени t ∈ [0, 1].
+struct Mew {
     dur: f32,
-    /// Основной тон, Гц.
     pitch: Vec<(f32, f32)>,
-    /// Первая и вторая форманты (рот: «м» → «а» → «у»).
-    f1: Vec<(f32, f32)>,
-    f2: Vec<(f32, f32)>,
-    /// Громкость.
-    env: Vec<(f32, f32)>,
-    /// Сколько секунд в начале — «мрр».
-    trill: f32,
-    /// Дрожание голоса: частота (Гц) и глубина.
-    vib: (f32, f32),
-    /// Дыхание и хрипотца.
-    breath: f32,
+    open: Vec<(f32, f32)>,
 }
 
-impl Call {
-    fn scaled(mut self, p: f32, d: f32) -> Call {
+impl Mew {
+    fn scaled(mut self, p: f32, d: f32) -> Mew {
         self.dur *= d;
-        for pt in &mut self.pitch {
-            pt.1 *= p;
-        }
-        let s = p.sqrt();
-        for pt in self.f1.iter_mut().chain(self.f2.iter_mut()) {
-            pt.1 *= s;
-        }
+        self.pitch.iter_mut().for_each(|x| x.1 *= p);
         self
     }
 
-    fn meow(p: f32, d: f32) -> Call {
-        Call {
-            dur: 0.7,
-            pitch: vec![(0.0, 430.0), (0.12, 520.0), (0.38, 780.0), (0.62, 700.0), (1.0, 440.0)],
-            f1: vec![(0.0, 300.0), (0.15, 520.0), (0.4, 950.0), (0.7, 800.0), (1.0, 420.0)],
-            f2: vec![(0.0, 1300.0), (0.15, 2300.0), (0.4, 1700.0), (0.7, 1300.0), (1.0, 900.0)],
-            env: vec![(0.0, 0.0), (0.06, 0.55), (0.2, 1.0), (0.7, 0.85), (1.0, 0.0)],
-            trill: 0.0,
-            vib: (6.0, 0.012),
-            breath: 0.035,
+    /// «Мью!»: тон взлетает и мягко опускается.
+    fn meow(p: f32, d: f32) -> Mew {
+        Mew {
+            dur: 0.42,
+            pitch: vec![(0.0, 640.0), (0.3, 900.0), (0.65, 820.0), (1.0, 600.0)],
+            open: vec![(0.0, 0.1), (0.3, 0.6), (0.7, 0.45), (1.0, 0.1)],
         }
         .scaled(p, d)
     }
 
-    /// «Мрр-мяу!»: мурлыкающее начало, бодрый подъём, короткий конец.
-    fn happy(p: f32, d: f32) -> Call {
-        Call {
-            dur: 0.62,
-            pitch: vec![(0.0, 470.0), (0.22, 500.0), (0.45, 860.0), (0.7, 820.0), (1.0, 620.0)],
-            f1: vec![(0.0, 280.0), (0.22, 330.0), (0.45, 1000.0), (0.75, 850.0), (1.0, 500.0)],
-            f2: vec![(0.0, 1200.0), (0.22, 1500.0), (0.45, 2100.0), (0.75, 1600.0), (1.0, 1100.0)],
-            env: vec![(0.0, 0.0), (0.05, 0.6), (0.22, 0.7), (0.45, 1.0), (0.8, 0.8), (1.0, 0.0)],
-            trill: 0.13,
-            vib: (6.5, 0.015),
-            breath: 0.035,
+    /// Короткое радостное «мью»: выше и быстрее.
+    fn chirp(p: f32, d: f32) -> Mew {
+        Mew {
+            dur: 0.2,
+            pitch: vec![(0.0, 760.0), (0.45, 1080.0), (1.0, 920.0)],
+            open: vec![(0.0, 0.15), (0.4, 0.55), (1.0, 0.2)],
         }
         .scaled(p, d)
     }
 
-    /// «Мяу?» — в конце тон снова вверх.
-    fn question(p: f32, d: f32) -> Call {
-        Call {
-            dur: 0.55,
-            pitch: vec![(0.0, 450.0), (0.3, 690.0), (0.65, 610.0), (1.0, 820.0)],
-            f1: vec![(0.0, 300.0), (0.3, 900.0), (0.65, 760.0), (1.0, 600.0)],
-            f2: vec![(0.0, 1300.0), (0.3, 1900.0), (0.65, 1500.0), (1.0, 1800.0)],
-            env: vec![(0.0, 0.0), (0.08, 0.7), (0.3, 1.0), (0.85, 0.85), (1.0, 0.0)],
-            trill: 0.0,
-            vib: (6.0, 0.014),
-            breath: 0.035,
+    /// «Мью?»: в конце тон поднимается, как вопрос.
+    fn question(p: f32, d: f32) -> Mew {
+        Mew {
+            dur: 0.46,
+            pitch: vec![(0.0, 650.0), (0.35, 820.0), (0.65, 720.0), (1.0, 1000.0)],
+            open: vec![(0.0, 0.1), (0.3, 0.55), (0.65, 0.35), (1.0, 0.45)],
         }
         .scaled(p, d)
     }
 
-    /// Грустное «мяааау»: длинное, вниз, с дрожащим голосом.
-    fn sad(p: f32, d: f32) -> Call {
-        Call {
-            dur: 1.05,
-            pitch: vec![(0.0, 520.0), (0.25, 640.0), (0.55, 560.0), (1.0, 360.0)],
-            f1: vec![(0.0, 300.0), (0.2, 760.0), (0.6, 650.0), (1.0, 380.0)],
-            f2: vec![(0.0, 1200.0), (0.2, 1600.0), (0.6, 1250.0), (1.0, 850.0)],
-            env: vec![(0.0, 0.0), (0.1, 0.6), (0.3, 1.0), (0.75, 0.7), (1.0, 0.0)],
-            trill: 0.0,
-            vib: (4.5, 0.03),
-            breath: 0.06,
+    /// Грустное «мяяу»: медленно и вниз.
+    fn sad(p: f32, d: f32) -> Mew {
+        Mew {
+            dur: 0.72,
+            pitch: vec![(0.0, 780.0), (0.25, 720.0), (1.0, 440.0)],
+            open: vec![(0.0, 0.1), (0.3, 0.45), (1.0, 0.1)],
         }
         .scaled(p, d)
     }
 }
 
-/// Синтез одного «мяу» по описанию.
-fn call(c: &Call, seed: u32) -> Vec<f32> {
-    let n = (c.dur * RATE as f32) as usize;
+/// Синтез «мью»: основной тон и пять обертонов, которые тем тише, чем
+/// «закрытее рот»; лёгкое дрожание голоса, мягкое начало и конец.
+fn mew(m: &Mew) -> Vec<f32> {
+    let n = (m.dur * RATE as f32) as usize;
     let mut out = Vec::with_capacity(n);
     let mut phase = 0.0f32;
-    let mut noise = Noise(seed ^ 0x9E37_79B9);
-    let mut wander = 0.0f32;
-    let mut lp = 0.0f32;
     for i in 0..n {
         let t = i as f32 / n as f32;
         let sec = i as f32 / RATE as f32;
-        // тон чуть «гуляет», как у живого голоса
-        wander += 0.002 * (noise.next() - wander * 0.5);
-        let f0 = curve(&c.pitch, t) * (1.0 + c.vib.1 * (TAU * c.vib.0 * sec).sin() + 0.02 * wander);
+        let f0 = curve(&m.pitch, t) * (1.0 + 0.012 * (TAU * 6.5 * sec).sin());
         phase += TAU * f0 / RATE as f32;
         if phase > TAU * 64.0 {
             phase -= TAU * 64.0;
         }
-        let f1 = curve(&c.f1, t);
-        let f2 = curve(&c.f2, t);
+        let b = curve(&m.open, t);
         let mut s = 0.0;
-        for k in 1..=18 {
-            let fk = f0 * k as f32;
-            if fk > RATE as f32 / 2.0 - 500.0 {
-                break;
-            }
-            let a = 0.15 / k as f32 + formant(fk, f1, 220.0) + 0.6 * formant(fk, f2, 320.0) + 0.15 * formant(fk, 3200.0, 500.0);
-            s += a * (phase * k as f32).sin();
+        let mut a = 1.0;
+        for k in 1..=6 {
+            // верхние обертоны плавно гаснут к 6 кГц: без щелчков, когда тон высокий
+            let top = ((6500.0 - f0 * k as f32) / 1500.0).clamp(0.0, 1.0);
+            s += a * top * (phase * k as f32).sin();
+            a *= b * 0.8;
         }
-        // дыхание: шум, окрашенный открытым ртом
-        lp += 0.35 * (noise.next() - lp);
-        s += c.breath * lp * (0.4 + formant(f1, 900.0, 400.0));
-        // «мрр»: голос прерывается ~22 раза в секунду
-        if sec < c.trill {
-            let k = sec / c.trill;
-            let flutter = 0.5 + 0.5 * (TAU * 22.0 * sec).sin();
-            s *= lerp(flutter, 1.0, k * k);
-        }
-        out.push(s * curve(&c.env, t));
+        // мягкий вход (40 мс) и выход (треть звука)
+        let env = (sec / 0.04).min(1.0) * ((1.0 - t) / 0.33).min(1.0);
+        out.push(s * env * env.sqrt());
     }
     out
 }
 
-/// Низкое ворчание «мрррр».
-fn grumble(d: f32, seed: u32) -> Vec<f32> {
-    let n = (d * RATE as f32) as usize;
+/// Мультяшное ворчание «хмф»: низкий мягкий тон с дрожью, тише мяуканья.
+fn hmph(d: f32) -> Vec<f32> {
+    let n = (0.38 * d * RATE as f32) as usize;
     let mut g = Vec::with_capacity(n);
     let mut phase = 0.0f32;
-    let mut noise = Noise(seed ^ 0x1234_5678);
-    let mut lp = 0.0f32;
     for i in 0..n {
         let t = i as f32 / n as f32;
         let sec = i as f32 / RATE as f32;
-        let f0 = curve(&[(0.0, 150.0), (0.3, 135.0), (1.0, 105.0)], t);
+        let f0 = curve(&[(0.0, 300.0), (1.0, 230.0)], t);
         phase += TAU * f0 / RATE as f32;
         if phase > TAU * 64.0 {
             phase -= TAU * 64.0;
         }
-        let mut s = 0.0;
-        for k in 1..=24 {
-            let fk = f0 * k as f32;
-            let a = 0.3 / k as f32 + formant(fk, 550.0, 200.0) + 0.5 * formant(fk, 1100.0, 300.0);
-            s += a * (phase * k as f32).sin();
-        }
-        let flutter = 0.55 + 0.45 * (TAU * 25.0 * sec).sin().max(-0.6);
-        lp += 0.25 * (noise.next() - lp);
-        s = s * flutter + 0.25 * lp;
-        g.push(s * curve(&[(0.0, 0.0), (0.1, 0.9), (0.6, 1.0), (1.0, 0.0)], t));
+        let s = phase.sin() + 0.35 * (2.0 * phase).sin() + 0.12 * (3.0 * phase).sin();
+        let flutter = 0.7 + 0.3 * (TAU * 22.0 * sec).sin();
+        g.push(s * flutter * curve(&[(0.0, 0.0), (0.15, 1.0), (0.6, 0.8), (1.0, 0.0)], t));
     }
-    normalize(&mut g, 0.85);
+    normalize(&mut g, 0.6);
     g
 }
 
@@ -253,12 +196,6 @@ fn grumble(d: f32, seed: u32) -> Vec<f32> {
 fn gap(s: &mut Vec<f32>, secs: f32) {
     fade_out(s, 0.03);
     s.extend(std::iter::repeat_n(0.0, (secs * RATE as f32) as usize));
-}
-
-/// Гауссов «горб» форманты: насколько гармоника `f` попадает в резонанс.
-fn formant(f: f32, center: f32, width: f32) -> f32 {
-    let d = (f - center) / width;
-    (-d * d).exp()
 }
 
 /// Плавно от a к b по t ∈ [0, 1].

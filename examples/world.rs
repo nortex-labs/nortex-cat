@@ -36,7 +36,7 @@ fn main() {
         for (li, light) in [false, true].into_iter().enumerate() {
             for (ti, &t) in times.iter().enumerate() {
                 let world = World { sky: *sky, wind: *wind, t, awake: ri == 0 };
-                let anim = if ri % 3 == 1 { Anim::Sleep } else { Anim::Idle };
+                let anim = world.dress(if ri % 3 == 1 { Anim::Sleep } else { Anim::Idle });
                 let d = Display { anim, line1: String::new(), line2: String::new(), accent: false, progress: None, fit: false };
                 let wc = scene::widget(&d, anim, t / 125, false, sprites.box_w + 6, wid_h, light, &fonts, &mut cache, &sprites, &world);
                 let x = 10 + li as i32 * (cw * times.len() as i32 + 10) + ti as i32 * cw;

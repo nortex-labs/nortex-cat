@@ -1,7 +1,8 @@
 //! Магазин игрушек: всё, что не входит в основу котика, включается здесь.
 //!
-//! Основа (всегда есть): котик, Мурометр, Котоглаз, Блохи, Лоток, Уши,
-//! Будильник, Мяу-свитчер. Остальное — игрушки, по умолчанию выключены.
+//! Основа (всегда есть): котик, Мурометр, Будильник. Остальное — игрушки.
+//! Новый котик включает только Погоду и Праздники; у тех, кто обновился с
+//! прошлых версий, остаётся включённым то, что раньше было основой.
 //! В config.json — список включённых: `"toys": ["claude", "weather"]`.
 
 /// Игрушка из магазина.
@@ -20,7 +21,17 @@ pub enum Toy {
     Bright,
     Health,
     Week,
+    Eye,
+    Fleas,
+    Litter,
+    Ears,
+    Switch,
 }
+
+/// Что раньше было основой: у обновившихся остаётся включённым.
+pub const WAS_CORE: [Toy; 5] = [Toy::Eye, Toy::Fleas, Toy::Litter, Toy::Ears, Toy::Switch];
+/// Что включено у нового котика.
+pub const FRESH: [Toy; 2] = [Toy::Weather, Toy::Holidays];
 
 pub struct Card {
     pub toy: Toy,
@@ -31,14 +42,84 @@ pub struct Card {
     pub icon: &'static str,
 }
 
-/// Все игрушки по порядку витрины.
+/// Все игрушки по порядку витрины: сначала то, что нужно почти всем.
 pub const ALL: &[Card] = &[
     Card {
-        toy: Toy::Claude,
-        code: "claude",
-        name: "Нейросети за работой",
-        about: "Котик показывает, что делают Claude Code, Codex и Gemini CLI: думают, пишут код, ждут тебя. Двойной клик — терминал с проектом.",
-        icon: "ai",
+        toy: Toy::Weather,
+        code: "weather",
+        name: "Погода",
+        about: "Над котиком своя погода: тучка и дождь, снег, ветер, солнце. Подскажет про зонтик и мороз.",
+        icon: "weather",
+    },
+    Card {
+        toy: Toy::Holidays,
+        code: "holidays",
+        name: "Праздники",
+        about: "Поздравит с праздниками и днём рождения, вспомнит пятницу и Новый год.",
+        icon: "gift",
+    },
+    Card {
+        toy: Toy::Eye,
+        code: "eye",
+        name: "Котоглаз",
+        about: "Маленькая плашка с цифрами поверх окон: процессор, память, видеокарта, FPS, часы. Ctrl+Alt+K — показать или спрятать.",
+        icon: "eye",
+    },
+    Card {
+        toy: Toy::Fleas,
+        code: "fleas",
+        name: "Блохи",
+        about: "Кто ест память и процессор, кто ведёт себя подозрительно и что запускается с Windows. Проверка Защитником одной кнопкой.",
+        icon: "flea",
+    },
+    Card {
+        toy: Toy::Litter,
+        code: "litter",
+        name: "Лоток",
+        about: "Временные файлы, отчёты о сбоях, остатки установщиков — убирает одной кнопкой. Покажет, что занимает место на диске.",
+        icon: "litter",
+    },
+    Card {
+        toy: Toy::Ears,
+        code: "ears",
+        name: "Уши",
+        about: "Динамики и микрофон, живые полоски уровня и громкость каждой программы в одном месте.",
+        icon: "ears",
+    },
+    Card {
+        toy: Toy::Switch,
+        code: "switch",
+        name: "Мяу-свитчер",
+        about: "Набрал «ghbdtn» — у курсора лапка, Tab — станет «привет». Котик слушает клавиатуру, но ничего не записывает и никуда не отправляет.",
+        icon: "keys",
+    },
+    Card {
+        toy: Toy::Tips,
+        code: "tips",
+        name: "Советы кота",
+        about: "Смотрит настройки и программы: убирает рекламу Windows, советует замены. Всё возвращается кнопкой.",
+        icon: "tips",
+    },
+    Card {
+        toy: Toy::Health,
+        code: "health",
+        name: "Здоровье ПК",
+        about: "Ищет то, что реально не так: синие экраны, умирающий диск, выключенный антивирус, давно без обновлений. С датами и одной кнопкой, что сделать. Всё хорошо — молчит.",
+        icon: "health",
+    },
+    Card {
+        toy: Toy::Updates,
+        code: "updates",
+        name: "Обновления",
+        about: "Показывает устаревшие программы и обновляет их одной кнопкой.",
+        icon: "upd",
+    },
+    Card {
+        toy: Toy::Week,
+        code: "week",
+        name: "Кошачья неделя",
+        about: "Котик копит статистику: время за ПК и в программах, нажатия, километры мышкой, игры. Вечером — один факт, в воскресенье — газета за неделю. Только числа, без текстов.",
+        icon: "news",
     },
     Card {
         toy: Toy::Keyboard,
@@ -69,41 +150,6 @@ pub const ALL: &[Card] = &[
         icon: "bright",
     },
     Card {
-        toy: Toy::Telegram,
-        code: "telegram",
-        name: "Telegram",
-        about: "Котик пишет в Telegram: будильник, Claude закончил, беда с ПК. Нужен свой бот, это бесплатно.",
-        icon: "tg",
-    },
-    Card {
-        toy: Toy::Tips,
-        code: "tips",
-        name: "Советы кота",
-        about: "Смотрит настройки и программы: убирает рекламу Windows, советует замены. Всё возвращается кнопкой.",
-        icon: "tips",
-    },
-    Card {
-        toy: Toy::Week,
-        code: "week",
-        name: "Кошачья неделя",
-        about: "Котик копит статистику: время за ПК и в программах, нажатия, километры мышкой, игры. Вечером — один факт, в воскресенье — газета за неделю. Только числа, без текстов.",
-        icon: "news",
-    },
-    Card {
-        toy: Toy::Health,
-        code: "health",
-        name: "Здоровье ПК",
-        about: "Ищет то, что реально не так: синие экраны, умирающий диск, выключенный антивирус, давно без обновлений. С датами и одной кнопкой, что сделать. Всё хорошо — молчит.",
-        icon: "health",
-    },
-    Card {
-        toy: Toy::Updates,
-        code: "updates",
-        name: "Обновления",
-        about: "Показывает устаревшие программы и обновляет их одной кнопкой.",
-        icon: "upd",
-    },
-    Card {
         toy: Toy::InUse,
         code: "inuse",
         name: "Файл занят",
@@ -111,18 +157,18 @@ pub const ALL: &[Card] = &[
         icon: "flea",
     },
     Card {
-        toy: Toy::Weather,
-        code: "weather",
-        name: "Погода",
-        about: "Над котиком своя погода: тучка и дождь, снег, ветер, солнце. Подскажет про зонтик и мороз.",
-        icon: "weather",
+        toy: Toy::Telegram,
+        code: "telegram",
+        name: "Telegram",
+        about: "Котик пишет в Telegram: будильник, Claude закончил, беда с ПК. Нужен свой бот, это бесплатно.",
+        icon: "tg",
     },
     Card {
-        toy: Toy::Holidays,
-        code: "holidays",
-        name: "Праздники",
-        about: "Поздравит с праздниками и днём рождения, вспомнит пятницу и Новый год.",
-        icon: "gift",
+        toy: Toy::Claude,
+        code: "claude",
+        name: "Нейросети за работой",
+        about: "Котик показывает, что делают Claude Code, Codex и Gemini CLI: думают, пишут код, ждут тебя. По двойному клику можно открывать терминал с проектом.",
+        icon: "ai",
     },
 ];
 
@@ -209,7 +255,7 @@ mod tests {
         assert_eq!(t.count(), 0, "после обновления всё выключено");
         let mut t = Toys::from_value(&json!(["weather", "nope", "claude", "claude"]));
         assert!(t.has(Toy::Claude) && t.has(Toy::Weather) && !t.has(Toy::Tips));
-        assert_eq!(t.to_value(), json!(["claude", "weather"]));
+        assert_eq!(t.to_value(), json!(["weather", "claude"]));
         t.set(Toy::Claude, false);
         t.set(Toy::Tips, true);
         assert_eq!(Toys::from_value(&t.to_value()), t);

@@ -249,6 +249,14 @@ pub struct World {
 }
 
 impl World {
+    /// Котик просто сидит, а на улице дождь — сидит под зонтиком.
+    pub fn dress(&self, anim: Anim) -> Anim {
+        match (anim, self.sky) {
+            (Anim::Idle, Some(Sky::Rain | Sky::Downpour | Sky::Storm)) => Anim::Rainy,
+            _ => anim,
+        }
+    }
+
     /// Мир движется (капли, снег, ветер) — кадры нужны чаще.
     pub fn moving(&self) -> bool {
         self.wind || matches!(self.sky, Some(Sky::Rain | Sky::Downpour | Sky::Storm | Sky::Snow | Sky::Fog | Sky::Clouds | Sky::Sun))
@@ -343,13 +351,13 @@ fn cloud(c: &mut Canvas, w: &World, cx: f32, cy: f32, s: f32, body: u32, shade: 
     c.round_rect((cx - 0.95 * s) as i32, (cy - 0.05 * s) as i32, (1.9 * s * stretch) as i32, (0.4 * s).max(2.0) as i32, 0.2 * s, body);
 }
 
-/// Где туча: центр и размер. Над головой, не на ушах; плывёт и качается,
-/// ветер сносит её вправо.
+/// Где туча: центр и размер. В правом верхнем углу, где солнце, — голову и
+/// уши не закрывает; плывёт и качается, ветер сносит её чуть вправо.
 fn cloud_at(w: &World, r: Room) -> (f32, f32, f32) {
     let u = r.unit;
-    let drift = wave(w.t, 9000, 0.0) * u * 0.07 + w.gust() * u * 0.1;
-    let bob = wave(w.t, 4100, 0.2) * u * 0.025;
-    (r.x + r.w * 0.5 + drift, r.top - u * 0.1 + bob, u * 0.26)
+    let drift = wave(w.t, 9000, 0.0) * u * 0.03 + w.gust() * u * 0.04;
+    let bob = wave(w.t, 4100, 0.2) * u * 0.015;
+    (r.x + r.w * 0.8 + drift, r.top + u * 0.02 + bob, u * 0.15)
 }
 
 /// Вспышка молнии сейчас: (номер вспышки, яркость 0..1). Не по часам, а вразнобой,
@@ -431,15 +439,40 @@ fn world_back(c: &mut Canvas, w: &World, r: Room, light: bool) {
                 c.fill_rect(sx as i32, (sy - s) as i32, 1, (2.0 * s + 1.0) as i32, col);
             }
         }
-        Sky::Rain | Sky::Downpour | Sky::Storm => rain(c, w, r, light, false),
+        Sky::Rain | Sky::Downpour | Sky::Storm | Sky::Clouds => {
+            if sky != Sky::Clouds {
+                rain(c, w, r, light);
+            }
+            let (cx, cy, s) = cloud_at(w, r);
+            let flash = if sky == Sky::Storm { lightning(t) } else { None };
+            if let Some((k, a)) = flash {
+                // молния каждый раз своя
+                let (lx, ly) = (cx + s * (0.4 * rnd(k, 12) - 0.1), cy + s * 0.2);
+                let m = if rnd(k, 13) > 0.5 { 1.0 } else { -1.0 };
+                c.poly(
+                    &[(lx, ly), (lx - m * s * 0.35, ly + s * 0.55), (lx - m * s * 0.05, ly + s * 0.55), (lx - m * s * 0.3, ly + s * 1.1), (lx + m * s * 0.3, ly + s * 0.4), (lx + m * s * 0.02, ly + s * 0.4), (lx + m * s * 0.2, ly)],
+                    alpha(0xFFFF_E066, a),
+                );
+            }
+            let (body, shade) = match sky {
+                // туча подсвечивается изнутри во вспышку
+                Sky::Storm if flash.is_some() => (0xFFB8_C0D0, 0xFF8A_94A6),
+                Sky::Storm => (0xFF6E_7886, 0xFF55_5E6B),
+                Sky::Downpour if light => (0xFF8E_9AA8, 0xFF73_7F8D),
+                Sky::Downpour => (0xFFA9_B4C0, 0xFF8A_96A4),
+                _ if light => (0xFFB4_BFCB, 0xFF94_A1AF),
+                _ => (0xFFE9_EEF3, 0xFFC2_CBD5),
+            };
+            cloud(c, w, cx, cy, s, body, shade);
+        }
         Sky::Snow => snow(c, w, r, light, false),
         _ => {}
     }
 }
 
-/// Дождь: капли падают из тучи с разной скоростью, ветер их клонит,
-/// у земли — брызги и круги. Дальние капли за котиком, ближние — перед ним.
-fn rain(c: &mut Canvas, w: &World, r: Room, light: bool, front: bool) {
+/// Дождь: капли падают с разной скоростью, ветер их клонит, у земли — брызги
+/// и круги. Все капли за котиком: мордочку не закрывают.
+fn rain(c: &mut Canvas, w: &World, r: Room, light: bool) {
     let t = w.t;
     let u = r.unit;
     let g = w.gust();
@@ -447,19 +480,15 @@ fn rain(c: &mut Canvas, w: &World, r: Room, light: bool, front: bool) {
         Some(Sky::Rain) => (11u32, 700.0),
         _ => (18u32, 460.0),
     };
-    let (ccx, ccy, cs) = cloud_at(w, r);
-    let top = ccy + cs * 0.3;
+    let top = r.top - u * 0.1;
     let fall_h = (r.ground - top).max(1.0);
     let slant = u * (0.05 + 0.5 * g);
     let col = if light { 0xFF30_70B8 } else { 0xFF9A_CCF4 };
     for i in 0..n {
-        if (i % 3 == 0) != front {
-            continue;
-        }
         let near = i % 3 == 0;
         let speed = 0.8 + 0.4 * rnd(i, 3);
         let ph = cyc(t, (base / speed) as u32, rnd(i, 2));
-        let x0 = ccx - cs * 0.9 + cs * 1.8 * (i as f32 + rnd(i, 1)) / n as f32;
+        let x0 = r.x + r.w * (-0.05 + 1.1 * (i as f32 + rnd(i, 1)) / n as f32);
         // 80% — полёт, остальное — брызги
         const FALL: f32 = 0.8;
         let (land_x, ground) = (x0 + slant, r.ground);
@@ -524,25 +553,12 @@ fn snow(c: &mut Canvas, w: &World, r: Room, light: bool, front: bool) {
     }
 }
 
-/// Передний план: туча, ближние капли и снег, туман, ветер — поверх котика.
+/// Передний план: ближний снег, туман, ветер — поверх котика.
 fn world_front(c: &mut Canvas, w: &World, r: Room, light: bool) {
     let t = w.t;
     let u = r.unit;
     if let Some(sky) = w.sky {
-        let (cx, cy, s) = cloud_at(w, r);
         match sky {
-            Sky::Clouds | Sky::Rain => {
-                if sky == Sky::Rain {
-                    rain(c, w, r, light, true);
-                }
-                let (body, shade) = if light { (0xFFB4_BFCB, 0xFF94_A1AF) } else { (0xFFE9_EEF3, 0xFFC2_CBD5) };
-                cloud(c, w, cx, cy, s, body, shade);
-            }
-            Sky::Downpour => {
-                rain(c, w, r, light, true);
-                let (body, shade) = if light { (0xFF8E_9AA8, 0xFF73_7F8D) } else { (0xFFA9_B4C0, 0xFF8A_96A4) };
-                cloud(c, w, cx, cy, s, body, shade);
-            }
             Sky::Fog => {
                 // туман: мягкие полосы поверх котика, медленно плывут
                 for i in 0..3u32 {
@@ -551,25 +567,6 @@ fn world_front(c: &mut Canvas, w: &World, r: Room, light: bool) {
                     let col = if light { 0x4890_99A4 } else { 0x38D8_DEE6 };
                     c.round_rect((r.x - r.w * 0.05 + drift) as i32, y as i32, (r.w * 1.1) as i32, (u * 0.1).max(3.0) as i32, u * 0.05, col);
                 }
-            }
-            Sky::Storm => {
-                rain(c, w, r, light, true);
-                let flash = lightning(t);
-                if let Some((k, a)) = flash {
-                    // молния каждый раз своя
-                    let (lx, ly) = (cx + s * (0.4 * rnd(k, 12) - 0.1), cy + s * 0.2);
-                    let m = if rnd(k, 13) > 0.5 { 1.0 } else { -1.0 };
-                    c.poly(
-                        &[(lx, ly), (lx - m * s * 0.35, ly + s * 0.55), (lx - m * s * 0.05, ly + s * 0.55), (lx - m * s * 0.3, ly + s * 1.1), (lx + m * s * 0.3, ly + s * 0.4), (lx + m * s * 0.02, ly + s * 0.4), (lx + m * s * 0.2, ly)],
-                        alpha(0xFFFF_E066, a),
-                    );
-                }
-                // туча подсвечивается изнутри во вспышку
-                let (body, shade) = match flash {
-                    Some(_) => (0xFFB8_C0D0, 0xFF8A_94A6),
-                    None => (0xFF6E_7886, 0xFF55_5E6B),
-                };
-                cloud(c, w, cx, cy, s, body, shade);
             }
             Sky::Snow => {
                 // сугроб под котиком и ближние снежинки

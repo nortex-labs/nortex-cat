@@ -10,6 +10,17 @@ impl Home {
         let (x0, cw) = self.area(c.w);
         let mut y = self.header(c, x0, "Нейросети", "Котик показывает, что делает нейросеть: думает, пишет код, ждёт твоего ответа.");
         let (gap, pad) = (p(14), p(16));
+        // двойной клик по котику: Кошкин дом или терминал
+        let h = p(64);
+        card(c, &self.pal, x0, y, cw, h, dpi);
+        text(c, "Двойной клик по котику", self.fonts.bold, x0 + pad, y + p(14), self.pal.text);
+        text(c, "что открыть", self.fonts.small, x0 + pad, y + p(36), self.pal.sub);
+        let term = crate::app::dbl_term();
+        let bw = p(150);
+        let bx = x0 + cw - pad - 2 * bw - p(8);
+        self.button(c, bx, y + p(15), bw, p(34), "Кошкин дом", !term, Hit::DblTerm(false));
+        self.button(c, bx + bw + p(8), y + p(15), bw, p(34), "Терминал", term, Hit::DblTerm(true));
+        y += h + gap;
         for a in ALL {
             let (installed, connected) = (a.installed(), a.connected());
             let note = self.ai_note.iter().find(|(x, _)| *x == a).map(|(_, n)| n.clone());

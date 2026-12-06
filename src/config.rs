@@ -76,6 +76,8 @@ pub struct Config {
     pub cat_voice: bool,
     /// Включённые игрушки из магазина. Нет в файле (старая версия) — всё выключено.
     pub toys: crate::toys::Toys,
+    /// Двойной клик по котику (когда включены Нейросети): терминал, а не Кошкин дом.
+    pub dbl_term: bool,
 }
 
 /// Город из поиска Open-Meteo.
@@ -239,6 +241,8 @@ impl Config {
     pub fn from_value(v: &Value) -> Config {
         let i = |k: &str, d: i64| v[k].as_i64().unwrap_or(d);
         let s = |k: &str, d: &str| v[k].as_str().unwrap_or(d).to_string();
+        // котик уже жил у тебя (файл от прошлой версии)
+        let old_user = v["born"].as_u64().is_some_and(|b| b > 0);
         Config {
             offset: i("offset", 0).clamp(0, 4000) as i32,
             width: i("width", 190).clamp(60, 600) as i32,
@@ -322,7 +326,19 @@ impl Config {
                 .and_then(crate::keys::Combo::parse)
                 .map_or_else(|| DEFAULT_SWITCH_KEY.to_string(), |c| c.code()),
             cat_voice: v["cat_voice"].as_bool().unwrap_or(true),
-            toys: crate::toys::Toys::from_value(&v["toys"]),
+            toys: {
+                let mut t = crate::toys::Toys::from_value(&v["toys"]);
+                // до 1.3 Котоглаз, Блохи, Лоток, Уши и Мяу-свитчер были всегда —
+                // у обновившихся оставляем их, новому котику — только самое нужное
+                if v["toys_v"].as_u64().unwrap_or(0) < 2 {
+                    let add: &[crate::toys::Toy] = if old_user { &crate::toys::WAS_CORE } else { &crate::toys::FRESH };
+                    for &x in add {
+                        t.set(x, true);
+                    }
+                }
+                t
+            },
+            dbl_term: v["dbl_term"].as_bool().unwrap_or(old_user),
         }
     }
 
@@ -372,6 +388,8 @@ impl Config {
             "sw_hotkey": self.sw_hotkey,
             "cat_voice": self.cat_voice,
             "toys": self.toys.to_value(),
+            "toys_v": 2,
+            "dbl_term": self.dbl_term,
         })
     }
 
@@ -412,6 +430,28 @@ mod tests {
         let again = Config::from_value(&c.to_value());
         assert_eq!(again.projects, c.projects);
         assert!(Config::from_value(&json!({})).projects.is_empty());
+    }
+
+    #[test]
+    fn toys_for_new_and_old_cats() {
+        use crate::toys::Toy;
+        // новый котик: только Погода и Праздники, двойной клик — Кошкин дом
+        let fresh = Config::from_value(&json!({}));
+        assert!(fresh.toys.has(Toy::Weather) && fresh.toys.has(Toy::Holidays));
+        assert!(!fresh.toys.has(Toy::Switch) && !fresh.toys.has(Toy::Eye) && !fresh.toys.has(Toy::Claude));
+        assert!(!fresh.dbl_term);
+        // обновился с прошлой версии: прежняя основа остаётся, двойной клик — как был
+        let old = Config::from_value(&json!({"born": 20261126, "toys": ["claude"]}));
+        for t in crate::toys::WAS_CORE {
+            assert!(old.toys.has(t), "{t:?}");
+        }
+        assert!(old.toys.has(Toy::Claude) && !old.toys.has(Toy::Weather) && old.dbl_term);
+        // выключенное после обновления назад не включается
+        let mut c = old;
+        c.toys.set(Toy::Switch, false);
+        c.dbl_term = false;
+        let again = Config::from_value(&c.to_value());
+        assert!(!again.toys.has(Toy::Switch) && !again.dbl_term);
     }
 
     #[test]

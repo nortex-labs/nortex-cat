@@ -97,13 +97,13 @@ pub enum Page {
 /// Страницы игрушек (третье поле) видны, только когда игрушка включена.
 const SECTIONS: &[(Option<Page>, &str, &str, Option<crate::toys::Toy>)] = &[
     (Some(Page::Meter), "Мурометр", "meter", None),
-    (Some(Page::Eye), "Котоглаз", "eye", None),
-    (Some(Page::Fleas), "Блохи", "flea", None),
-    (Some(Page::Litter), "Лоток", "litter", None),
-    (Some(Page::Ears), "Уши", "ears", None),
     (Some(Page::Alarm), "Будильник", "alarm", None),
-    (Some(Page::Switch), "Мяу-свитчер", "keys", None),
     (Some(Page::Cat), "Котик", "paw", None),
+    (Some(Page::Eye), "Котоглаз", "eye", Some(crate::toys::Toy::Eye)),
+    (Some(Page::Fleas), "Блохи", "flea", Some(crate::toys::Toy::Fleas)),
+    (Some(Page::Litter), "Лоток", "litter", Some(crate::toys::Toy::Litter)),
+    (Some(Page::Ears), "Уши", "ears", Some(crate::toys::Toy::Ears)),
+    (Some(Page::Switch), "Мяу-свитчер", "keys", Some(crate::toys::Toy::Switch)),
     (Some(Page::Ai), "Нейросети", "ai", Some(crate::toys::Toy::Claude)),
     (Some(Page::Tips), "Советы кота", "tips", Some(crate::toys::Toy::Tips)),
     (Some(Page::Week), "Кошачья неделя", "news", Some(crate::toys::Toy::Week)),
@@ -147,6 +147,8 @@ enum Hit {
     BdayDay(i8),
     BdayMonth(i8),
     Chatty(u8),
+    /// Нейросети: двойной клик открывает терминал (true) или Кошкин дом.
+    DblTerm(bool),
     Inspect(u16),
     CheckClose,
     Reveal,
@@ -167,6 +169,8 @@ enum Hit {
     /// Блохи: вкладка прожорливых (процессор, память, видеокарта, диск, сеть) и «Все программы».
     FleaTab(u8),
     FleaAll,
+    /// Блохи: показать или спрятать обычные службы.
+    AutosAll,
     /// Задание Планировщика: включить или выключить.
     TaskToggle(u16),
     VoiceOn,
@@ -565,6 +569,8 @@ struct Home {
     /// Задания и службы как нарисованы; что ответил Планировщик.
     auto_rows: Vec<fleas::Auto>,
     auto_note: String,
+    /// Блохи: показать и обычные службы.
+    autos_all: bool,
     /// Голос: включён, удалось ли занять клавишу, что с моделью.
     voice_on: bool,
     voice_key: Option<bool>,
@@ -1217,6 +1223,7 @@ pub fn open(page: Option<Page>) {
             flea_all: false,
             auto_rows: Vec::new(),
             auto_note: String::new(),
+            autos_all: false,
             voice_on: false,
             voice_key: None,
             voice_model: crate::voice::Model::Missing,
@@ -1751,6 +1758,12 @@ fn click(hit: Hit) {
                 h.invalidate();
             });
         }
+        Hit::AutosAll => {
+            with_home(|h| {
+                h.autos_all = !h.autos_all;
+                h.invalidate();
+            });
+        }
         Hit::FleaAll => {
             with_home(|h| {
                 h.flea_all = !h.flea_all;
@@ -2010,6 +2023,10 @@ fn click(hit: Hit) {
             crate::app::change_cat(|cfg| cfg.chatty = n);
             kitty_changed();
         }
+        Hit::DblTerm(on) => {
+            crate::app::set_dbl_term(on);
+            with_home(|h| h.invalidate());
+        }
     }
 }
 
@@ -2084,6 +2101,7 @@ pub fn render_page(
         flea_all: false,
         auto_rows: Vec::new(),
         auto_note: String::new(),
+        autos_all: false,
         voice_on: true,
         voice_key: Some(true),
         voice_model: crate::voice::Model::Downloading { done: 61 << 20, total: 147 << 20 },

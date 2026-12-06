@@ -147,6 +147,7 @@ impl Home {
             }
         }
         let tx = x + p(10) + is + p(10);
+        let name = &tidy(name);
         let vw = if value.is_empty() { 0 } else { mask_of(value, self.fonts.bold, 4000).w + p(12) };
         let tw = w - (tx - x) - vw - p(10);
         if sub.is_empty() {
@@ -238,7 +239,11 @@ impl Home {
         let p = move |v: i32| px(v, dpi);
         let pad = p(16);
         self.auto_rows = r.autos.clone();
-        let n = r.autos.len() as i32;
+        // обычные службы прячем: их много, и они пугают; задания и подозрительное — всегда
+        let quiet = |a: &fleas::Auto| !a.task && !a.suspicious && a.reasons.is_empty();
+        let hidden = r.autos.iter().filter(|a| quiet(a)).count();
+        let rows: Vec<(usize, &fleas::Auto)> = r.autos.iter().enumerate().filter(|(_, a)| self.autos_all || !quiet(a)).collect();
+        let n = rows.len() as i32;
         let note_h = if self.auto_note.is_empty() { 0 } else { p(40) };
         let h = p(44) + n.max(1) * p(50) + note_h + p(54);
         card(c, &self.pal, x0, y, cw, h, self.dpi);
@@ -248,8 +253,8 @@ impl Home {
             text(c, "Ничего чужого — только Windows", self.fonts.body, x0 + pad, y + p(50), self.pal.sub);
         }
         let ctl = p(70);
-        for (i, a) in r.autos.iter().enumerate() {
-            let ry = y + p(42) + i as i32 * p(50);
+        for (row, &(i, a)) in rows.iter().enumerate() {
+            let ry = y + p(42) + row as i32 * p(50);
             let mut parts: Vec<String> = Vec::new();
             parts.push(if a.task { "задание".into() } else { "служба".into() });
             if a.running {
@@ -274,7 +279,7 @@ impl Home {
             if a.exists {
                 self.prog_row(c, x0 + p(6), ry, row_w, &a.path, &a.name, &sub, col, "", Vec::new());
             } else {
-                text_w(c, &a.name, self.fonts.bold, x0 + p(48), ry + p(4), row_w - p(60), self.pal.sub);
+                text_w(c, &tidy(&a.name), self.fonts.bold, x0 + p(48), ry + p(4), row_w - p(60), self.pal.sub);
                 text_w(c, &sub, self.fonts.small, x0 + p(48), ry + p(24), row_w - p(60), self.pal.sub);
             }
             if a.running {
@@ -296,6 +301,11 @@ impl Home {
         }
         self.button(c, x0 + pad, y + h - p(46), p(210), p(32), "Планировщик заданий", false, Hit::Settings("taskschd.msc"));
         self.button(c, x0 + pad + p(220), y + h - p(46), p(110), p(32), "Службы", false, Hit::Settings("services.msc"));
+        if hidden > 0 {
+            let label = if self.autos_all { "Спрятать службы".to_string() } else { format!("Показать службы ({hidden})") };
+            let bw = p(220);
+            self.button(c, x0 + cw - pad - bw, y + h - p(46), bw, p(32), &label, false, Hit::AutosAll);
+        }
         h
     }
 
@@ -389,7 +399,7 @@ impl Home {
             if s.exists {
                 self.prog_row(c, x0 + p(6), ry, cw - p(12) - ctl, &s.path, &s.name, &sub, col, value, Vec::new());
             } else {
-                text(c, &s.name, self.fonts.bold, x0 + p(48), ry + p(4), self.pal.sub);
+                text(c, &tidy(&s.name), self.fonts.bold, x0 + p(48), ry + p(4), self.pal.sub);
                 text_w(c, &sub, self.fonts.small, x0 + p(48), ry + p(24), cw - p(60) - ctl - p(90), self.pal.sub);
                 text_r(c, value, self.fonts.small, x0 + cw - pad - ctl, ry + p(14), self.pal.sub);
             }
@@ -546,9 +556,43 @@ fn summary(p: &fleas::Prog) -> String {
     v.join(" · ")
 }
 
+/// Имя без служебного хвоста: «NvDriverUpdateCheckDaily_{B2FE…}» → «NvDriverUpdateCheckDaily»,
+/// «MicrosoftEdgeAutoLaunch_5EFC…A2B» → «MicrosoftEdgeAutoLaunch».
+fn tidy(name: &str) -> String {
+    let mut s = name.trim();
+    loop {
+        let before = s;
+        // {GUID} в конце
+        if let Some(i) = s.rfind('{').filter(|_| s.ends_with('}')) {
+            s = s[..i].trim_end_matches(['_', ' ', '-']);
+        }
+        // длинный шестнадцатеричный хвост после _ или пробела
+        if let Some(i) = s.rfind(['_', ' ']) {
+            let tail = &s[i + 1..];
+            if tail.len() >= 12 && tail.chars().all(|c| c.is_ascii_hexdigit()) && tail.chars().any(|c| c.is_ascii_digit()) {
+                s = s[..i].trim_end();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    if s.is_empty() { name.to_string() } else { s.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tidy_names() {
+        assert_eq!(tidy("NvDriverUpdateCheckDaily_{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}"), "NvDriverUpdateCheckDaily");
+        assert_eq!(tidy("MicrosoftEdgeAutoLaunch_5EFC0ECB77A7585FE9DCDD0B2E946A2B"), "MicrosoftEdgeAutoLaunch");
+        assert_eq!(tidy("Firefox Default Browser Agent 308046B0AF4A39CB"), "Firefox Default Browser Agent");
+        assert_eq!(tidy("Steam"), "Steam");
+        assert_eq!(tidy("ASUS Update Service (asus)"), "ASUS Update Service (asus)");
+        assert_eq!(tidy("{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}"), "{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}");
+    }
 
     #[test]
     fn words() {
