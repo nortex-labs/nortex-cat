@@ -449,6 +449,11 @@ pub fn send_file(name: &str, data: &[u8], caption: &str) -> Result<(), String> {
     send_media("sendDocument", "document", name, data, caption)
 }
 
+/// Отправить видео (в чате играет сразу; до 50 МБ).
+pub fn send_video(name: &str, data: &[u8], caption: &str) -> Result<(), String> {
+    send_media("sendVideo", "video", name, data, caption)
+}
+
 /// Отправить картинку как фото (Telegram сам сожмёт до 2560 px; до 10 МБ).
 pub fn send_photo(name: &str, data: &[u8], caption: &str) -> Result<(), String> {
     send_media("sendPhoto", "photo", name, data, caption)

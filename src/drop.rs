@@ -8,7 +8,12 @@
 //!   ICO; WebP и HEIC открываются, если стоят кодеки из Microsoft Store),
 //!   «Сжать» (до 2560 px по длинной стороне, JPEG 82%), «Прочитать текст».
 //!
-//! Работа идёт в своём потоке; итог забирает котик раз в секунду (`take_done`).
+//! - Документы: фото → PDF, PDF → картинки, Word ↔ PDF (если стоит Word).
+//! - Аудио и видео (Media Foundation, `media.rs`): MP4, M4A, MP3, WAV, сжать
+//!   видео, вытащить звук; большое видео — «Сжать и в Telegram».
+//!
+//! Работа идёт в своём потоке; итог забирает котик раз в секунду (`take_done`),
+//! ход долгой работы — `take_progress`.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -59,6 +64,39 @@ pub enum Act {
     Convert(Fmt),
     Shrink,
     ReadText,
+    /// Фото → один PDF.
+    PhotosPdf,
+    /// PDF → картинки.
+    PdfImages,
+    /// Word → PDF.
+    WordPdf,
+    /// PDF → Word.
+    PdfWord,
+    /// Аудио или видео → другой формат.
+    Media(Media),
+    /// Сжать видео так, чтобы влезло в 50 МБ, и отправить.
+    VideoTelegram,
+}
+
+/// Что сделать со звуком или видео.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Media {
+    Mp4,
+    ShrinkVideo,
+    M4a,
+    Mp3,
+    Wav,
+}
+
+impl Media {
+    fn ext(self) -> &'static str {
+        match self {
+            Media::Mp4 | Media::ShrinkVideo => "mp4",
+            Media::M4a => "m4a",
+            Media::Mp3 => "mp3",
+            Media::Wav => "wav",
+        }
+    }
 }
 
 /// Итог: что сказать котику и что показать в Проводнике.
@@ -81,6 +119,27 @@ fn ext(p: &Path) -> String {
 
 pub fn is_photo(p: &Path) -> bool {
     p.is_file() && PHOTO.contains(&ext(p).as_str())
+}
+
+/// Видео, которое Windows обычно открывает сама (WebM — если стоят расширения).
+const VIDEO: [&str; 12] = ["mp4", "m4v", "mov", "avi", "wmv", "mkv", "3gp", "ts", "mts", "m2ts", "webm", "asf"];
+const AUDIO: [&str; 7] = ["mp3", "wav", "m4a", "aac", "wma", "flac", "amr"];
+const WORD: [&str; 6] = ["doc", "docx", "docm", "rtf", "odt", "dot"];
+
+pub fn is_video(p: &Path) -> bool {
+    p.is_file() && VIDEO.contains(&ext(p).as_str())
+}
+
+pub fn is_audio(p: &Path) -> bool {
+    p.is_file() && AUDIO.contains(&ext(p).as_str())
+}
+
+fn is_pdf(p: &Path) -> bool {
+    p.is_file() && ext(p) == "pdf"
+}
+
+fn is_word(p: &Path) -> bool {
+    p.is_file() && WORD.contains(&ext(p).as_str())
 }
 
 /// Размер файла или папки (со всем внутри; по ссылкам не ходим).
@@ -115,6 +174,39 @@ pub fn actions(paths: &[PathBuf], tg: bool) -> Vec<(Act, String, String)> {
         if paths.len() == 1 {
             out.push((Act::ReadText, "Прочитать текст".into(), "в буфер обмена".into()));
         }
+        let n = paths.len() as u64;
+        out.push((Act::PhotosPdf, "В PDF".into(), if n > 1 { format!("одним файлом, {}", count_ru(n, "страница", "страницы", "страниц")) } else { "страница A4".into() }));
+    }
+    let word = || {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS.get_or_init(crate::pdf::has_word)
+    };
+    if paths.iter().all(|p| is_pdf(p)) {
+        out.push((Act::PdfImages, "В картинки".into(), "каждая страница — PNG".into()));
+        if word() {
+            out.push((Act::PdfWord, "В Word".into(), "через Word, DOCX".into()));
+        }
+    }
+    if paths.iter().all(|p| is_word(p)) && word() {
+        out.push((Act::WordPdf, "В PDF".into(), "через Word".into()));
+    }
+    let all_ext = |e: &str| paths.iter().all(|p| ext(p) == e);
+    if paths.iter().all(|p| is_video(p)) {
+        if !all_ext("mp4") {
+            out.push((Act::Media(Media::Mp4), "В MP4".into(), "откроется везде".into()));
+        }
+        out.push((Act::Media(Media::ShrinkVideo), "Сжать видео".into(), "до 720p, MP4".into()));
+        out.push((Act::Media(Media::Mp3), "Звук в MP3".into(), String::new()));
+        out.push((Act::Media(Media::M4a), "Звук в M4A".into(), String::new()));
+    } else if paths.iter().all(|p| is_audio(p)) {
+        for (m, e) in [(Media::Mp3, "mp3"), (Media::M4a, "m4a"), (Media::Wav, "wav")] {
+            if !all_ext(e) {
+                out.push((Act::Media(m), format!("В {}", e.to_uppercase()), String::new()));
+            }
+        }
+    }
+    if tg && paths.len() == 1 && is_video(&paths[0]) && size_of(&paths[0]) > crate::telegram::SEND_LIMIT {
+        out.push((Act::VideoTelegram, "Сжать и в Telegram".into(), "уложу в 50 МБ".into()));
     }
     if tg {
         let total: u64 = paths.iter().map(|p| size_of(p)).sum();
@@ -140,6 +232,26 @@ pub fn busy() -> bool {
     BUSY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Ход долгой работы: 0..100, 255 — нет.
+static PROG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+static PROG_SHOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+fn set_progress(p: u8) {
+    PROG.store(p.min(100), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ход работы, если ушёл вперёд на 10% с прошлого показа.
+pub fn take_progress() -> Option<u8> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let p = PROG.load(Relaxed);
+    let shown = PROG_SHOWN.load(Relaxed);
+    if !busy() || p > 99 || (shown != 255 && p < shown.saturating_add(10)) || (shown == 255 && p < 10) {
+        return None;
+    }
+    PROG_SHOWN.store(p / 10 * 10, Relaxed);
+    Some(p)
+}
+
 /// Итог — один раз, для котика.
 pub fn take_done() -> Option<Done> {
     DONE.lock().ok()?.take()
@@ -150,6 +262,8 @@ pub fn start(act: Act, paths: Vec<PathBuf>) {
     if BUSY.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    PROG.store(255, std::sync::atomic::Ordering::Relaxed);
+    PROG_SHOWN.store(255, std::sync::atomic::Ordering::Relaxed);
     std::thread::spawn(move || {
         let d = run(act, &paths);
         crate::mood::note(&format!("перетащи: {act:?} {} шт. → {} ({})", paths.len(), d.text, d.sub));
@@ -217,7 +331,150 @@ pub fn run(act: Act, paths: &[PathBuf]) -> Done {
             Ok(t) => Done { ok: true, text: "Скопировал текст".into(), sub: crate::ocr::preview(&t, 34), copy: Some(t), ..Done::default() },
             Err(e) => fail("Не прочитал", e),
         },
+        Act::PhotosPdf => match photos_pdf(paths) {
+            Ok(out) => Done { ok: true, text: "Готово: PDF".into(), sub: name_of(&out), reveal: Some(out), ..Done::default() },
+            Err(e) => fail("Не получилось", e),
+        },
+        Act::PdfImages => each(paths, |p, k| {
+            let dir = crate::pdf::pages_dir(p);
+            let n = crate::pdf::render(p, &dir, &|pc| k(pc))?;
+            Ok((dir, count_ru(n as u64, "страница", "страницы", "страниц")))
+        }),
+        Act::WordPdf | Act::PdfWord => each(paths, |p, _| {
+            let to_pdf = act == Act::WordPdf;
+            let out = free_name(p.parent().unwrap_or(Path::new(".")), &stem_of(p), if to_pdf { "pdf" } else { "docx" });
+            crate::pdf::word(p, &out, to_pdf)?;
+            Ok((out.clone(), name_of(&out)))
+        }),
+        Act::Media(m) => each(paths, |p, k| {
+            let out = media(p, m, k)?;
+            let sub = if m == Media::ShrinkVideo { format!("{} → {}", crate::sensors::fmt_bytes(size_of(p)), crate::sensors::fmt_bytes(size_of(&out))) } else { name_of(&out) };
+            Ok((out, sub))
+        }),
+        Act::VideoTelegram => match video_telegram(&paths[0]) {
+            Ok(sub) => Done { ok: true, text: "Отправил в Telegram".into(), sub, ..Done::default() },
+            Err(e) => fail("Не отправилось", e),
+        },
     }
+}
+
+/// Сделать с каждым; ход — общий на все файлы.
+fn each(paths: &[PathBuf], f: impl Fn(&Path, &dyn Fn(u8)) -> Result<(PathBuf, String), String>) -> Done {
+    let n = paths.len().max(1);
+    let (mut last, mut errs) = (None, Vec::new());
+    for (i, p) in paths.iter().enumerate() {
+        let k = |pc: u8| set_progress(((i * 100 + pc as usize) / n) as u8);
+        match f(p, &k) {
+            Ok(r) => last = Some(r),
+            Err(e) => errs.push(e),
+        }
+    }
+    match (last, errs.first()) {
+        (Some((out, sub)), None) => Done { ok: true, text: "Готово".into(), sub, reveal: Some(out), ..Done::default() },
+        (Some((out, _)), Some(e)) => Done { ok: true, text: format!("Готово, но не всё: {}", errs.len()), sub: e.clone(), reveal: Some(out), ..Done::default() },
+        (None, e) => Done { ok: false, text: "Не получилось".into(), sub: e.cloned().unwrap_or_default(), ..Done::default() },
+    }
+}
+
+fn stem_of(p: &Path) -> String {
+    p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "файл".into())
+}
+
+/// Фото → один PDF рядом с первым (по порядку имён, как в Проводнике).
+fn photos_pdf(paths: &[PathBuf]) -> Result<PathBuf, String> {
+    let mut paths = paths.to_vec();
+    paths.sort_by(|a, b| natural(&name_of(a), &name_of(b)));
+    let f = factory().map_err(|e| e.message())?;
+    let mut pages = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        let (px, w, h) = load(&f, p, Some(3000)).map_err(|e| format!("{}: {e}", name_of(p)))?;
+        pages.push(crate::pdf::Page { jpg: jpg_bytes(&px, w, h, 0.88)?, w, h });
+        set_progress(((i + 1) * 95 / paths.len()) as u8);
+    }
+    let first = &paths[0];
+    let stem = if paths.len() > 1 { format!("{} и ещё {}", stem_of(first), paths.len() - 1) } else { stem_of(first) };
+    let out = free_name(first.parent().unwrap_or(Path::new(".")), &stem, "pdf");
+    crate::pdf::write_pdf(&pages, &out).map_err(|e| {
+        let _ = std::fs::remove_file(&out);
+        format!("не записать PDF: {e}")
+    })?;
+    Ok(out)
+}
+
+/// Сравнение имён как в Проводнике: «2» раньше «10».
+fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let r = unsafe { windows_sys::Win32::UI::Shell::StrCmpLogicalW(w(a).as_ptr(), w(b).as_ptr()) };
+    r.cmp(&0)
+}
+
+/// Битрейт файла, бит/с (весь, со звуком).
+fn bitrate(p: &Path, secs: f64) -> u32 {
+    (size_of(p) as f64 * 8.0 / secs.max(0.5)).min(u32::MAX as f64) as u32
+}
+
+/// Звук или видео → рядом с исходным.
+fn media(p: &Path, m: Media, k: &dyn Fn(u8)) -> Result<PathBuf, String> {
+    use crate::media::Out;
+    let info = crate::media::info(p)?;
+    let to = match m {
+        Media::Mp4 => {
+            // качество как было: битрейт исходного, но в разумных пределах
+            let v = bitrate(p, info.secs).saturating_sub(192_000).clamp(1_000_000, 12_000_000);
+            Out::Mp4 { short: 2160, vbr: v, abr: 24000 }
+        }
+        Media::ShrinkVideo => {
+            let v = (bitrate(p, info.secs).saturating_sub(128_000) as f64 * 0.6) as u32;
+            Out::Mp4 { short: 720, vbr: v.clamp(400_000, 2_500_000), abr: 16000 }
+        }
+        Media::M4a => Out::M4a,
+        Media::Mp3 => Out::Mp3,
+        Media::Wav => Out::Wav,
+    };
+    let stem = if m == Media::ShrinkVideo { format!("{} (сжато)", stem_of(p)) } else { stem_of(p) };
+    let out = free_name(p.parent().unwrap_or(Path::new(".")), &stem, m.ext());
+    crate::media::convert(p, &out, to, k)?;
+    if m == Media::ShrinkVideo && size_of(&out) >= size_of(p) {
+        let _ = std::fs::remove_file(&out);
+        return Err("Оно и так сжато — меньше не получится".into());
+    }
+    Ok(out)
+}
+
+/// Видео больше 50 МБ: сжать под размер и отправить; копия — во временной папке.
+fn video_telegram(p: &Path) -> Result<String, String> {
+    if !crate::telegram::ready() {
+        return Err("Telegram не подключён".into());
+    }
+    let info = crate::media::info(p)?;
+    if info.video.is_none() {
+        return Err("В файле нет видео".into());
+    }
+    // 45 МБ на всё, звук 128 кбит/с
+    let budget = (45u64 << 20) as f64 * 8.0 / info.secs.max(1.0);
+    let v = budget - 128_000.0;
+    if v < 250_000.0 {
+        let mins = (info.secs / 60.0).round() as u64;
+        return Err(format!("{mins} мин — слишком длинное: в 50 МБ будет каша. Отправь «В Telegram» частями"));
+    }
+    let v = (v as u32).min(2_500_000);
+    let short = if v >= 1_800_000 { 720 } else if v >= 900_000 { 480 } else { 360 };
+    let tmp = std::env::temp_dir().join("NortexCat");
+    let _ = std::fs::create_dir_all(&tmp);
+    let name = format!("{}.mp4", stem_of(p));
+    let out = tmp.join(&name);
+    crate::media::convert(p, &out, crate::media::Out::Mp4 { short, vbr: v, abr: 16000 }, &|pc| set_progress((pc as u32 * 90 / 100) as u8))?;
+    let r = (|| {
+        let len = size_of(&out);
+        if len > crate::telegram::SEND_LIMIT - (1 << 20) {
+            return Err("Сжатое всё равно больше 50 МБ".to_string());
+        }
+        let b = std::fs::read(&out).map_err(|e| e.to_string())?;
+        crate::telegram::send_video(&name, &b, "")?;
+        Ok(format!("{}p, {}", short, crate::sensors::fmt_bytes(len)))
+    })();
+    let _ = std::fs::remove_file(&out);
+    r
 }
 
 fn name_of(p: &Path) -> String {
@@ -735,6 +992,28 @@ mod tests {
         assert!(actions(&[t.clone()], false).is_empty(), "текстовый файл без Telegram — делать нечего");
         assert_eq!(actions(&[t], true).into_iter().map(|a| a.0).collect::<Vec<_>>(), [Act::Telegram]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn progress_every_ten_percent() {
+        use std::sync::atomic::Ordering::Relaxed;
+        BUSY.store(true, Relaxed);
+        PROG.store(255, Relaxed);
+        PROG_SHOWN.store(255, Relaxed);
+        let mut seen = Vec::new();
+        for p in [3, 8, 12, 15, 19, 23, 47, 48, 99, 100] {
+            set_progress(p);
+            if let Some(v) = take_progress() {
+                seen.push(v);
+            }
+        }
+        BUSY.store(false, Relaxed);
+        assert_eq!(seen, [12, 23, 47, 99]);
+    }
+
+    #[test]
+    fn natural_order() {
+        assert_eq!(natural("скан 2.png", "скан 10.png"), std::cmp::Ordering::Less);
     }
 
     #[test]

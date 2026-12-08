@@ -400,6 +400,8 @@ struct App {
     bubble_claude: bool,
     /// Облачко «Кошачьей недели»: клик открывает газету.
     bubble_week: bool,
+    /// «Перетащи на котика»: что делаем (подпись облачка с процентами).
+    drop_label: String,
     /// Облачко «Где ты живёшь?»: клик открывает страницу «Котик».
     bubble_city: bool,
     /// Первое знакомство: какую подсказку показать следующей (0 — всё показано) и когда.
@@ -1943,9 +1945,16 @@ unsafe fn show_drop_menu(paths: Vec<std::path::PathBuf>) {
     let (place, dpi) = menu_place();
     let Some(cmd) = menu::show(items, place, dpi) else { return };
     let Some(&(act, ref label, _)) = cmd.checked_sub(IDM_DROP).and_then(|i| acts.get(i)) else { return };
-    let busy = if act == crate::drop::Act::Telegram { "Отправляю в Telegram…" } else { "Делаю…" };
+    let busy = match act {
+        crate::drop::Act::Telegram => "Отправляю в Telegram…",
+        crate::drop::Act::VideoTelegram => "Сжимаю для Telegram…",
+        crate::drop::Act::Media(_) => "Перекодирую, это не быстро…",
+        crate::drop::Act::WordPdf | crate::drop::Act::PdfWord => "Прошу Word…",
+        _ => "Делаю…",
+    };
     with_app(|a| {
         a.bubble_claude = false;
+        a.drop_label = label.clone();
         a.show_bubble(busy, label, Face::Happy, 30);
     });
     crate::drop::start(act, paths);
@@ -2247,7 +2256,13 @@ fn sensors_tick() {
         if week {
             crate::week::tick(idle);
         }
-        // «Перетащи на котика»: готово
+        // «Перетащи на котика»: ход долгой работы и итог
+        if let Some(p) = crate::drop::take_progress() {
+            a.bubble_claude = false;
+            a.bubble_week = false;
+            let label = a.drop_label.clone();
+            a.show_bubble(&format!("Делаю… {p}%"), &label, Face::Happy, 30);
+        }
         if let Some(d) = crate::drop::take_done() {
             if let Some(t) = &d.copy {
                 crate::switcher::clipboard_set(t);
@@ -3230,6 +3245,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             sense_tick: 0,
             bubble_claude: true,
             bubble_week: false,
+            drop_label: String::new(),
             bubble_city: false,
             hello: if fresh || std::env::var_os("CLAUDECAT_HELLO").is_some() { 1 } else { 0 },
             hello_at: now + Duration::from_secs(4),
