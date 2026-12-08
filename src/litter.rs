@@ -1,9 +1,11 @@
 //! «Лоток»: мусор, который Windows и программы забыли за собой.
 //!
 //! Убирает только то, что точно не нужно: временные файлы, отчёты о сбоях,
-//! распакованные установщики — и всё это старше суток (вдруг установка идёт
-//! прямо сейчас). Кэш шейдеров, кэш браузеров и «Загрузки» не трогает:
-//! старое в «Загрузках» только показывает. Корзина — только по кнопке.
+//! распакованные установщики, кэш закрытых браузеров — и всё это старше суток
+//! (вдруг установка идёт прямо сейчас). Кэш шейдеров не трогает. Корзина —
+//! по кнопке целиком, по расписанию — только то, что лежит там 30+ дней.
+//! Старое в «Загрузках» показывает; по расписанию, если разрешили, кладёт
+//! его в Корзину (не удаляет).
 //!
 //! Безопасность: по ссылкам и junction не ходим и их не удаляем — иначе
 //! «временная» ссылка на папку с документами снесла бы документы. Занятые
@@ -34,16 +36,18 @@ pub enum Kind {
     Temp,
     Reports,
     Installers,
+    Caches,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Temp, Kind::Reports, Kind::Installers];
+    pub const ALL: [Kind; 4] = [Kind::Temp, Kind::Reports, Kind::Installers, Kind::Caches];
 
     pub fn title(self) -> &'static str {
         match self {
             Kind::Temp => "Временные файлы",
             Kind::Reports => "Отчёты о сбоях",
             Kind::Installers => "Остатки установщиков",
+            Kind::Caches => "Кэш браузеров",
         }
     }
 
@@ -52,9 +56,13 @@ impl Kind {
             Kind::Temp => "папки Temp, всё старше суток",
             Kind::Reports => "отчёты Windows об ошибках и дампы упавших программ",
             Kind::Installers => "распакованные драйверы NVIDIA и AMD, временные папки установщиков",
+            Kind::Caches => "картинки и скрипты сайтов, только у закрытых браузеров; входы на сайты остаются",
         }
     }
 }
+
+/// Корзина: убирать по расписанию то, что лежит там дольше месяца.
+const BIN_OLD: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// Сколько мусора одного вида.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -76,9 +84,11 @@ pub struct OldFile {
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     /// По видам, в порядке `Kind::ALL`.
-    pub piles: [Pile; 3],
+    pub piles: [Pile; 4],
     /// Корзина: байты и сколько вещей. None — не узнать (или тестовый режим).
     pub bin: Option<(u64, u64)>,
+    /// В Корзине дольше 30 дней (уберётся по расписанию).
+    pub bin_old: Pile,
     pub downloads: Vec<OldFile>,
     pub downloads_dir: String,
 }
@@ -104,6 +114,14 @@ pub struct Cleaned {
     pub stuck: u32,
     /// Это была Корзина.
     pub bin: bool,
+    /// Уборка по расписанию: `bytes` — мусор и старое из Корзины вместе.
+    pub auto: bool,
+    /// Из них — из Корзины (старше 30 дней).
+    pub bin_old: u64,
+    /// Старое из «Загрузок» переложено в Корзину: сколько и сколько весит
+    /// (место это не освобождает, поэтому не в `bytes`).
+    pub moved: u32,
+    pub moved_bytes: u64,
 }
 
 // ---------------------------------------------------------------- где искать
@@ -112,9 +130,12 @@ struct Roots {
     temp: Vec<PathBuf>,
     reports: Vec<PathBuf>,
     installers: Vec<PathBuf>,
+    caches: Vec<PathBuf>,
     downloads: Option<PathBuf>,
-    /// Тестовый режим: Корзину не трогаем.
-    test: bool,
+    /// Папки Корзины этого пользователя на всех дисках (`X:\$Recycle.Bin\<SID>`).
+    bins: Vec<PathBuf>,
+    /// Тестовый режим: настоящую Корзину не трогаем; «в Корзину» — сюда.
+    test: Option<PathBuf>,
 }
 
 fn env_path(k: &str) -> Option<PathBuf> {
@@ -123,13 +144,61 @@ fn env_path(k: &str) -> Option<PathBuf> {
 
 fn roots() -> Roots {
     if let Some(base) = env_path("CLAUDECAT_LITTER_ROOT") {
-        return roots_in(&base.join("Temp"), &base.join("Local"), &base.join("LocalLow"), &base.join("C"), Some(base.join("Downloads")), true);
+        let mut r = roots_in(&base.join("Temp"), &base.join("Local"), &base.join("LocalLow"), &base.join("C"), Some(base.join("Downloads")), true);
+        r.bins = vec![base.join("Bin")];
+        r.test = Some(base.join("Trashed"));
+        return r;
     }
     let local = env_path("LOCALAPPDATA").unwrap_or_default();
     let temp = std::env::temp_dir();
     let low = env_path("USERPROFILE").map(|u| u.join(r"AppData\LocalLow")).unwrap_or_default();
     let sys = env_path("SystemDrive").map(|d| PathBuf::from(format!("{}\\", d.display()))).unwrap_or_else(|| PathBuf::from(r"C:\"));
-    roots_in(&temp, &local, &low, &sys, downloads_dir(), false)
+    let mut r = roots_in(&temp, &local, &low, &sys, downloads_dir(), false);
+    r.bins = bin_dirs();
+    r
+}
+
+/// Браузеры: процесс и где их кэш (от `%LOCALAPPDATA%`). У Chromium-браузеров
+/// кэш в каждом профиле (`Default`, `Profile 1`…), у Firefox — в `cache2`.
+const BROWSERS: [(&str, &str); 7] = [
+    ("chrome.exe", r"Google\Chrome\User Data"),
+    ("msedge.exe", r"Microsoft\Edge\User Data"),
+    ("brave.exe", r"BraveSoftware\Brave-Browser\User Data"),
+    ("browser.exe", r"Yandex\YandexBrowser\User Data"),
+    ("vivaldi.exe", r"Vivaldi\User Data"),
+    ("opera.exe", r"Opera Software"),
+    ("firefox.exe", r"Mozilla\Firefox\Profiles"),
+];
+
+/// Папки кэша закрытых браузеров. Открытый браузер держит кэш и сам за ним
+/// следит — его пропускаем. Куки и пароли лежат не в кэше: входы не слетят.
+fn caches_in(local: &Path, running: &HashSet<String>) -> Vec<PathBuf> {
+    let mut out = vec![local.join(r"Microsoft\Windows\INetCache")];
+    for (exe, dir) in BROWSERS {
+        if running.contains(exe) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(local.join(dir)) else { continue };
+        for e in rd.flatten() {
+            let prof = e.path();
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let subs: &[&str] = if exe == "firefox.exe" { &["cache2"] } else { &["Cache", "Code Cache", "GPUCache"] };
+            for s in subs {
+                let p = prof.join(s);
+                if p.is_dir() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Имена запущенных программ (маленькими буквами).
+fn running_exes() -> HashSet<String> {
+    crate::win::process_names().into_iter().map(|n| n.to_lowercase()).collect()
 }
 
 fn roots_in(temp: &Path, local: &Path, low: &Path, sys: &Path, downloads: Option<PathBuf>, test: bool) -> Roots {
@@ -149,8 +218,10 @@ fn roots_in(temp: &Path, local: &Path, low: &Path, sys: &Path, downloads: Option
         temp: abs(t),
         reports: abs(vec![wer.join("ReportArchive"), wer.join("ReportQueue"), wer.join("Temp"), local.join("CrashDumps")]),
         installers: abs(vec![sys.join("NVIDIA"), sys.join("AMD"), local.join("SquirrelTemp")]),
+        caches: if local.is_absolute() { caches_in(local, &running_exes()) } else { Vec::new() },
         downloads,
-        test,
+        bins: Vec::new(),
+        test: test.then(PathBuf::new),
     }
 }
 
@@ -160,7 +231,7 @@ fn same(a: &Path, b: &Path) -> bool {
 }
 
 /// Папка «Загрузки» — где она на самом деле (её часто переносят на другой диск).
-fn downloads_dir() -> Option<PathBuf> {
+pub(crate) fn downloads_dir() -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
     unsafe {
@@ -221,11 +292,12 @@ fn place(r: &Roots, k: Kind) -> &[PathBuf] {
         Kind::Temp => &r.temp,
         Kind::Reports => &r.reports,
         Kind::Installers => &r.installers,
+        Kind::Caches => &r.caches,
     }
 }
 
-fn count(r: &Roots, skip: &HashSet<PathBuf>, now: SystemTime) -> [Pile; 3] {
-    let mut out = [Pile::default(); 3];
+fn count(r: &Roots, skip: &HashSet<PathBuf>, now: SystemTime) -> [Pile; 4] {
+    let mut out = [Pile::default(); 4];
     let mut seen: HashSet<String> = HashSet::new();
     for (i, k) in Kind::ALL.into_iter().enumerate() {
         for root in place(r, k) {
@@ -356,6 +428,148 @@ fn empty_bin() -> bool {
     hr >= 0 || bin_size().is_some_and(|(_, n)| n == 0)
 }
 
+/// SID того, кто запустил котика (`S-1-5-21-…`): папка его Корзины.
+fn my_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return None;
+        }
+        let mut buf = vec![0u64; 64];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(tok, TokenUser, buf.as_mut_ptr() as _, (buf.len() * 8) as u32, &mut len) != 0;
+        CloseHandle(tok);
+        if !ok {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut s: windows_sys::core::PWSTR = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 || s.is_null() {
+            return None;
+        }
+        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s as _);
+        Some(out)
+    }
+}
+
+/// Папки Корзины этого пользователя на всех несъёмных дисках.
+fn bin_dirs() -> Vec<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_FIXED: u32 = 3;
+    let Some(sid) = my_sid() else { return Vec::new() };
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .filter(|root| {
+            let w: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            unsafe { GetDriveTypeW(w.as_ptr()) == DRIVE_FIXED }
+        })
+        .map(|root| PathBuf::from(root).join("$Recycle.Bin").join(&sid))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// Вещь в Корзине: `$I…` — когда удалили и сколько весит, `$R…` — сама вещь.
+struct Binned {
+    info: PathBuf,
+    data: PathBuf,
+    bytes: u64,
+}
+
+/// Что лежит в Корзине дольше `min`. Время удаления — из файла `$I`
+/// (FILETIME по смещению 16, размер — по смещению 8).
+fn old_bin(dirs: &[PathBuf], now: SystemTime, min: Duration) -> Vec<Binned> {
+    let mut out = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix("$I") else { continue };
+            let Ok(b) = std::fs::read(e.path()) else { continue };
+            if b.len() < 24 {
+                continue;
+            }
+            let num = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+            let ft = num(16);
+            const UNIX_FT: u64 = 116_444_736_000_000_000;
+            if ft < UNIX_FT {
+                continue;
+            }
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs((ft - UNIX_FT) / 10_000_000);
+            if now.duration_since(at).unwrap_or(Duration::ZERO) < min {
+                continue;
+            }
+            out.push(Binned { info: e.path(), data: d.join(format!("$R{rest}")), bytes: num(8) });
+        }
+    }
+    out
+}
+
+/// Убирает старое из Корзины: сначала вещь, потом её `$I`.
+/// Ссылку удаляем как ссылку, не заходя внутрь.
+fn clean_old_bin(items: &[Binned]) -> (u64, u32) {
+    let (mut bytes, mut n) = (0, 0);
+    for it in items {
+        let gone = match std::fs::symlink_metadata(&it.data) {
+            Err(_) => true, // вещи уже нет — уберём и запись о ней
+            Ok(md) if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                std::fs::remove_dir(&it.data).or_else(|_| std::fs::remove_file(&it.data)).is_ok()
+            }
+            Ok(md) if md.is_dir() => std::fs::remove_dir_all(&it.data).is_ok(),
+            Ok(_) => std::fs::remove_file(&it.data).is_ok(),
+        };
+        if gone && std::fs::remove_file(&it.info).is_ok() {
+            bytes += it.bytes;
+            n += 1;
+        }
+    }
+    (bytes, n)
+}
+
+/// В Корзину без вопросов. Если вещь в Корзину не влезет (или диск без
+/// Корзины), Windows сама спросит, удалить ли насовсем.
+fn to_trash(path: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
+    let from: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT) as u16;
+    unsafe { SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted == 0 }
+}
+
+/// Уборка по расписанию: мусор, Корзина старше 30 дней, по желанию —
+/// старое из «Загрузок» в Корзину.
+fn auto_clean(r: &Roots, stuck: &mut HashSet<PathBuf>, now: SystemTime, downloads: bool) -> Cleaned {
+    let mut res = clean(r, stuck, now);
+    res.auto = true;
+    let (b, n) = clean_old_bin(&old_bin(&r.bins, now, BIN_OLD));
+    res.bin_old = b;
+    res.bytes += b;
+    res.files += n;
+    if downloads {
+        for o in r.downloads.as_deref().map(|d| old_downloads(d, now)).unwrap_or_default() {
+            let ok = match &r.test {
+                // тест: «Корзина» — своя папка
+                Some(t) => std::fs::create_dir_all(t).is_ok() && std::fs::rename(&o.path, t.join(&o.name)).is_ok(),
+                None => to_trash(&o.path),
+            };
+            if ok {
+                res.moved += 1;
+                res.moved_bytes += o.bytes;
+            }
+        }
+    }
+    res
+}
+
 // ---------------------------------------------------------------- фоновый поток
 
 #[derive(Clone, Copy, PartialEq)]
@@ -363,6 +577,8 @@ enum Job {
     Count,
     Clean,
     Bin,
+    /// По расписанию; `true` — и старое из «Загрузок» в Корзину.
+    Auto(bool),
 }
 
 #[derive(Default)]
@@ -434,6 +650,11 @@ pub fn empty_bin_now() {
     ask(Job::Bin);
 }
 
+/// Уборка по расписанию (решает котик, когда пора).
+pub fn auto_now(downloads: bool) {
+    ask(Job::Auto(downloads));
+}
+
 fn worker(s: Arc<Shared>) {
     let mut stuck: HashSet<PathBuf> = HashSet::new();
     let mut next = Instant::now() + Duration::from_secs(120);
@@ -452,17 +673,19 @@ fn worker(s: Arc<Shared>) {
         let now = SystemTime::now();
         let done = match job {
             Job::Clean => Some(clean(&r, &mut stuck, now)),
-            Job::Bin if !r.test => {
+            Job::Auto(dl) => Some(auto_clean(&r, &mut stuck, now, dl)),
+            Job::Bin if r.test.is_none() => {
                 let before = bin_size().unwrap_or((0, 0));
                 let ok = empty_bin();
                 let after = bin_size().unwrap_or((0, 0));
                 let gone = before.0.saturating_sub(after.0);
-                Some(Cleaned { bytes: gone, files: before.1.saturating_sub(after.1) as u32, stuck_bytes: if ok { 0 } else { after.0 }, stuck: 0, bin: true })
+                Some(Cleaned { bytes: gone, files: before.1.saturating_sub(after.1) as u32, stuck_bytes: if ok { 0 } else { after.0 }, stuck: 0, bin: true, ..Default::default() })
             }
             _ => None,
         };
         if let Some(d) = done {
-            crate::mood::note(&format!("лоток: убрано {} в {} файлах, не удалось {} ({})", d.bytes, d.files, d.stuck_bytes, if d.bin { "корзина" } else { "мусор" }));
+            let what = if d.bin { "корзина" } else if d.auto { "по расписанию" } else { "мусор" };
+            crate::mood::note(&format!("лоток: убрано {} в {} файлах (из Корзины {}), в Корзину {} шт., не удалось {} ({what})", d.bytes, d.files, d.bin_old, d.moved, d.stuck_bytes));
             if let Ok(mut g) = s.done.lock() {
                 *g = Some(d);
             }
@@ -472,7 +695,8 @@ fn worker(s: Arc<Shared>) {
         }
         let rep = Report {
             piles: count(&r, &stuck, now),
-            bin: if r.test { None } else { bin_size() },
+            bin: if r.test.is_some() { None } else { bin_size() },
+            bin_old: old_bin(&r.bins, now, BIN_OLD).iter().fold(Pile::default(), |p, b| Pile { bytes: p.bytes + b.bytes, files: p.files + 1 }),
             downloads: r.downloads.as_deref().map(|d| old_downloads(d, now)).unwrap_or_default(),
             downloads_dir: r.downloads.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
         };
@@ -567,6 +791,55 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// `$I`-файл Корзины: версия 2, размер, время удаления, путь.
+    fn binned(dir: &Path, id: &str, bytes: usize, days: u64, as_dir: bool) {
+        let ft = (SystemTime::now() - Duration::from_secs(days * 86400)).duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() * 10_000_000 + 116_444_736_000_000_000;
+        let mut i = Vec::new();
+        i.extend(2u64.to_le_bytes());
+        i.extend((bytes as u64).to_le_bytes());
+        i.extend(ft.to_le_bytes());
+        i.extend(4u32.to_le_bytes());
+        i.extend("C:\\x".encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()));
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(format!("$I{id}")), i).unwrap();
+        if as_dir {
+            put(&dir.join(format!("$R{id}")).join("inner.txt"), bytes, 0);
+        } else {
+            fs::write(dir.join(format!("$R{id}")), vec![1u8; bytes]).unwrap();
+        }
+    }
+
+    #[test]
+    fn auto_cleans_old_bin_and_moves_downloads() {
+        let base = std::env::temp_dir().join(format!("claudecat-auto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("Bin");
+        binned(&bin, "OLD.txt", 300, 40, false);
+        binned(&bin, "OLDDIR", 500, 31, true);
+        binned(&bin, "NEW.txt", 700, 3, false);
+        put(&base.join(r"Temp\old.tmp"), 1000, 3);
+        put(&base.join(r"Downloads\old.zip"), 7000, 200);
+        put(&base.join(r"Downloads\new.zip"), 7000, 1);
+        // кэш браузера: старое уходит, свежее остаётся
+        put(&base.join(r"Local\Vivaldi\User Data\Default\Cache\Cache_Data\f_0001"), 900, 5);
+        put(&base.join(r"Local\Vivaldi\User Data\Default\Cache\Cache_Data\f_0002"), 900, 0);
+        put(&base.join(r"Local\Vivaldi\User Data\Default\Network\Cookies"), 50, 30);
+
+        let mut r = roots_in(&base.join("Temp"), &base.join("Local"), &base.join("LocalLow"), &base.join("C"), Some(base.join("Downloads")), true);
+        r.bins = vec![bin.clone()];
+        r.test = Some(base.join("Trashed"));
+        let now = SystemTime::now();
+        assert_eq!(old_bin(&r.bins, now, BIN_OLD).len(), 2);
+        let res = auto_clean(&r, &mut HashSet::new(), now, true);
+        assert_eq!((res.bytes, res.bin_old, res.moved, res.moved_bytes), (1000 + 900 + 800, 800, 1, 7000), "{res:?}");
+        assert!(bin.join("$INEW.txt").exists() && bin.join("$RNEW.txt").exists(), "свежее в Корзине осталось");
+        assert!(!bin.join("$ROLDDIR").exists() && !bin.join("$IOLD.txt").exists());
+        assert!(base.join(r"Trashed\old.zip").exists() && base.join(r"Downloads\new.zip").exists());
+        assert!(base.join(r"Local\Vivaldi\User Data\Default\Network\Cookies").exists(), "куки не трогаем");
+        assert!(base.join(r"Local\Vivaldi\User Data\Default\Cache\Cache_Data\f_0002").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn odd_temp_is_left_alone() {
         let r = roots_in(Path::new(r"C:\Users\Кот"), Path::new(""), Path::new(r"C:\Users\Кот\AppData\LocalLow"), Path::new(r"C:\"), None, true);
@@ -596,6 +869,8 @@ mod tests {
             println!("{:24} {:>10} в {} файлах", k.title(), crate::sensors::fmt_bytes(p.bytes), p.files);
         }
         println!("корзина {:?}", bin_size().map(|(b, n)| (crate::sensors::fmt_bytes(b), n)));
+        let old = old_bin(&r.bins, now, BIN_OLD);
+        println!("в Корзине 30+ дней: {} шт., {} ({:?})", old.len(), crate::sensors::fmt_bytes(old.iter().map(|b| b.bytes).sum()), r.bins);
         let old = r.downloads.as_deref().map(|d| old_downloads(d, now)).unwrap_or_default();
         println!("старое в «Загрузках»: {} шт., {}", old.len(), crate::sensors::fmt_bytes(old.iter().map(|o| o.bytes).sum()));
         println!("за {:?}", t.elapsed());

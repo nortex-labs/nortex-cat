@@ -12,6 +12,7 @@ pub mod bright;
 pub mod browser;
 pub mod canvas;
 pub mod config;
+pub mod drop;
 pub mod event;
 pub mod fleas;
 pub mod fps;

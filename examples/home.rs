@@ -100,7 +100,8 @@ fn main() {
     let mb = 1u64 << 20;
     let old = |name: &str, bytes: u64, days: u32, dir: bool| OldFile { path: format!(r"C:\Users\Кот\Downloads\{name}"), name: name.into(), bytes, days, dir };
     let litter = Litter {
-        piles: [Pile { bytes: 3 * gb + 300 * mb, files: 18342 }, Pile { bytes: 412 * mb, files: 7 }, Pile { bytes: gb + 80 * mb, files: 231 }],
+        piles: [Pile { bytes: 3 * gb + 300 * mb, files: 18342 }, Pile { bytes: 412 * mb, files: 7 }, Pile { bytes: gb + 80 * mb, files: 231 }, Pile { bytes: 640 * mb, files: 2210 }],
+        bin_old: Pile { bytes: gb, files: 12 },
         bin: Some((2 * gb + 512 * mb, 41)),
         downloads: vec![
             old("ubuntu-24.04-desktop-amd64.iso", 5 * gb + 700 * mb, 240, false),

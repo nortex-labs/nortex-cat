@@ -271,6 +271,11 @@ pub fn process_name(pid: u32) -> String {
     processes().remove(&pid).map(|p| p.1).unwrap_or_default()
 }
 
+/// Имена exe всех запущенных процессов.
+pub fn process_names() -> Vec<String> {
+    processes().into_values().map(|p| p.1).collect()
+}
+
 /// Все процессы: pid → (родитель, имя exe).
 fn processes() -> std::collections::HashMap<u32, (u32, String)> {
     let mut map = std::collections::HashMap::new();

@@ -159,6 +159,10 @@ enum Hit {
     Kill,
     Clean,
     EmptyBin,
+    /// Лоток по расписанию: 0, 1 или 7 дней.
+    LitterEvery(u8),
+    /// 0 — «Загрузки» в Корзину, 1 — итог в Telegram.
+    LitterPref(u8),
     OldFile(u16),
     OpenDownloads,
     AlarmAdd,
@@ -1682,6 +1686,15 @@ fn click(hit: Hit) {
                 h.litter_busy = true;
                 h.invalidate();
             });
+        }
+        Hit::LitterEvery(d) => {
+            crate::app::litter_every(d);
+            with_home(|h| h.invalidate());
+        }
+        Hit::LitterPref(i) => {
+            let now = crate::app::litter_sched().map(|s| if i == 0 { s.1 } else { s.2 }).unwrap_or(false);
+            crate::app::litter_pref(i, !now);
+            with_home(|h| h.invalidate());
         }
         Hit::EmptyBin => {
             with_home(|h| {

@@ -38,6 +38,11 @@ pub fn split_url(url: &str) -> Option<(bool, String, u16, String)> {
 /// Запрос. `body` — (тип содержимого, байты) для POST. Возвращает код ответа и тело.
 /// `wait_ms` — сколько ждать ответа (для долгого опроса — дольше).
 pub fn request(url: &str, body: Option<(&str, &[u8])>, wait_ms: i32) -> Result<(u32, Vec<u8>), String> {
+    request_t(url, body, 15_000, wait_ms)
+}
+
+/// То же, но со своим временем на отправку: большой файл уходит долго.
+pub fn request_t(url: &str, body: Option<(&str, &[u8])>, send_ms: i32, wait_ms: i32) -> Result<(u32, Vec<u8>), String> {
     let (secure, host, port, path) = split_url(url).ok_or("неверная ссылка")?;
     let err = || unsafe { windows_sys::Win32::Foundation::GetLastError() };
     unsafe {
@@ -45,7 +50,7 @@ pub fn request(url: &str, body: Option<(&str, &[u8])>, wait_ms: i32) -> Result<(
         if session.0.is_null() {
             return Err("нет доступа в интернет".into());
         }
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, wait_ms);
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, send_ms, wait_ms);
         let conn = H(WinHttpConnect(session.0, wide(&host).as_ptr(), port, 0));
         if conn.0.is_null() {
             return Err(format!("нет связи ({})", err()));

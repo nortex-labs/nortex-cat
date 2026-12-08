@@ -48,6 +48,15 @@ pub struct Config {
     /// Лоток: сколько убрано за всё время (байты) и когда котик последний раз жаловался (секунды Unix).
     pub litter_total: u64,
     pub litter_nag: u64,
+    /// Лоток по расписанию: 0 — выключен, 1 — раз в день, 7 — раз в неделю.
+    pub litter_auto: u8,
+    /// Когда убирал по расписанию (секунды Unix) и сколько убрал.
+    pub litter_auto_at: u64,
+    pub litter_auto_got: u64,
+    /// По расписанию класть в Корзину старое из «Загрузок».
+    pub litter_old_dl: bool,
+    /// Итог уборки по расписанию — в Telegram.
+    pub litter_tg: bool,
     /// Будильник: таймеры, будильники, напоминания — и звенеть ли со звуком.
     pub alarms: Vec<crate::alarm::Item>,
     pub alarm_sound: bool,
@@ -289,6 +298,15 @@ impl Config {
             born: i("born", 0).clamp(0, 99991231) as u32,
             litter_total: v["litter_total"].as_u64().unwrap_or(0),
             litter_nag: v["litter_nag"].as_u64().unwrap_or(0),
+            litter_auto: match v["litter_auto"].as_u64() {
+                Some(1) => 1,
+                Some(7) => 7,
+                _ => 0,
+            },
+            litter_auto_at: v["litter_auto_at"].as_u64().unwrap_or(0),
+            litter_auto_got: v["litter_auto_got"].as_u64().unwrap_or(0),
+            litter_old_dl: v["litter_old_dl"].as_bool().unwrap_or(false),
+            litter_tg: v["litter_tg"].as_bool().unwrap_or(true),
             alarms: v["alarms"]
                 .as_array()
                 .map(|a| {
@@ -371,6 +389,11 @@ impl Config {
             "born": self.born,
             "litter_total": self.litter_total,
             "litter_nag": self.litter_nag,
+            "litter_auto": self.litter_auto,
+            "litter_auto_at": self.litter_auto_at,
+            "litter_auto_got": self.litter_auto_got,
+            "litter_old_dl": self.litter_old_dl,
+            "litter_tg": self.litter_tg,
             "alarms": self.alarms.iter().map(|a| json!({
                 "id": a.id, "kind": a.kind.code(), "label": a.label, "at": a.at, "every": a.every, "span": a.span,
             })).collect::<Vec<_>>(),

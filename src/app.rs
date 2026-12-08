@@ -64,6 +64,8 @@ const HOTKEY_OCR: i32 = 5;
 const WM_APP_PICK: u32 = WM_APP + 10;
 /// «Почему тормозит?» нашёл: lParam — `Box<Vec<slow::Finding>>`, wParam 1 — итог закрытия (`Box<(String, String)>`).
 const WM_APP_SLOW: u32 = WM_APP + 11;
+/// Тестовый котик: «бросили» файлы (Box<Vec<PathBuf>> в lParam).
+const WM_APP_DROP: u32 = WM_APP + 12;
 const T_VOICE: usize = 5;
 /// Нажали клавишу Котоглаза, когда котик был занят, — повторяем, а не теряем.
 const T_EYE_RETRY: usize = 6;
@@ -927,6 +929,35 @@ impl App {
         }
     }
 
+    /// Уборка по расписанию закончилась: облачко и, если можно, Telegram.
+    fn litter_auto_done(&mut self, d: &crate::litter::Cleaned) {
+        use crate::sensors::fmt_bytes;
+        if d.bytes == 0 && d.moved == 0 {
+            return;
+        }
+        let head = if d.bytes > 0 { format!("Убрал {}", fmt_bytes(d.bytes)) } else { "Прибрался".to_string() };
+        if !self.mood.dnd() {
+            self.bubble_claude = false;
+            self.bubble_week = false;
+            self.show_bubble(&head, "Лоток по расписанию", Face::Happy, 8);
+        }
+        if !(self.cfg.litter_tg && self.cfg.toys.has(Toy::Telegram) && self.tg_can()) {
+            return;
+        }
+        let mut lines = vec![format!("🧹 {head} — лоток по расписанию")];
+        let junk = d.bytes - d.bin_old;
+        if junk > 0 {
+            lines.push(format!("• временные файлы и кэш — {}", fmt_bytes(junk)));
+        }
+        if d.bin_old > 0 {
+            lines.push(format!("• из Корзины, что лежало там 30+ дней — {}", fmt_bytes(d.bin_old)));
+        }
+        if d.moved > 0 {
+            lines.push(format!("• старое из «Загрузок» в Корзину — {} шт., {}", d.moved, fmt_bytes(d.moved_bytes)));
+        }
+        crate::telegram::send(&lines.join("\n"), crate::telegram::Kb::None);
+    }
+
     /// Первое знакомство: три подсказки по очереди, когда ты у компьютера.
     fn hello_tick(&mut self, idle: u64, now: Instant) {
         if self.hello == 0 || now < self.hello_at || idle >= 60 || self.bubble.is_some() || self.mood.dnd() {
@@ -1117,6 +1148,11 @@ impl App {
         } else if v["e"] == "__home" {
             let page = page_code(v["p"].as_str().unwrap_or(""));
             unsafe { PostMessageW(self.hwnd, WM_APP_HOME, page, 0) };
+        } else if v["e"] == "__drop" && std::env::var_os("CLAUDECAT_DATA_DIR").is_some() {
+            // только у тестового котика: «бросить» файлы без мыши (пути через |)
+            let paths: Vec<std::path::PathBuf> = v["p"].as_str().unwrap_or("").split('|').filter(|s| !s.is_empty()).map(Into::into).collect();
+            let msg = Box::into_raw(Box::new(paths));
+            unsafe { PostMessageW(self.hwnd, WM_APP_DROP, 0, msg as isize) };
         } else if v["e"] == "__voicewav" && std::env::var_os("CLAUDECAT_DATA_DIR").is_some() {
             // только у тестового котика: распознать WAV вместо микрофона
             let b = std::fs::read(v["p"].as_str().unwrap_or("")).unwrap_or_default();
@@ -1828,6 +1864,70 @@ unsafe fn remove_project(projects: &[crate::config::Project]) {
     });
 }
 
+/// Принимать брошенные файлы (игрушка «Перетащи на котика»).
+fn accept_drops(hwnd: HWND, on: bool) {
+    use windows_sys::Win32::UI::Shell::DragAcceptFiles;
+    unsafe { DragAcceptFiles(hwnd, on as i32) };
+}
+
+/// Пути брошенных файлов.
+unsafe fn dropped(h: windows_sys::Win32::UI::Shell::HDROP) -> Vec<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW};
+    let n = DragQueryFileW(h, u32::MAX, null_mut(), 0);
+    let mut out = Vec::new();
+    for i in 0..n.min(200) {
+        let len = DragQueryFileW(h, i, null_mut(), 0);
+        let mut buf = vec![0u16; len as usize + 1];
+        DragQueryFileW(h, i, buf.as_mut_ptr(), buf.len() as u32);
+        out.push(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+    }
+    DragFinish(h);
+    out
+}
+
+const IDM_DROP: usize = 300;
+
+/// Бросили файлы на котика: меню того, что он сможет с ними сделать.
+unsafe fn show_drop_menu(paths: Vec<std::path::PathBuf>) {
+    if paths.is_empty() || !crate::toys::on(Toy::Drop) {
+        return;
+    }
+    if crate::drop::busy() {
+        with_app(|a| a.show_bubble("Погоди, я ещё занят", "Доделываю прошлое", Face::Alert, 4));
+        return;
+    }
+    let acts = crate::drop::actions(&paths, crate::toys::on(Toy::Telegram) && crate::telegram::ready());
+    let what = match paths.as_slice() {
+        [one] => short_path(&one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 30),
+        many => format!("{} шт.", many.len()),
+    };
+    if acts.is_empty() {
+        let sub = if crate::toys::on(Toy::Telegram) { "Подключи Telegram — отправлю туда" } else { "С такими файлами пока ничего не умею" };
+        with_app(|a| {
+            a.bubble_claude = false;
+            a.show_bubble(&format!("Не знаю, что делать с {what}"), sub, Face::Alert, 6);
+        });
+        return;
+    }
+    let mut items = vec![menu::Item::info(&what), menu::Item::sep()];
+    for (i, (_, label, hint)) in acts.iter().enumerate() {
+        let mut it = menu::Item::new(IDM_DROP + i, label);
+        if !hint.is_empty() {
+            it = it.hint(hint);
+        }
+        items.push(it);
+    }
+    let (place, dpi) = menu_place();
+    let Some(cmd) = menu::show(items, place, dpi) else { return };
+    let Some(&(act, ref label, _)) = cmd.checked_sub(IDM_DROP).and_then(|i| acts.get(i)) else { return };
+    let busy = if act == crate::drop::Act::Telegram { "Отправляю в Telegram…" } else { "Делаю…" };
+    with_app(|a| {
+        a.bubble_claude = false;
+        a.show_bubble(busy, label, Face::Happy, 30);
+    });
+    crate::drop::start(act, paths);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let main = MAIN.load(Ordering::Relaxed) as HWND;
     let is_bubble = hwnd != main;
@@ -1870,6 +1970,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_app(|a| a.on_event(&s));
             }
             return 1;
+        }
+        WM_APP_DROP => {
+            let paths = *Box::from_raw(lp as *mut Vec<std::path::PathBuf>);
+            show_drop_menu(paths);
+            return 0;
+        }
+        WM_DROPFILES => {
+            let paths = dropped(wp as _);
+            show_drop_menu(paths);
+            return 0;
         }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_LBUTTONDOWN => {
@@ -2114,14 +2224,31 @@ fn sensors_tick() {
         if week {
             crate::week::tick(idle);
         }
+        // «Перетащи на котика»: готово
+        if let Some(d) = crate::drop::take_done() {
+            if let Some(t) = &d.copy {
+                crate::switcher::clipboard_set(t);
+            }
+            if let Some(p) = &d.reveal {
+                crate::fleas::reveal(&p.to_string_lossy());
+            }
+            a.bubble_claude = false;
+            a.bubble_week = false;
+            a.show_bubble(&d.text, &d.sub, if d.ok { Face::Happy } else { Face::Sad }, if d.ok { 6 } else { 10 });
+        }
         // лоток: итог уборки — в счётчик и «Чистота!»
         if let Some(d) = crate::litter::take_news() {
             a.cfg.litter_total += d.bytes;
+            if d.auto {
+                a.cfg.litter_auto_got = d.bytes;
+            }
             a.cfg.save();
             if week {
                 crate::week::bump_cleaned(d.bytes);
             }
-            if d.bytes > 0 {
+            if d.auto {
+                a.litter_auto_done(&d);
+            } else if d.bytes > 0 {
                 alerts.push(a.mood.fire("cleaned", crate::sensors::fmt_bytes(d.bytes), now));
             } else if a.clean_asked {
                 a.bubble_claude = false;
@@ -2172,6 +2299,13 @@ fn sensors_tick() {
             if let Some(r) = crate::litter::latest().filter(|_| a.cfg.toys.has(Toy::Litter)) {
                 let junk = r.junk();
                 let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                // по расписанию: первый подсчёт уже был (через 2 мин после запуска), не в игре
+                let every = a.cfg.litter_auto as u64 * 86400;
+                if every > 0 && unix.saturating_sub(a.cfg.litter_auto_at) >= every && !a.mood.dnd() && !crate::litter::busy() {
+                    a.cfg.litter_auto_at = unix;
+                    a.cfg.save();
+                    crate::litter::auto_now(a.cfg.litter_old_dl);
+                }
                 if crate::litter::nag_due(junk, unix.saturating_sub(a.cfg.litter_nag)) && idle < 60 && !a.mood.dnd() && !home::is_open() {
                     a.cfg.litter_nag = unix;
                     a.cfg.save();
@@ -2440,8 +2574,28 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
             };
             tg::send(&reply, Kb::None);
         }
+        Incoming::File { chat, id, name, size } if chat == mine => {
+            if !crate::toys::on(Toy::Drop) {
+                tg::send("Файлы с телефона котик сохраняет, когда включена игрушка «Перетащи на котика».", Kb::None);
+                return;
+            }
+            if size > tg::GET_LIMIT {
+                tg::send(&format!("Файл {} — боты скачивают только до 20 МБ. Отправь его частями или через облако.", crate::sensors::fmt_bytes(size)), Kb::None);
+                return;
+            }
+            std::thread::spawn(move || {
+                let reply = match tg::get_file(&id).and_then(|b| crate::drop::save_download(&name, &b)) {
+                    Ok(p) => {
+                        crate::mood::note(&format!("telegram: файл сохранён {}", p.display()));
+                        format!("📥 Сохранил в «Загрузки»: {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name))
+                    }
+                    Err(e) => format!("Не получилось сохранить: {e}"),
+                };
+                tg::send(&reply, Kb::None);
+            });
+        }
         Incoming::Other { chat } if chat == mine => {
-            tg::send("Голосовые и картинки пока не разбираю — напиши фразой, например «через 20 мин чай».", Kb::None);
+            tg::send("Голосовые и стикеры не разбираю — напиши фразой, например «через 20 мин чай».", Kb::None);
         }
         Incoming::Button { chat, query, data, msg } if chat == mine => {
             if data == "r" {
@@ -2662,6 +2816,38 @@ pub(crate) fn litter_total() -> Option<u64> {
     with_app(|a| a.cfg.litter_total)
 }
 
+/// Лоток по расписанию для страницы: (как часто, «Загрузки» в Корзину,
+/// итог в Telegram, когда убирал, сколько убрал, Telegram подключён).
+pub(crate) fn litter_sched() -> Option<(u8, bool, bool, u64, u64, bool)> {
+    with_app(|a| {
+        let c = &a.cfg;
+        (c.litter_auto, c.litter_old_dl, c.litter_tg, c.litter_auto_at, c.litter_auto_got, c.toys.has(Toy::Telegram) && !c.tg_token.is_empty())
+    })
+}
+
+/// Как часто убирать: 0, 1 или 7 дней. Включили — первая уборка через минуту-другую.
+pub(crate) fn litter_every(days: u8) {
+    with_app(|a| {
+        if a.cfg.litter_auto != days {
+            a.cfg.litter_auto = days;
+            a.cfg.litter_auto_at = 0;
+            a.cfg.save();
+        }
+    });
+}
+
+/// 0 — «Загрузки» в Корзину, 1 — итог в Telegram.
+pub(crate) fn litter_pref(i: u8, v: bool) {
+    with_app(|a| {
+        if i == 0 {
+            a.cfg.litter_old_dl = v;
+        } else {
+            a.cfg.litter_tg = v;
+        }
+        a.cfg.save();
+    });
+}
+
 /// Попросить котика снять показания, не дожидаясь таймера.
 pub(crate) fn sensors_now() {
     let main = MAIN.load(Ordering::Relaxed) as HWND;
@@ -2722,6 +2908,7 @@ pub(crate) fn set_toy(t: Toy, on: bool) {
             }
             Toy::Fleas | Toy::Week if on => crate::fleas::start(),
             Toy::Litter if on => crate::litter::start(),
+            Toy::Drop => accept_drops(a.hwnd, on),
             Toy::Keyboard => {
                 crate::awake::listen(a.hwnd, WM_APP_AWAKE, on);
                 if !on && crate::awake::is_on() {
@@ -2959,6 +3146,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             if a.cfg.toys.has(Toy::Fleas) || a.cfg.toys.has(Toy::Week) {
                 crate::fleas::start();
             }
+            accept_drops(a.hwnd, a.cfg.toys.has(Toy::Drop));
             if a.cfg.toys.has(Toy::Litter) {
                 crate::litter::start();
             }

@@ -73,8 +73,10 @@ pub enum Incoming {
     /// Текст: фраза для Будильника или команда. `reply` — на какое сообщение
     /// котика ответили (0 — просто текст).
     Text { chat: i64, text: String, reply: i64 },
-    /// Голосовое, стикер, картинка…
+    /// Голосовое, стикер…
     Other { chat: i64 },
+    /// Файл, фото, видео или музыка с телефона: `file_id`, имя, размер.
+    File { chat: i64, id: String, name: String, size: u64 },
     /// Нажали кнопку под сообщением.
     Button { chat: i64, query: String, data: String, msg: i64 },
 }
@@ -388,6 +390,9 @@ pub fn parse_update(u: &Value, now: i64) -> Option<Incoming> {
     if now - m["date"].as_i64().unwrap_or(now) > 600 {
         return None;
     }
+    if let Some(f) = incoming_file(m, chat) {
+        return Some(f);
+    }
     let Some(text) = m["text"].as_str() else { return Some(Incoming::Other { chat }) };
     let cmd = text.split_whitespace().next().unwrap_or("");
     if cmd == "/start" || cmd.starts_with("/start@") {
@@ -396,6 +401,80 @@ pub fn parse_update(u: &Value, now: i64) -> Option<Incoming> {
     }
     let reply = m["reply_to_message"]["message_id"].as_i64().unwrap_or(0);
     Some(Incoming::Text { chat, text: text.trim().to_string(), reply })
+}
+
+/// Файл в сообщении: документ, фото (самое большое), видео, музыка, голосовое не считаем.
+fn incoming_file(m: &Value, chat: i64) -> Option<Incoming> {
+    let date = m["date"].as_i64().unwrap_or(0);
+    let (f, name) = if m["document"].is_object() {
+        (&m["document"], m["document"]["file_name"].as_str().map(String::from))
+    } else if let Some(p) = m["photo"].as_array().and_then(|a| a.last()) {
+        (p, Some(format!("фото {date}.jpg")))
+    } else if m["video"].is_object() {
+        (&m["video"], m["video"]["file_name"].as_str().map(String::from).or(Some(format!("видео {date}.mp4"))))
+    } else if m["audio"].is_object() {
+        (&m["audio"], m["audio"]["file_name"].as_str().map(String::from).or(Some(format!("музыка {date}.mp3"))))
+    } else {
+        return None;
+    };
+    let name = name.unwrap_or_else(|| format!("файл {date}"));
+    Some(Incoming::File { chat, id: f["file_id"].as_str()?.to_string(), name, size: f["file_size"].as_u64().unwrap_or(0) })
+}
+
+/// Telegram отдаёт боту файлы до 20 МБ.
+pub const GET_LIMIT: u64 = 20 << 20;
+/// И принимает от бота до 50 МБ.
+pub const SEND_LIMIT: u64 = 50 << 20;
+
+/// Отправить файл в чат (ждёт, пока уйдёт; звать не из главного потока).
+pub fn send_file(name: &str, data: &[u8], caption: &str) -> Result<(), String> {
+    let (token, chat) = {
+        let c = lock(&CONN);
+        (c.token.clone(), c.chat)
+    };
+    if token.is_empty() || chat == 0 {
+        return Err("Telegram не подключён".into());
+    }
+    let boundary = format!("----NortexCat{:x}", unix_now() as u64 ^ data.len() as u64);
+    let mut body = Vec::with_capacity(data.len() + 1024);
+    let field = |b: &mut Vec<u8>, k: &str, v: &str| {
+        b.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+    };
+    field(&mut body, "chat_id", &chat.to_string());
+    if !caption.is_empty() {
+        field(&mut body, "caption", caption);
+    }
+    // имя файла: кавычки и переводы строк ломают заголовок
+    let safe: String = name.chars().map(|c| if c == '"' || c.is_control() { '_' } else { c }).collect();
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{safe}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+    body.extend_from_slice(data);
+    body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let url = format!("{}/bot{}/sendDocument", base(), token);
+    // на отправку — не меньше минуты, плюс по секунде на каждые 100 КБ (медленный интернет)
+    let send_ms = (60_000 + data.len() / 100).min(i32::MAX as usize) as i32;
+    let ctype = format!("multipart/form-data; boundary={boundary}");
+    let (st, bytes) = crate::net::request_t(&url, Some((&ctype, &body)), send_ms, 120_000)?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| format!("Telegram ответил {st}"))?;
+    if v["ok"].as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(v["description"].as_str().unwrap_or("Telegram не принял файл").to_string())
+    }
+}
+
+/// Скачать файл, который прислали боту (до 20 МБ).
+pub fn get_file(id: &str) -> Result<Vec<u8>, String> {
+    let token = lock(&CONN).token.clone();
+    if token.is_empty() {
+        return Err("Telegram не подключён".into());
+    }
+    let info = api(&token, "getFile", &json!({"file_id": id}), 15_000).map_err(|e| e.text())?;
+    let path = info["file_path"].as_str().ok_or("Telegram не отдал файл: больше 20 МБ?")?;
+    let (st, bytes) = crate::net::request_t(&format!("{}/file/bot{}/{}", base(), token, path), None, 15_000, 120_000)?;
+    if st != 200 {
+        return Err(format!("Telegram ответил {st}"));
+    }
+    Ok(bytes)
 }
 
 fn keyboard(kb: &Kb) -> Option<Value> {

@@ -12,6 +12,65 @@ impl Home {
         }
     }
 
+    /// Карточка «По расписанию»: как часто, «Загрузки» в Корзину, итог в Telegram.
+    fn litter_sched_card(&mut self, c: &mut Canvas, x0: i32, y: i32, cw: i32, r: &litter::Report) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let pad = p(16);
+        let Some((every, old_dl, tg, at, got, tg_ok)) = crate::app::litter_sched() else { return y };
+        let rows: Vec<(u8, &str, String, bool)> = if every == 0 {
+            Vec::new()
+        } else {
+            let mut v = vec![(
+                0u8,
+                "Старое из «Загрузок» — в Корзину",
+                if r.downloads.is_empty() {
+                    "То, что не трогали 3+ месяца. Сейчас такого нет".to_string()
+                } else {
+                    format!("То, что не трогали 3+ месяца. Сейчас: {}, {}", count(r.downloads.len() as u64, "вещь", "вещи", "вещей"), fmt_bytes(r.downloads.iter().map(|o| o.bytes).sum()))
+                },
+                old_dl,
+            )];
+            if tg_ok {
+                v.push((1u8, "Итог в Telegram", "«Убрал 2,3 ГБ» — когда было что убрать".to_string(), tg));
+            }
+            v
+        };
+        let rh = p(60);
+        let h = p(118) + rows.len() as i32 * rh;
+        card(c, &self.pal, x0, y, cw, h, dpi);
+        text(c, "По расписанию", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let status = if every == 0 {
+            "котик убирает, только когда попросишь".to_string()
+        } else if at == 0 {
+            "первая уборка — через пару минут".to_string()
+        } else {
+            let days = (unix.saturating_sub(at) / 86400) as u32;
+            let left = (at + every as u64 * 86400).saturating_sub(unix);
+            let next = if left < 3600 { "скоро".to_string() } else if left < 86400 { format!("через {} ч", left / 3600) } else { format!("через {}", count(left.div_ceil(86400), "день", "дня", "дней")) };
+            let last = if days == 0 { "сегодня".to_string() } else { ago(days) };
+            format!("прошлый раз {last}: {} · следующий {next}", if got > 0 { format!("убрано {}", fmt_bytes(got)) } else { "было чисто".into() })
+        };
+        text_r(c, &status, self.fonts.small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
+        let (bw, bh) = (p(150), p(34));
+        for (n, (d, label)) in [(0u8, "Выключено"), (1, "Раз в день"), (7, "Раз в неделю")].into_iter().enumerate() {
+            self.button(c, x0 + pad + n as i32 * (bw + p(8)), y + p(44), bw, bh, label, every == d, Hit::LitterEvery(d));
+        }
+        text_w(c, "Временные файлы, отчёты, кэш закрытых браузеров, Корзина старше 30 дней. Не во время игры.", self.fonts.small, x0 + pad, y + p(88), cw - 2 * pad, self.pal.sub);
+        for (n, (i, title, sub, on)) in rows.into_iter().enumerate() {
+            let ry = y + p(112) + n as i32 * rh;
+            c.fill_rect(x0 + pad, ry, cw - 2 * pad, 1, self.pal.border);
+            if self.hit(x0, ry + 1, cw, rh - 2, Hit::LitterPref(i)) {
+                c.round_rect(x0 + 1, ry + 1, cw - 2, rh - 2, p(9) as f32, self.pal.hover);
+            }
+            text(c, title, self.fonts.body, x0 + pad, ry + p(10), self.pal.text);
+            text_w(c, &sub, self.fonts.small, x0 + pad, ry + p(33), cw - 2 * pad - p(60), self.pal.sub);
+            self.switch(c, x0 + cw - pad - p(44), ry + p(18), on);
+        }
+        y + h
+    }
+
     pub(in crate::home) fn litter_page(&mut self, c: &mut Canvas) -> i32 {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
@@ -28,7 +87,7 @@ impl Home {
         let junk = r.junk();
         let done = self.litter_done.filter(|d| !d.bin);
         let note_h = if done.is_some() { p(26) } else { 0 };
-        let hh = p(112) + note_h + 3 * p(48);
+        let hh = p(112) + note_h + litter::Kind::ALL.len() as i32 * p(48);
         card(c, &self.pal, x0, y, cw, hh, self.dpi);
         text(c, "Можно убрать", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
         let big = if junk == 0 { "Чисто!".to_string() } else { fmt_bytes(junk) };
@@ -65,11 +124,19 @@ impl Home {
         }
         y += hh + gap;
 
+        y = self.litter_sched_card(c, x0, y, cw, &r) + gap;
+
         // Корзина
         let hb = p(96);
         card(c, &self.pal, x0, y, cw, hb, self.dpi);
         text(c, "Корзина", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
-        text_r(c, "только по кнопке", self.fonts.small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
+        let auto = crate::app::litter_sched().is_some_and(|s| s.0 > 0);
+        let note = match (auto, r.bin_old.files) {
+            (true, 0) => "по расписанию — только старше 30 дней".to_string(),
+            (true, n) => format!("{} лежат 30+ дней, уберу по расписанию", count(n as u64, "вещь", "вещи", "вещей")),
+            _ => "только по кнопке".to_string(),
+        };
+        text_r(c, &note, self.fonts.small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
         let bin_done = self.litter_done.filter(|d| d.bin);
         let (s, has) = match r.bin {
             None => ("Котик не смог заглянуть в Корзину".to_string(), false),
@@ -153,7 +220,7 @@ impl Home {
         text(c, "Что котик не трогает", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
         para(
             c,
-            "Кэш шейдеров (иначе игры подтормаживают, пока не соберут его заново), кэш браузеров (иначе слетят входы на сайты) и «Загрузки». Обновления Windows и старую Windows.old убирает сама Windows: там нужны права администратора.",
+            "Кэш шейдеров (иначе игры подтормаживают, пока не соберут его заново), кэш открытых браузеров, куки и пароли (входы на сайты не слетят). «Загрузки» — только если разрешишь, и только в Корзину. Обновления Windows и старую Windows.old убирает сама Windows: там нужны права администратора.",
             self.fonts.small,
             x0 + pad,
             y + p(40),
