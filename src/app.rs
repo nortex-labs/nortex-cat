@@ -2856,6 +2856,8 @@ fn tg_to_claude(tag: &str, text: &str) {
     }
     let text = text.to_string();
     crate::mood::note(&format!("telegram: ответ для Claude ({project})"));
+    // ответ пришлём, даже если Claude управится быстрее 10 секунд
+    with_app(|a| a.state.expect_reply(pid));
     let tag = tag.to_string();
     std::thread::spawn(move || match crate::win::type_into_console(pid, &text) {
         Ok(()) => tg::send_project(
@@ -2944,6 +2946,9 @@ fn tg_claude_key(query: &str, key: &str, msg: i64) {
     let key = key.to_string();
     let (query, project) = (query.to_string(), project.to_string());
     crate::mood::note(&format!("telegram: кнопка «{key}» для Claude ({project})"));
+    if key != "e" {
+        with_app(|a| a.state.expect_reply(pid));
+    }
     tg::strip(msg);
     std::thread::spawn(move || {
         let r = if key == "e" { crate::win::esc_into_console(pid) } else { crate::win::type_into_console(pid, &key) };

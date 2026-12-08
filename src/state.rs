@@ -241,6 +241,13 @@ impl Session {
 
 impl State {
     /// Процесс Claude Code, что последним работал в проекте (для ответа из ветки Telegram).
+    /// Этому Claude написали из Telegram — ответ пришлём, сколько бы он ни работал.
+    pub fn expect_reply(&mut self, pid: u32) {
+        if pid != 0 {
+            self.expect.insert(pid);
+        }
+    }
+
     pub fn pid_of(&self, project: &str) -> Option<u32> {
         self.sessions.values().filter(|s| s.claude && s.pid != 0 && s.project == project).max_by_key(|s| s.last).map(|s| s.pid)
     }
@@ -284,6 +291,8 @@ pub struct State {
     happy_until: Option<Instant>,
     meow_until: Option<Instant>,
     pub notify_min_secs: u64,
+    /// Claude, которым написали из Telegram: про конец хода сообщить, даже если он короткий.
+    expect: std::collections::HashSet<u32>,
 }
 
 pub fn fmt_secs(s: u64) -> String {
@@ -344,6 +353,7 @@ impl State {
             happy_until: None,
             meow_until: None,
             notify_min_secs: 10,
+            expect: Default::default(),
         }
     }
 
@@ -494,7 +504,8 @@ impl State {
                     s.turn_secs = s.turn_elapsed(now);
                     // радуется после успеха, грустит после ошибки
                     self.happy_until = Some(now + HAPPY_FOR);
-                    if s.turn_secs >= min_secs || s.failed {
+                    let asked = self.expect.remove(&s.pid);
+                    if s.turn_secs >= min_secs || s.failed || asked {
                         notice = Some(Notice::Done {
                             project: s.project().to_string(),
                             secs: s.turn_secs,
@@ -846,6 +857,19 @@ mod tests {
         let t = Instant::now();
         st.apply(&ev("UserPromptSubmit", "", ""), t);
         assert!(st.apply(&ev("Stop", "", ""), t + Duration::from_secs(3)).is_none());
+    }
+
+    #[test]
+    fn short_turn_asked_from_telegram_notifies_once() {
+        let mut st = State::new();
+        let t = Instant::now();
+        let e = |name: &str| Ev { cp: 77, ..ev(name, "", "") };
+        st.expect_reply(77);
+        st.apply(&e("UserPromptSubmit"), t);
+        assert!(matches!(st.apply(&e("Stop"), t + Duration::from_secs(3)), Some(Notice::Done { .. })));
+        // следующий короткий ход — снова молча
+        st.apply(&e("UserPromptSubmit"), t + Duration::from_secs(4));
+        assert!(st.apply(&e("Stop"), t + Duration::from_secs(6)).is_none());
     }
 
     #[test]
