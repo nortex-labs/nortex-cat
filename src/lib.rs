@@ -34,6 +34,7 @@ pub mod ring;
 pub mod sched;
 pub mod scene;
 pub mod sensors;
+pub mod slow;
 pub mod space;
 pub mod sprites;
 pub mod telegram;

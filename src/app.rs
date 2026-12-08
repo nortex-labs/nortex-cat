@@ -62,6 +62,8 @@ const HOTKEY_OCR: i32 = 5;
 /// Пипетка или «Текст с экрана» ответили: wParam — `pick::PICKED | цвет`,
 /// `pick::AREA` (текст в коробке в lParam) или 0.
 const WM_APP_PICK: u32 = WM_APP + 10;
+/// «Почему тормозит?» нашёл: lParam — `Box<Vec<slow::Finding>>`, wParam 1 — итог закрытия (`Box<(String, String)>`).
+const WM_APP_SLOW: u32 = WM_APP + 11;
 const T_VOICE: usize = 5;
 /// Нажали клавишу Котоглаза, когда котик был занят, — повторяем, а не теряем.
 const T_EYE_RETRY: usize = 6;
@@ -96,6 +98,7 @@ const IDM_EYE: usize = 8;
 const IDM_CHATTY: usize = 9;
 const IDM_CAT_VOICE: usize = 12;
 const IDM_SHOP: usize = 13;
+const IDM_SLOW: usize = 14;
 // меню терминалов (двойной клик)
 const IDM_TERM_HOME: usize = 20;
 const IDM_TERM_ADD: usize = 21;
@@ -413,6 +416,8 @@ struct App {
     flip: bool,
     /// Уборку лотка попросили из меню: сказать итог, даже если убирать было нечего.
     clean_asked: bool,
+    /// «Почему тормозит?» уже ищет.
+    slow_busy: bool,
 }
 
 impl App {
@@ -1440,6 +1445,9 @@ unsafe fn show_menu(hwnd: HWND) {
         items.push(menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key));
     }
     items.push(menu::Item::new(IDM_SHOP, "Магазин игрушек").hint(&shop_hint));
+    if with_app(|a| a.cfg.toys.has(Toy::Fleas)).unwrap_or(false) {
+        items.push(menu::Item::new(IDM_SLOW, "Почему тормозит?"));
+    }
     if claude {
         items.push(menu::Item::new(IDM_OPEN, "Открыть терминал…").hint(if dbl { "2× клик" } else { "" }));
     }
@@ -1465,10 +1473,89 @@ unsafe fn show_menu(hwnd: HWND) {
         home::open(None);
     } else if cmd == IDM_EYE {
         change_overlay(|o| o.on = !o.on);
+    } else if cmd == IDM_SLOW {
+        why_slow(hwnd);
     } else if let Some(pin) = cmd.checked_sub(IDM_PIN).and_then(|i| crate::pins::ALL.get(i)) {
         run_pin(hwnd, pin);
     } else {
         with_app(|a| a.menu_command(cmd));
+    }
+}
+
+/// «Почему тормозит?»: котик ищет виновника в фоне, итог — облачко-меню.
+unsafe fn why_slow(hwnd: HWND) {
+    if with_app(|a| std::mem::replace(&mut a.slow_busy, true)).unwrap_or(true) {
+        return;
+    }
+    with_app(|a| {
+        a.bubble_claude = false;
+        a.show_bubble("Смотрю, кто тормозит…", "Процессор, память, диск, видеокарта", Face::Happy, 8);
+    });
+    crate::slow::start(hwnd, WM_APP_SLOW);
+}
+
+/// Что нашёл «Почему тормозит?»: сообщение и кнопка, что сделать.
+unsafe fn slow_found(hwnd: HWND, found: Vec<crate::slow::Finding>) {
+    use crate::slow::Fix;
+    with_app(|a| {
+        a.slow_busy = false;
+        a.hide_bubble();
+    });
+    let (place, dpi) = menu_place();
+    let mut items = Vec::new();
+    let mut fixes = Vec::new();
+    for (i, f) in found.iter().enumerate() {
+        if i > 0 {
+            items.push(menu::Item::sep());
+        }
+        items.push(menu::Item::info(&f.title));
+        if !f.sub.is_empty() {
+            items.push(menu::Item::new(1, &f.sub).enabled(false));
+        }
+        match &f.fix {
+            Fix::None => {}
+            Fix::Close { name, .. } => {
+                items.push(menu::Item::new(100 + i, &format!("Закрыть {name}")).hint("как крестиком"));
+                fixes.push(i);
+            }
+            Fix::Balanced => {
+                items.push(menu::Item::new(100 + i, "Включить обычный режим"));
+                fixes.push(i);
+            }
+        }
+    }
+    items.push(menu::Item::sep());
+    items.push(menu::Item::new(2, if fixes.is_empty() { "Понятно" } else { "Не надо" }));
+    let Some(cmd) = menu::show(items, place, dpi) else { return };
+    let Some(f) = cmd.checked_sub(100).and_then(|i| found.get(i)) else { return };
+    match f.fix.clone() {
+        Fix::Balanced => {
+            let ok = crate::slow::set_balanced();
+            with_app(|a| {
+                a.bubble_claude = false;
+                if ok {
+                    a.show_bubble("Включил обычный режим", "Схема питания «Сбалансированная»", Face::Happy, 5);
+                } else {
+                    a.show_bubble("Не смог переключить", "Windows не дала поменять схему питания", Face::Alert, 5);
+                }
+            });
+        }
+        Fix::Close { name, pids } => {
+            crate::mood::note(&format!("тормозит: закрываю {name}"));
+            let main = hwnd as usize;
+            std::thread::spawn(move || {
+                let msg = match crate::slow::close(&pids) {
+                    crate::slow::Closed::Yes => (format!("Закрыл {name}"), "Должно полегчать".to_string()),
+                    crate::slow::Closed::Asking => (format!("{name} что-то спрашивает"), "Наверное, сохранить ли — ответь ей".to_string()),
+                    crate::slow::Closed::No => (format!("Не смог закрыть {name}"), "Она запущена от администратора — закрой её сам".to_string()),
+                };
+                let b = Box::into_raw(Box::new(msg));
+                if PostMessageW(main as HWND, WM_APP_BUBBLE, 0, b as isize) == 0 {
+                    drop(Box::from_raw(b));
+                }
+            });
+        }
+        Fix::None => {}
     }
 }
 
@@ -1939,6 +2026,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if crate::toys::on(Toy::Ocr) {
                 crate::pick::start(hwnd, WM_APP_PICK, crate::pick::Mode::Area);
             }
+            return 0;
+        }
+        WM_APP_SLOW => {
+            let found = Box::from_raw(lp as *mut Vec<crate::slow::Finding>);
+            slow_found(hwnd, *found);
             return 0;
         }
         WM_APP_PICK => {
@@ -2807,6 +2899,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             life: crate::life::Life::new(Instant::now()),
             flip: false,
             clean_asked: false,
+            slow_busy: false,
             visible: false,
             light: false,
             fonts: None,

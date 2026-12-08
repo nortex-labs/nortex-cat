@@ -152,6 +152,14 @@ pub fn set_fast(on: bool) {
     shared().fast.store(on, Ordering::Relaxed);
 }
 
+/// «Почему тормозит?»: смотреть часто, пока котик ищет виновника (страница может быть закрыта).
+static BOOST: AtomicBool = AtomicBool::new(false);
+
+pub fn boost(on: bool) {
+    shared();
+    BOOST.store(on, Ordering::Relaxed);
+}
+
 pub fn latest() -> Option<Report> {
     shared().report.lock().ok()?.clone()
 }
@@ -165,10 +173,11 @@ fn worker(s: Arc<Shared>) {
     let mut wait = Duration::from_secs(30);
     loop {
         let t = Instant::now();
-        while t.elapsed() < wait && !s.fast.load(Ordering::Relaxed) {
+        let fast_now = || s.fast.load(Ordering::Relaxed) || BOOST.load(Ordering::Relaxed);
+        while t.elapsed() < wait && !fast_now() {
             std::thread::sleep(Duration::from_millis(250));
         }
-        let fast = s.fast.load(Ordering::Relaxed);
+        let fast = fast_now();
         let r = sc.scan(fast);
         if let Ok(mut g) = s.report.lock() {
             *g = Some(r);
@@ -176,7 +185,7 @@ fn worker(s: Arc<Shared>) {
         wait = Duration::from_secs(60);
         if fast {
             let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(2) && s.fast.load(Ordering::Relaxed) {
+            while t.elapsed() < Duration::from_secs(2) && fast_now() {
                 std::thread::sleep(Duration::from_millis(100));
             }
             wait = Duration::ZERO;
@@ -430,7 +439,7 @@ fn connections() -> HashMap<u32, u32> {
 }
 
 /// Путь, время процессора (100 нс), личная память и сколько байт прочитано и записано.
-unsafe fn probe(pid: u32) -> Option<(String, u64, u64, u64)> {
+pub(crate) unsafe fn probe(pid: u32) -> Option<(String, u64, u64, u64)> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if h.is_null() {
@@ -452,7 +461,7 @@ unsafe fn probe(pid: u32) -> Option<(String, u64, u64, u64)> {
     Some((path?, cpu, mem, io))
 }
 
-fn processes() -> Vec<(u32, String)> {
+pub(crate) fn processes() -> Vec<(u32, String)> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     let mut out = Vec::new();
     unsafe {
@@ -490,7 +499,7 @@ fn is_cat(path: &str) -> bool {
     name == "claudecat.exe" || (name.starts_with("claudecat.old-") && name.ends_with(".exe"))
 }
 
-fn stem(path: &str) -> String {
+pub(crate) fn stem(path: &str) -> String {
     std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
 }
 

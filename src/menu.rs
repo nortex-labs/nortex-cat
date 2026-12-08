@@ -84,11 +84,17 @@ pub struct Item {
     pub hint: String,
     pub checked: bool,
     pub enabled: bool,
+    /// Строка-сообщение: обычным цветом, не нажимается.
+    pub info: bool,
 }
 
 impl Item {
     pub fn new(id: usize, label: &str) -> Item {
-        Item { id, label: label.into(), hint: String::new(), checked: false, enabled: true }
+        Item { id, label: label.into(), hint: String::new(), checked: false, enabled: true, info: false }
+    }
+    /// Строка-сообщение: читается как текст, не нажимается.
+    pub fn info(label: &str) -> Item {
+        Item { id: 1, label: label.into(), hint: String::new(), checked: false, enabled: false, info: true }
     }
     pub fn hint(mut self, h: &str) -> Item {
         self.hint = h.into();
@@ -194,6 +200,7 @@ struct Menu {
     pal: Palette,
     font: HFONT,
     small: HFONT,
+    bold: HFONT,
     hover: Option<usize>,
     done: Option<Option<usize>>,
     /// Силуэт с тенью — рисуется один раз, пункты поверх него.
@@ -366,8 +373,8 @@ impl Menu {
             if it.checked {
                 c.paw((x0 + p(11)) as f32, (y + h / 2) as f32, p(11) as f32, pal.accent);
             }
-            let col = if !it.enabled { pal.sub } else if hot { pal.accent_hi } else { pal.text };
-            let m = render(&it.label, self.font, g.w);
+            let col = if it.info { pal.text } else if !it.enabled { pal.sub } else if hot { pal.accent_hi } else { pal.text };
+            let m = render(&it.label, if it.info { self.bold } else { self.font }, g.w);
             c.mask(&m, g.text_x, y + (h - m.h) / 2, col);
             if !it.hint.is_empty() {
                 let m = render(&it.hint, self.small, g.w);
@@ -512,6 +519,7 @@ pub fn show(items: Vec<Item>, place: Place, dpi: u32) -> Option<usize> {
     }
     let font = font_face("Segoe UI Variable Text", px(13, dpi), 400, false);
     let small = font_face("Segoe UI Variable Text", px(12, dpi), 400, false);
+    let bold = font_face("Segoe UI Variable Text", px(13, dpi), 600, false);
     let pal = match place {
         Place::Thought { .. } => palette(false),
         Place::At(..) => palette(light_taskbar()),
@@ -551,6 +559,7 @@ pub fn show(items: Vec<Item>, place: Place, dpi: u32) -> Option<usize> {
         if hwnd.is_null() {
             DeleteObject(font as _);
             DeleteObject(small as _);
+            DeleteObject(bold as _);
             return None;
         }
         let canvas = Canvas::new(geo.w, geo.h, 0);
@@ -561,6 +570,7 @@ pub fn show(items: Vec<Item>, place: Place, dpi: u32) -> Option<usize> {
             pal,
             font,
             small,
+            bold,
             hover: None,
             done: None,
             bg,
@@ -603,6 +613,7 @@ pub fn show(items: Vec<Item>, place: Place, dpi: u32) -> Option<usize> {
         MENU.with(|s| *s.borrow_mut() = None);
         DeleteObject(font as _);
         DeleteObject(small as _);
+        DeleteObject(bold as _);
         result
     }
 }
