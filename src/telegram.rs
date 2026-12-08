@@ -92,13 +92,17 @@ pub enum Kb {
     Claude,
     /// Telegram сам открывает ответ на это сообщение.
     Force(&'static str),
+    /// Свои кнопки: ряды (надпись, данные).
+    Rows(Vec<Vec<(String, String)>>),
+    /// Кнопка «🐾 Пульт» под полем ввода — всегда под рукой.
+    Pult,
 }
 
 enum Cmd {
     Send { text: String, kb: Kb, ring: Option<u64>, tag: Option<String> },
     Close { ring: u64, note: String },
     Answer { query: String, text: String },
-    Edit { msg: i64, text: String },
+    Edit { msg: i64, text: String, kb: Kb },
     Strip { msg: i64 },
 }
 
@@ -195,7 +199,12 @@ pub fn strip(msg: i64) {
 
 /// Заменить текст сообщения и убрать кнопки.
 pub fn edit(msg: i64, text: &str) {
-    push(Cmd::Edit { msg, text: text.into() });
+    push(Cmd::Edit { msg, text: text.into(), kb: Kb::None });
+}
+
+/// Заменить текст сообщения и кнопки под ним.
+pub fn edit_kb(msg: i64, text: &str, kb: Kb) {
+    push(Cmd::Edit { msg, text: text.into(), kb });
 }
 
 // ---------------------------------------------------------------- потоки
@@ -277,6 +286,14 @@ fn poller() {
                     bot_id = me["id"].as_i64().unwrap_or(0);
                     offset = load_offset(bot_id);
                     backoff = 5;
+                    // список команд в меню «/» у поля ввода
+                    let cmds = json!({"commands": [
+                        {"command": "menu", "description": "Пульт: скриншот, звук, выключить…"},
+                        {"command": "list", "description": "Что стоит в Будильнике"},
+                        {"command": "claude", "description": "Задача для Claude: /claude проект задача"},
+                        {"command": "help", "description": "Что умеет котик"}
+                    ]});
+                    let _ = api(&token, "setMyCommands", &cmds, 15_000);
                 }
                 Err(ApiErr::Api(401 | 404, _)) => {
                     set_status(|s| {
@@ -428,6 +445,15 @@ pub const SEND_LIMIT: u64 = 50 << 20;
 
 /// Отправить файл в чат (ждёт, пока уйдёт; звать не из главного потока).
 pub fn send_file(name: &str, data: &[u8], caption: &str) -> Result<(), String> {
+    send_media("sendDocument", "document", name, data, caption)
+}
+
+/// Отправить картинку как фото (Telegram сам сожмёт до 2560 px; до 10 МБ).
+pub fn send_photo(name: &str, data: &[u8], caption: &str) -> Result<(), String> {
+    send_media("sendPhoto", "photo", name, data, caption)
+}
+
+fn send_media(method: &str, kind: &str, name: &str, data: &[u8], caption: &str) -> Result<(), String> {
     let (token, chat) = {
         let c = lock(&CONN);
         (c.token.clone(), c.chat)
@@ -446,10 +472,10 @@ pub fn send_file(name: &str, data: &[u8], caption: &str) -> Result<(), String> {
     }
     // имя файла: кавычки и переводы строк ломают заголовок
     let safe: String = name.chars().map(|c| if c == '"' || c.is_control() { '_' } else { c }).collect();
-    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{safe}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{kind}\"; filename=\"{safe}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
     body.extend_from_slice(data);
     body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let url = format!("{}/bot{}/sendDocument", base(), token);
+    let url = format!("{}/bot{}/{method}", base(), token);
     // на отправку — не меньше минуты, плюс по секунде на каждые 100 КБ (медленный интернет)
     let send_ms = (60_000 + data.len() / 100).min(i32::MAX as usize) as i32;
     let ctype = format!("multipart/form-data; boundary={boundary}");
@@ -485,6 +511,8 @@ fn keyboard(kb: &Kb) -> Option<Value> {
         Kb::Test => Some(json!({"inline_keyboard": [[b("Нажми меня", "t".into())]]})),
         Kb::Claude => Some(json!({"inline_keyboard": [[b("✍️ Ответить", "r".into())]]})),
         Kb::Force(hint) => Some(json!({"force_reply": true, "input_field_placeholder": hint})),
+        Kb::Rows(rows) => Some(json!({"inline_keyboard": rows.iter().map(|r| r.iter().map(|(t, d)| b(t, d.clone())).collect::<Vec<_>>()).collect::<Vec<_>>()})),
+        Kb::Pult => Some(json!({"keyboard": [[{"text": crate::remote::PULT}]], "resize_keyboard": true, "is_persistent": true})),
     }
 }
 
@@ -539,8 +567,12 @@ fn sender(cmd: Cmd, rings: &mut HashMap<u64, (i64, String)>) {
                 report(api(&token, "editMessageText", &body, 15_000));
             }
         }
-        Cmd::Edit { msg, text } => {
-            report(api(&token, "editMessageText", &json!({"chat_id": chat, "message_id": msg, "text": text}), 15_000));
+        Cmd::Edit { msg, text, kb } => {
+            let mut body = json!({"chat_id": chat, "message_id": msg, "text": text});
+            if let Some(k) = keyboard(&kb) {
+                body["reply_markup"] = k;
+            }
+            report(api(&token, "editMessageText", &body, 15_000));
         }
         Cmd::Strip { msg } => {
             report(api(&token, "editMessageReplyMarkup", &json!({"chat_id": chat, "message_id": msg}), 15_000));

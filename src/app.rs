@@ -101,6 +101,7 @@ const IDM_CHATTY: usize = 9;
 const IDM_CAT_VOICE: usize = 12;
 const IDM_SHOP: usize = 13;
 const IDM_SLOW: usize = 14;
+const IDM_POWER_CANCEL: usize = 15;
 // меню терминалов (двойной клик)
 const IDM_TERM_HOME: usize = 20;
 const IDM_TERM_ADD: usize = 21;
@@ -1476,7 +1477,12 @@ unsafe fn show_menu(hwnd: HWND) {
     .unwrap_or_default();
     let pinned = with_app(|a| pin_items(a)).unwrap_or_default();
     let shop_hint = if toys == 0 { String::new() } else { format!("включено {toys}") };
-    let mut items = vec![menu::Item::new(IDM_HOME, "Кошкин дом").hint(if dbl { "" } else { "2× клик" })];
+    let mut items = Vec::new();
+    if let Some((p, clock)) = crate::remote::pending() {
+        items.push(menu::Item::new(IDM_POWER_CANCEL, &format!("Отменить {}", p.noun())).hint(&clock));
+        items.push(menu::Item::sep());
+    }
+    items.push(menu::Item::new(IDM_HOME, "Кошкин дом").hint(if dbl { "" } else { "2× клик" }));
     if eye {
         items.push(menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key));
     }
@@ -1511,6 +1517,8 @@ unsafe fn show_menu(hwnd: HWND) {
         change_overlay(|o| o.on = !o.on);
     } else if cmd == IDM_SLOW {
         why_slow(hwnd);
+    } else if cmd == IDM_POWER_CANCEL {
+        crate::remote::cancel_power("на компьютере");
     } else if let Some(pin) = cmd.checked_sub(IDM_PIN).and_then(|i| crate::pins::ALL.get(i)) {
         run_pin(hwnd, pin);
     } else {
@@ -2530,7 +2538,7 @@ pub(crate) fn test_ring(kind: crate::alarm::Kind) {
 
 // ---------------------------------------------------------------- Telegram
 
-const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.";
+const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\n🐾 Пульт (кнопка внизу или /menu) — скриншот, звук, буфер обмена, ссылка на компьютере, «Почему тормозит?», выключить.\nПришлёшь ссылку — открою её на компьютере.\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.";
 
 /// Пришло из Telegram. Слушаем только свой чат; /start запоминает чат, если он ещё не выбран.
 fn tg_incoming(inc: crate::telegram::Incoming) {
@@ -2550,18 +2558,33 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
                 crate::mood::note("telegram: чат запомнен");
                 home::alarms_changed();
             }
-            tg::send(TG_HELLO, Kb::None);
+            tg::send(TG_HELLO, Kb::Pult);
         }
         Incoming::Text { chat, text, reply } if chat == mine && reply != 0 && tg::tag_of(reply).is_some() => {
             let tag = tg::tag_of(reply).unwrap_or_default();
+            if tag.starts_with("p:") {
+                if tg_remote_ok() {
+                    crate::remote::on_reply(&tag, &text);
+                }
+                return;
+            }
             tg_to_claude(&tag, &text);
         }
         Incoming::Text { chat, text, .. } if chat == mine => {
+            if crate::remote::is_menu(&text) || crate::remote::only_url(&text).is_some() {
+                if tg_remote_ok() {
+                    crate::remote::on_text(&text);
+                }
+                return;
+            }
             let cmd = text.split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("").to_lowercase();
             let reply = match cmd.as_str() {
                 "/claude" | "/c" => tg_claude_task(text.split_once(char::is_whitespace).map_or("", |r| r.1)),
                 "/list" | "список" | "/список" => tg_list(),
-                "/help" | "помощь" => TG_HELLO.to_string(),
+                "/help" | "помощь" => {
+                    tg::send(TG_HELLO, Kb::Pult);
+                    return;
+                }
                 _ => match with_app(|a| add_alarm_here(a, &text)) {
                     Some(Ok(it)) => {
                         home::alarms_changed();
@@ -2598,6 +2621,14 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
             tg::send("Голосовые и стикеры не разбираю — напиши фразой, например «через 20 мин чай».", Kb::None);
         }
         Incoming::Button { chat, query, data, msg } if chat == mine => {
+            if let Some(d) = data.strip_prefix("p:") {
+                if with_app(|a| a.cfg.tg_remote).unwrap_or(false) {
+                    crate::remote::on_button(&query, d, msg);
+                } else {
+                    tg::answer(&query, "Пульт выключен — включи его на странице «Telegram»");
+                }
+                return;
+            }
             if data == "r" {
                 tg::answer(&query, "");
                 match tg::tag_of(msg) {
@@ -2632,6 +2663,28 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
         // чужие чаты — молчим
         _ => {}
     }
+}
+
+/// Пульт включён; нет — котик так и отвечает.
+fn tg_remote_ok() -> bool {
+    let on = with_app(|a| a.cfg.tg_remote).unwrap_or(false);
+    if !on {
+        crate::telegram::send("Пульт выключен — включи «Пульт» на странице «Telegram» в Кошкином доме.", crate::telegram::Kb::None);
+    }
+    on
+}
+
+/// Фраза с телефона: облачко над котиком на 20 секунд, с мяу.
+pub(crate) fn say_bubble(title: &str, sub: &str) {
+    with_app(|a| {
+        a.bubble_claude = false;
+        a.bubble_week = false;
+        a.show_bubble(title, sub, Face::Happy, 20);
+        if a.cfg.cat_voice && !a.mood.dnd() {
+            crate::meow::play(crate::meow::Voice::Alert);
+        }
+        a.render(Instant::now());
+    });
 }
 
 /// Напечатать ответ из Telegram в терминал Claude (метка «pid|проект»).
@@ -2718,10 +2771,10 @@ fn tg_list() -> String {
 
 /// Для страницы: (токен есть, чат, чьё имя, писать ли, только когда нет).
 /// Для страницы: (токен есть, чат, чьё имя, переключатели — см. `tg_set`).
-pub(crate) fn tg_state() -> Option<(bool, i64, String, [bool; 6])> {
+pub(crate) fn tg_state() -> Option<(bool, i64, String, [bool; 7])> {
     with_app(|a| {
         let c = &a.cfg;
-        (!c.tg_token.is_empty(), c.tg_chat, c.tg_name.clone(), [c.tg_on, c.tg_done, c.tg_need, c.tg_pc, c.tg_reply, c.tg_away])
+        (!c.tg_token.is_empty(), c.tg_chat, c.tg_name.clone(), [c.tg_on, c.tg_done, c.tg_need, c.tg_pc, c.tg_reply, c.tg_away, c.tg_remote])
     })
 }
 
@@ -2740,11 +2793,11 @@ pub(crate) fn tg_connect(token: &str) {
 }
 
 /// Переключатель: 0 — будильник, 1 — Claude закончил, 2 — Claude ждёт, 3 — важное о ПК,
-/// 4 — ответы в терминал, 5 — только когда тебя нет.
+/// 4 — ответы в терминал, 5 — только когда тебя нет, 6 — пульт.
 pub(crate) fn tg_set(i: usize, v: bool) {
     with_app(|a| {
         let c = &mut a.cfg;
-        *[&mut c.tg_on, &mut c.tg_done, &mut c.tg_need, &mut c.tg_pc, &mut c.tg_reply, &mut c.tg_away][i.min(5)] = v;
+        *[&mut c.tg_on, &mut c.tg_done, &mut c.tg_need, &mut c.tg_pc, &mut c.tg_reply, &mut c.tg_away, &mut c.tg_remote][i.min(6)] = v;
         a.cfg.save();
     });
 }
@@ -3154,6 +3207,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             a.mood.holidays = a.cfg.toys.has(Toy::Holidays);
             let token = if a.cfg.toys.has(Toy::Telegram) { a.cfg.tg_token.clone() } else { String::new() };
             crate::telegram::start(hwnd as usize, WM_APP_TG, &token, a.cfg.tg_chat);
+            crate::remote::init(hwnd as usize, WM_APP_BUBBLE);
             crate::awake::listen(hwnd, WM_APP_AWAKE, a.cfg.toys.has(Toy::Keyboard));
         });
         with_app(|a| a.sync_switcher());

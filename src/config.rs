@@ -77,6 +77,8 @@ pub struct Config {
     pub tg_need: bool,
     pub tg_pc: bool,
     pub tg_reply: bool,
+    /// Пульт: управлять компьютером из чата (/menu).
+    pub tg_remote: bool,
     /// Мяу-свитчер: включён ли, программы-исключения (имя exe), сочетание для выделенного.
     pub sw_on: bool,
     pub sw_skip: Vec<String>,
@@ -339,6 +341,7 @@ impl Config {
             tg_need: v["tg_need"].as_bool().unwrap_or(true),
             tg_pc: v["tg_pc"].as_bool().unwrap_or(true),
             tg_reply: v["tg_reply"].as_bool().unwrap_or(true),
+            tg_remote: v["tg_remote"].as_bool().unwrap_or(true),
             sw_on: v["sw_on"].as_bool().unwrap_or(true),
             sw_skip: v["sw_skip"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             sw_hotkey: v["sw_hotkey"]
@@ -409,6 +412,7 @@ impl Config {
             "tg_need": self.tg_need,
             "tg_pc": self.tg_pc,
             "tg_reply": self.tg_reply,
+            "tg_remote": self.tg_remote,
             "sw_on": self.sw_on,
             "sw_skip": self.sw_skip,
             "sw_hotkey": self.sw_hotkey,

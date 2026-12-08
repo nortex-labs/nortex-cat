@@ -31,6 +31,7 @@ pub mod ocr;
 pub mod overlay;
 pub mod pick;
 pub mod pins;
+pub mod remote;
 pub mod ring;
 pub mod sched;
 pub mod scene;

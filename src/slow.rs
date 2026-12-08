@@ -300,6 +300,17 @@ fn fake(kind: &str) -> (Snapshot, Vec<Prog>, Extra) {
 pub fn start(hwnd: HWND, msg: u32) {
     let h = hwnd as usize;
     std::thread::spawn(move || {
+        let found = find();
+        let b = Box::into_raw(Box::new(found));
+        if unsafe { PostMessageW(h as HWND, msg, 0, b as isize) } == 0 {
+            drop(unsafe { Box::from_raw(b) });
+        }
+    });
+}
+
+/// Замер и вывод (3–6 с, звать не из главного потока).
+pub fn find() -> Vec<Finding> {
+    {
         let found = if let Ok(kind) = std::env::var("CLAUDECAT_SLOW_FAKE") {
             std::thread::sleep(Duration::from_millis(1500));
             let (s, p, x) = fake(&kind);
@@ -331,11 +342,8 @@ pub fn start(hwnd: HWND, msg: u32) {
             judge(&s, &progs, extra())
         };
         crate::mood::note(&format!("тормозит: {}", found.iter().map(|f| f.title.as_str()).collect::<Vec<_>>().join("; ")));
-        let b = Box::into_raw(Box::new(found));
-        if unsafe { PostMessageW(h as HWND, msg, 0, b as isize) } == 0 {
-            drop(unsafe { Box::from_raw(b) });
-        }
-    });
+        found
+    }
 }
 
 /// Чем кончилось закрытие.

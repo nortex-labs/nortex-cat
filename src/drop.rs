@@ -576,6 +576,26 @@ fn save(f: &IWICImagingFactory, px: &[u8], w: u32, h: u32, fmt: Fmt, quality: f3
     Ok(())
 }
 
+/// Пиксели BGRA → JPG в памяти (для скриншота в Telegram).
+pub fn jpg_bytes(px: &[u8], w: u32, h: u32, quality: f32) -> Result<Vec<u8>, String> {
+    encode(px, w, h, Fmt::Jpg, quality)
+}
+
+/// Пиксели BGRA → PNG в памяти.
+pub fn png_bytes(px: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    encode(px, w, h, Fmt::Png, 1.0)
+}
+
+fn encode(px: &[u8], w: u32, h: u32, fmt: Fmt, quality: f32) -> Result<Vec<u8>, String> {
+    let f = factory().map_err(|e| e.message())?;
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("nortex-cat-{}-{n}.{}", std::process::id(), fmt.ext()));
+    let r = save(&f, px, w, h, fmt, quality, &tmp).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
+    let _ = std::fs::remove_file(&tmp);
+    r
+}
+
 /// Фото → `fmt` рядом с исходным. `max` — уменьшить по длинной стороне.
 fn convert(path: &Path, fmt: Fmt, max: Option<u32>, quality: f32) -> Result<PathBuf, String> {
     let f = factory().map_err(|e| e.message())?;
