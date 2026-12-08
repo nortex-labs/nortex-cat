@@ -161,6 +161,10 @@ enum Hit {
     EmptyBin,
     /// Лоток по расписанию: 0, 1 или 7 дней.
     LitterEvery(u8),
+    /// Лоток: показать или спрятать, что убирается.
+    LitterMore,
+    /// Магазин: категория (0 — все, 1 — включённые, 2… — `toys::TAGS`).
+    ShopTag(u8),
     /// 0 — «Загрузки» в Корзину, 1 — итог в Telegram.
     LitterPref(u8),
     OldFile(u16),
@@ -558,6 +562,10 @@ struct Home {
     space_confirm: Option<((u8, u16, u16), Instant)>,
     /// Страницу только что открыли — пересчитать мусор.
     litter_seen: bool,
+    /// Лоток: раскрыто «Что убирается?».
+    litter_more: bool,
+    /// Магазин: выбранная категория.
+    shop_tag: u8,
     /// Страница «Будильник»: список, звук, что ответил котик на фразу.
     alarms: Vec<alarm::Item>,
     alarm_sound: bool,
@@ -888,7 +896,8 @@ impl Home {
     fn sync_edit(&mut self) {
         let want = (matches!(self.page, Page::Alarm | Page::Switch)
             || (self.page == Page::Cat && crate::toys::on_any_thread(crate::toys::Toy::Weather))
-            || (self.page == Page::Fleas && self.flea_all))
+            || (self.page == Page::Fleas && self.flea_all)
+        || self.page == Page::Shop)
             && !self.hwnd.is_null();
         unsafe {
             // другая страница — другая подсказка в поле: пересоздаём
@@ -908,6 +917,7 @@ impl Home {
                         Page::Alarm => "Например: через 20 мин чай",
                         Page::Switch => "Набери в английской раскладке: ghbdtn rfr ltkf",
                         Page::Fleas => "Найти программу",
+                        Page::Shop => "Найти игрушку: погода, текст, Telegram…",
                         _ => "Например, Киев",
                     });
                     SendMessageW(self.edit, 0x1501 /* EM_SETCUEBANNER */, 1, cue.as_ptr() as isize);
@@ -1217,6 +1227,8 @@ pub fn open(page: Option<Page>) {
             litter_done: None,
             bin_confirm: None, tip_confirm: None, week_back: 0, space_node: 0, space_confirm: None,
             litter_seen: false,
+            litter_more: false,
+            shop_tag: 0,
             alarms: Vec::new(),
             alarm_sound: true,
             alarm_note: (String::new(), false),
@@ -1407,7 +1419,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // поиск по программам на «Блохах» — сразу по мере набора
         WM_COMMAND if (wp >> 16) as u32 == 0x0300 /* EN_CHANGE */ => {
             with_home(|h| {
-                if h.page == Page::Fleas {
+                if matches!(h.page, Page::Fleas | Page::Shop) {
                     h.invalidate();
                 }
             });
@@ -1684,6 +1696,18 @@ fn click(hit: Hit) {
             litter::clean_now();
             with_home(|h| {
                 h.litter_busy = true;
+                h.invalidate();
+            });
+        }
+        Hit::LitterMore => {
+            with_home(|h| {
+                h.litter_more = !h.litter_more;
+                h.invalidate();
+            });
+        }
+        Hit::ShopTag(t) => {
+            with_home(|h| {
+                h.shop_tag = t;
                 h.invalidate();
             });
         }
@@ -2136,6 +2160,8 @@ pub fn render_page(
         litter_done: None,
         bin_confirm: None, tip_confirm: None, week_back: 0, space_node: 0, space_confirm: None,
         litter_seen: false,
+        litter_more: false,
+        shop_tag: 0,
         alarms: demo_alarms(),
         alarm_sound: true,
         alarm_note: ("Готово: таймер «Чай» — через 20 мин · в 14:20".into(), true),

@@ -16,8 +16,53 @@ impl Home {
         let w2 = (cw - gap) / 2;
         let text_w2 = w2 - 2 * pad - p(44);
         // высота ряда — по самому длинному описанию в ряду
-        let mut y = y0;
-        for row in ALL.chunks(2) {
+        // поиск и категории
+        let fw = cw;
+        c.round_rect(x0, y0, fw, p(40), p(10) as f32, self.pal.track);
+        let eh = p(22);
+        self.edit_want = (x0 + p(14), y0 + (p(40) - eh) / 2, fw - p(28), eh);
+        let q = if self.edit.is_null() {
+            String::new()
+        } else {
+            let mut buf = [0u16; 128];
+            let n = unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32) };
+            String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_lowercase()
+        };
+        let mut tx = x0;
+        let mut ty = y0 + p(52);
+        let on_n = ALL.iter().filter(|t| toys.has(t.toy)).count();
+        let mut chips: Vec<(u8, String)> = vec![(0, "Все".into()), (1, format!("Включённые · {on_n}"))];
+        chips.extend(crate::toys::TAGS.iter().enumerate().map(|(i, t)| (i as u8 + 2, t.to_string())));
+        for (id, label) in &chips {
+            let w = mask_of(label, self.fonts.bold, 4000).w + p(26);
+            if tx + w > x0 + cw {
+                tx = x0;
+                ty += p(40);
+            }
+            self.button(c, tx, ty, w, p(32), label, self.shop_tag == *id, Hit::ShopTag(*id));
+            tx += w + p(8);
+        }
+        let list: Vec<&crate::toys::Card> = ALL
+            .iter()
+            .filter(|t| match self.shop_tag {
+                0 => true,
+                1 => toys.has(t.toy),
+                n => t.toy.tag() == (n - 2) as usize,
+            })
+            .filter(|t| {
+                q.is_empty() || {
+                    let hay = format!("{} {} {}", t.name, t.about, crate::toys::TAGS[t.toy.tag()]).to_lowercase();
+                    q.split_whitespace().all(|w| hay.contains(w))
+                }
+            })
+            .collect();
+        let mut y = ty + p(48);
+        if list.is_empty() {
+            let msg = if q.is_empty() { "Тут пока пусто".to_string() } else { format!("Не нашёл «{q}». Попробуй другое слово или «Все».") };
+            text(c, &msg, self.fonts.body, x0, y, self.pal.sub);
+            return y + p(30);
+        }
+        for row in list.chunks(2) {
             let h = row.iter().map(|t| p(56) + para_h(t.about, self.fonts.small, text_w2)).max().unwrap_or(0) + p(54);
             for (i, t) in row.iter().enumerate() {
                 let x = x0 + i as i32 * (w2 + gap);

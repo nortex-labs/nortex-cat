@@ -180,7 +180,20 @@ pub const ALL: &[Card] = &[
     },
 ];
 
+/// Категории в Магазине (кнопки над витриной).
+pub const TAGS: [&str; 4] = ["Компьютер", "Удобство", "Забавы", "Нейросети и связь"];
+
 impl Toy {
+    /// Номер категории в `TAGS`.
+    pub fn tag(self) -> usize {
+        match self {
+            Toy::Fleas | Toy::Litter | Toy::Health | Toy::Updates | Toy::Tips | Toy::InUse | Toy::Eye => 0,
+            Toy::Switch | Toy::Keyboard | Toy::Picker | Toy::Ocr | Toy::Drop | Toy::Bright | Toy::Ears => 1,
+            Toy::Weather | Toy::Holidays | Toy::Week => 2,
+            Toy::Telegram | Toy::Claude => 3,
+        }
+    }
+
     pub fn card(self) -> &'static Card {
         ALL.iter().find(|c| c.toy == self).expect("каждая игрушка есть на витрине")
     }
