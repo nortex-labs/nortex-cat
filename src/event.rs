@@ -178,6 +178,10 @@ pub fn compact(v: &Value) -> Value {
         "c": if cwd.is_empty() { String::new() } else { base_name(cwd).to_string() },
         "tp": s(v, "transcript_path"),
     });
+    // папка целиком — чтобы из Telegram запустить Claude в том же проекте
+    if !cwd.is_empty() {
+        out["cd"] = json!(cwd);
+    }
     if !tool.is_empty() {
         out["t"] = json!(tool);
         out["d"] = json!(detail(tool, input));
@@ -255,6 +259,8 @@ pub struct Ev {
     pub ag: String,
     /// Последний ответ (Codex и Gemini присылают его в событии конца хода).
     pub lm: String,
+    /// Папка проекта целиком.
+    pub cd: String,
 }
 
 impl Ev {
@@ -282,6 +288,7 @@ impl Ev {
             ask: st("ask"),
             ag: st("ag"),
             lm: st("lm"),
+            cd: st("cd"),
         }
     }
 }

@@ -53,6 +53,8 @@ struct Session {
     hwnd: isize,
     /// Процесс Claude Code.
     pid: u32,
+    /// Папка проекта целиком.
+    dir: String,
     /// Кто работает: Claude Code, Codex, Gemini.
     /// Кто работает: «Claude», «Codex», «ChatGPT»…
     who: &'static str,
@@ -64,6 +66,7 @@ impl Session {
     fn new(now: Instant) -> Session {
         Session {
             project: String::new(),
+            dir: String::new(),
             transcript: String::new(),
             phase: Phase::Idle,
             tool: None,
@@ -236,6 +239,13 @@ impl Session {
     }
 }
 
+impl State {
+    /// Процесс Claude Code, что последним работал в проекте (для ответа из ветки Telegram).
+    pub fn pid_of(&self, project: &str) -> Option<u32> {
+        self.sessions.values().filter(|s| s.claude && s.pid != 0 && s.project == project).max_by_key(|s| s.last).map(|s| s.pid)
+    }
+}
+
 #[derive(Debug)]
 pub enum Notice {
     Done { project: String, secs: u64, failed: bool, from: From },
@@ -252,6 +262,8 @@ pub struct From {
     pub ask: String,
     /// Кто: «Claude», «Codex», «Gemini».
     pub who: String,
+    /// Папка проекта целиком (пусто — старый хук).
+    pub dir: String,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -383,6 +395,9 @@ impl State {
         if !ev.c.is_empty() {
             s.project = ev.c.clone();
         }
+        if !ev.cd.is_empty() {
+            s.dir = ev.cd.clone();
+        }
         if !ev.tp.is_empty() {
             s.transcript = ev.tp.clone();
         }
@@ -401,7 +416,7 @@ impl State {
             if s.phase != Phase::Need(text.to_string()) {
                 s.phase = Phase::Need(text.to_string());
                 let ask = if ev.ask.is_empty() { ev.m.clone() } else { ev.ask.clone() };
-                let from = From { transcript: s.transcript.clone(), pid: s.pid, ask, who: s.who.into() };
+                let from = From { transcript: s.transcript.clone(), pid: s.pid, ask, who: s.who.into(), dir: s.dir.clone() };
                 notice = Some(Notice::Need { project: s.project().to_string(), text: text.to_string(), from });
             }
         };
@@ -484,7 +499,7 @@ impl State {
                             project: s.project().to_string(),
                             secs: s.turn_secs,
                             failed: s.failed,
-                            from: From { transcript: s.transcript.clone(), pid: s.pid, ask: ev.lm.clone(), who: s.who.into() },
+                            from: From { transcript: s.transcript.clone(), pid: s.pid, ask: ev.lm.clone(), who: s.who.into(), dir: s.dir.clone() },
                         });
                     }
                 }

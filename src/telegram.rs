@@ -10,7 +10,7 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -35,7 +35,7 @@ struct Conn {
 
 static CONN: Mutex<Conn> = Mutex::new(Conn { gen: 0, token: String::new(), chat: 0 });
 static WAKE: Condvar = Condvar::new();
-static STATUS: Mutex<Status> = Mutex::new(Status { bot: String::new(), checking: false, bad: None, net: None });
+static STATUS: Mutex<Status> = Mutex::new(Status { bot: String::new(), checking: false, bad: None, net: None, topics: None });
 static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
 static MAIN: AtomicUsize = AtomicUsize::new(0);
 static MSG: AtomicU32 = AtomicU32::new(0);
@@ -55,6 +55,8 @@ pub struct Status {
     pub bad: Option<String>,
     /// Связи нет — почему (пропадает при первом удачном ответе).
     pub net: Option<String>,
+    /// Ветки для Claude не включились — почему (тогда всё идёт в общий чат).
+    pub topics: Option<String>,
 }
 
 pub fn status() -> Status {
@@ -71,14 +73,14 @@ pub enum Incoming {
     /// /start — запомнить этот чат.
     Start { chat: i64, name: String },
     /// Текст: фраза для Будильника или команда. `reply` — на какое сообщение
-    /// котика ответили (0 — просто текст).
-    Text { chat: i64, text: String, reply: i64 },
+    /// котика ответили (0 — просто текст); `thread` — в какой ветке (0 — общий чат).
+    Text { chat: i64, text: String, reply: i64, thread: i64 },
     /// Голосовое, стикер…
     Other { chat: i64 },
     /// Файл, фото, видео или музыка с телефона: `file_id`, имя, размер.
     File { chat: i64, id: String, name: String, size: u64 },
     /// Нажали кнопку под сообщением.
-    Button { chat: i64, query: String, data: String, msg: i64 },
+    Button { chat: i64, query: String, data: String, msg: i64, thread: i64 },
 }
 
 /// Кнопки под сообщением.
@@ -98,8 +100,19 @@ pub enum Kb {
     Pult,
 }
 
+/// В какую ветку чата писать.
+#[derive(Clone, Debug, PartialEq)]
+enum Where {
+    /// Общий чат.
+    Main,
+    /// Ветка с этим номером.
+    Thread(i64),
+    /// Ветка проекта (создаётся при первом сообщении): имя, папка.
+    Project(String, String),
+}
+
 enum Cmd {
-    Send { text: String, kb: Kb, ring: Option<u64>, tag: Option<String> },
+    Send { text: String, kb: Kb, ring: Option<u64>, tag: Option<String>, to: Where },
     Close { ring: u64, note: String },
     Answer { query: String, text: String },
     Edit { msg: i64, text: String, kb: Kb },
@@ -150,14 +163,190 @@ fn push(cmd: Cmd) {
     }
 }
 
+thread_local! {
+    /// Ветка, из которой пришло то, на что сейчас отвечаем (главный поток):
+    /// ответ идёт туда же.
+    static HERE: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Пока разбираем входящее из ветки `thread`, ответы идут в неё.
+pub fn reply_in(thread: i64) {
+    HERE.with(|h| h.set(thread));
+}
+
+fn here() -> Where {
+    match HERE.with(|h| h.get()) {
+        0 => Where::Main,
+        t => Where::Thread(t),
+    }
+}
+
 /// Написать в чат.
 pub fn send(text: &str, kb: Kb) {
-    push(Cmd::Send { text: text.into(), kb, ring: None, tag: None });
+    push(Cmd::Send { text: text.into(), kb, ring: None, tag: None, to: here() });
 }
 
 /// Написать с меткой: ответят на это сообщение — `tag_of` вернёт метку.
 pub fn send_tagged(text: &str, kb: Kb, tag: &str) {
-    push(Cmd::Send { text: text.into(), kb, ring: None, tag: Some(tag.into()) });
+    push(Cmd::Send { text: text.into(), kb, ring: None, tag: Some(tag.into()), to: here() });
+}
+
+/// Написать в ветку проекта (своя ветка у каждого проекта; веток нет или
+/// выключены — в общий чат). `dir` — папка проекта, запоминается с веткой.
+pub fn send_project(project: &str, dir: &str, text: &str, kb: Kb, tag: Option<&str>) {
+    let to = if project.is_empty() { Where::Main } else { Where::Project(project.into(), dir.into()) };
+    push(Cmd::Send { text: text.into(), kb, ring: None, tag: tag.map(String::from), to });
+}
+
+// ---------------------------------------------------------------- ветки
+
+/// Хочет ли человек ветки (переключатель на странице).
+static TOPICS_WANT: AtomicBool = AtomicBool::new(true);
+/// Включены ли ветки у бота: 0 — не знаем, 1 — да, 2 — не вышло.
+static TOPICS_MODE: AtomicU32 = AtomicU32::new(0);
+static BOT_ID: AtomicI64 = AtomicI64::new(0);
+
+/// Переключатель «Claude — по веткам».
+pub fn want_topics(on: bool) {
+    TOPICS_WANT.store(on, Ordering::Relaxed);
+    if on && TOPICS_MODE.load(Ordering::Relaxed) == 2 {
+        // попробуем включить ещё раз при следующем сообщении
+        TOPICS_MODE.store(0, Ordering::Relaxed);
+        set_status(|s| s.topics = None);
+    }
+}
+
+/// Ветки проектов: имя проекта → (номер ветки, папка). Хранятся в
+/// `tg_topics.json` рядом с config.json для этого бота и чата.
+struct Topics {
+    bot: i64,
+    chat: i64,
+    map: std::collections::BTreeMap<String, (i64, String)>,
+}
+
+static TOPICS: Mutex<Topics> = Mutex::new(Topics { bot: 0, chat: 0, map: std::collections::BTreeMap::new() });
+
+fn topics_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("tg_topics.json")
+}
+
+/// Ветки этого бота и чата (подгружаются с диска при первом обращении).
+fn topics(chat: i64) -> MutexGuard<'static, Topics> {
+    let bot = BOT_ID.load(Ordering::Relaxed);
+    let mut t = lock(&TOPICS);
+    if t.bot != bot || t.chat != chat {
+        t.bot = bot;
+        t.chat = chat;
+        t.map.clear();
+        let v: Value = std::fs::read(topics_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        if v["bot"].as_i64() == Some(bot) && v["chat"].as_i64() == Some(chat) {
+            for (k, x) in v["t"].as_object().into_iter().flatten() {
+                if let Some(id) = x[0].as_i64() {
+                    t.map.insert(k.clone(), (id, x[1].as_str().unwrap_or("").to_string()));
+                }
+            }
+        }
+    }
+    t
+}
+
+fn save_topics(t: &Topics) {
+    let map: serde_json::Map<String, Value> = t.map.iter().map(|(k, (id, dir))| (k.clone(), json!([id, dir]))).collect();
+    let _ = std::fs::write(topics_path(), json!({"bot": t.bot, "chat": t.chat, "t": map}).to_string());
+}
+
+/// Проект и его папка по номеру ветки (ветка не котика — None).
+pub fn project_of(thread: i64) -> Option<(String, String)> {
+    if thread == 0 {
+        return None;
+    }
+    let chat = lock(&CONN).chat;
+    topics(chat).map.iter().find(|(_, (id, _))| *id == thread).map(|(k, (_, d))| (k.clone(), d.clone()))
+}
+
+/// Цвет значка ветки — по имени проекта, всегда один и тот же.
+/// Telegram разрешает только эти шесть.
+fn topic_color(name: &str) -> u32 {
+    const COLORS: [u32; 6] = [7322096, 16766590, 13338331, 9367192, 16749490, 16478047];
+    let h = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+    COLORS[(h % 6) as usize]
+}
+
+/// Включить у бота ветки в личном чате (один раз; Telegram помнит сам).
+fn topics_ready(token: &str) -> bool {
+    match TOPICS_MODE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let ok = match api(token, "setMySettings", &json!({"has_topics_enabled": true}), 15_000) {
+        Ok(_) => {
+            crate::mood::note("telegram: ветки включены");
+            set_status(|s| s.topics = None);
+            true
+        }
+        Err(e) => {
+            crate::mood::note(&format!("telegram: ветки не включились: {}", e.text()));
+            let why = match &e {
+                ApiErr::Net(_) => None,
+                ApiErr::Api(..) => Some("Telegram не дал включить ветки — пишу в общий чат".to_string()),
+            };
+            if why.is_none() {
+                // нет связи — попробуем в другой раз
+                return false;
+            }
+            set_status(|s| s.topics = why);
+            false
+        }
+    };
+    TOPICS_MODE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+    ok
+}
+
+/// Номер ветки проекта; нет — создать. Не вышло — None (пишем в общий чат).
+fn project_thread(token: &str, chat: i64, name: &str, dir: &str) -> Option<i64> {
+    if !TOPICS_WANT.load(Ordering::Relaxed) || !topics_ready(token) {
+        return None;
+    }
+    {
+        let mut t = topics(chat);
+        if let Some((id, d)) = t.map.get(name).cloned() {
+            if !dir.is_empty() && d != dir {
+                t.map.insert(name.to_string(), (id, dir.to_string()));
+                save_topics(&t);
+            }
+            return Some(id);
+        }
+    }
+    let title: String = name.chars().take(128).collect();
+    match api(token, "createForumTopic", &json!({"chat_id": chat, "name": title, "icon_color": topic_color(name)}), 15_000) {
+        Ok(v) => {
+            let id = v["message_thread_id"].as_i64()?;
+            crate::mood::note(&format!("telegram: ветка «{name}»"));
+            let mut t = topics(chat);
+            t.map.insert(name.to_string(), (id, dir.to_string()));
+            save_topics(&t);
+            Some(id)
+        }
+        Err(e) => {
+            crate::mood::note(&format!("telegram: ветка не создалась: {}", e.text()));
+            if let ApiErr::Api(..) = e {
+                TOPICS_MODE.store(2, Ordering::Relaxed);
+                set_status(|s| s.topics = Some(format!("Ветку не создать ({}) — пишу в общий чат", e.text())));
+            }
+            None
+        }
+    }
+}
+
+/// Ветку удалили в Telegram — забыть её.
+fn forget_thread(chat: i64, id: i64) {
+    let mut t = topics(chat);
+    let before = t.map.len();
+    t.map.retain(|_, (x, _)| *x != id);
+    if t.map.len() != before {
+        save_topics(&t);
+    }
 }
 
 /// Метки отправленных сообщений (последние 200): номер сообщения → метка.
@@ -179,7 +368,7 @@ fn remember_tag(msg: i64, tag: String) {
 /// Написать про звонок с кнопками. Прошлое сообщение про него удаляется —
 /// в чате остаётся одно, свежее, и телефон звенит заново.
 pub fn ring(id: u64, text: &str) {
-    push(Cmd::Send { text: text.into(), kb: Kb::Ring(id), ring: Some(id), tag: None });
+    push(Cmd::Send { text: text.into(), kb: Kb::Ring(id), ring: Some(id), tag: None, to: Where::Main });
 }
 
 /// Звонок закончился: убрать кнопки и дописать, чем кончилось.
@@ -284,6 +473,8 @@ fn poller() {
                     });
                     checked = gen;
                     bot_id = me["id"].as_i64().unwrap_or(0);
+                    BOT_ID.store(bot_id, Ordering::Relaxed);
+                    TOPICS_MODE.store(if me["has_topics_enabled"].as_bool() == Some(true) { 1 } else { 0 }, Ordering::Relaxed);
                     offset = load_offset(bot_id);
                     backoff = 5;
                     // список команд в меню «/» у поля ввода
@@ -398,6 +589,7 @@ pub fn parse_update(u: &Value, now: i64) -> Option<Incoming> {
             query: cq["id"].as_str()?.to_string(),
             data: cq["data"].as_str().unwrap_or("").to_string(),
             msg: m["message_id"].as_i64().unwrap_or(0),
+            thread: thread_of(m),
         });
     }
     let m = u.get("message")?;
@@ -418,7 +610,16 @@ pub fn parse_update(u: &Value, now: i64) -> Option<Incoming> {
         return Some(Incoming::Start { chat, name });
     }
     let reply = m["reply_to_message"]["message_id"].as_i64().unwrap_or(0);
-    Some(Incoming::Text { chat, text: text.trim().to_string(), reply })
+    Some(Incoming::Text { chat, text: text.trim().to_string(), reply, thread: thread_of(m) })
+}
+
+/// Ветка сообщения (0 — общий чат).
+fn thread_of(m: &Value) -> i64 {
+    if m["is_topic_message"].as_bool() == Some(true) {
+        m["message_thread_id"].as_i64().unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 /// Файл в сообщении: документ, фото (самое большое), видео, музыка, голосовое не считаем.
@@ -551,7 +752,7 @@ fn sender(cmd: Cmd, rings: &mut HashMap<u64, (i64, String)>) {
             report(api(&token, "answerCallbackQuery", &json!({"callback_query_id": query, "text": text}), 15_000));
         }
         _ if chat == 0 => {}
-        Cmd::Send { text, kb, ring, tag } => {
+        Cmd::Send { text, kb, ring, tag, to } => {
             if let Some((m, _)) = ring.and_then(|r| rings.remove(&r)) {
                 let _ = api(&token, "deleteMessage", &json!({"chat_id": chat, "message_id": m}), 15_000);
             }
@@ -559,7 +760,34 @@ fn sender(cmd: Cmd, rings: &mut HashMap<u64, (i64, String)>) {
             if let Some(k) = keyboard(&kb) {
                 body["reply_markup"] = k;
             }
-            if let Some(v) = report(api(&token, "sendMessage", &body, 15_000)) {
+            let thread = match &to {
+                Where::Main => None,
+                Where::Thread(t) => Some(*t),
+                Where::Project(name, dir) => project_thread(&token, chat, name, dir),
+            };
+            if let Some(t) = thread {
+                body["message_thread_id"] = json!(t);
+            }
+            let mut r = api(&token, "sendMessage", &body, 15_000);
+            // ветку удалили в Telegram: проектную создаём заново, иначе — в общий чат
+            if let (Some(t), Err(ApiErr::Api(400, d))) = (thread, &r) {
+                let d = d.to_lowercase();
+                if d.contains("thread") || d.contains("topic") {
+                    forget_thread(chat, t);
+                    let again = match &to {
+                        Where::Project(name, dir) => project_thread(&token, chat, name, dir),
+                        _ => None,
+                    };
+                    match again {
+                        Some(n) => body["message_thread_id"] = json!(n),
+                        None => {
+                            body.as_object_mut().map(|o| o.remove("message_thread_id"));
+                        }
+                    }
+                    r = api(&token, "sendMessage", &body, 15_000);
+                }
+            }
+            if let Some(v) = report(r) {
                 if let (Some(r), Some(m)) = (ring, v["message_id"].as_i64()) {
                     rings.insert(r, (m, text));
                 } else if let (Some(t), Some(m)) = (tag, v["message_id"].as_i64()) {
@@ -683,6 +911,14 @@ mod tests {
     }
 
     #[test]
+    fn topic_colors_are_allowed() {
+        for n in ["ClaudeCat", "Сайт", "", "a"] {
+            assert!([7322096, 16766590, 13338331, 9367192, 16749490, 16478047].contains(&topic_color(n)));
+        }
+        assert_eq!(topic_color("ClaudeCat"), topic_color("ClaudeCat"));
+    }
+
+    #[test]
     fn dpapi_round_trip() {
         let p = protect(TOKEN);
         assert!(p.starts_with("dpapi:") && !p.contains(TOKEN));
@@ -696,14 +932,18 @@ mod tests {
         let now = 1_800_000_000;
         let msg = |text: Value, kind: &str, date: i64| json!({"update_id": 1, "message": {"message_id": 5, "date": date, "chat": {"id": 42, "type": kind}, "from": {"first_name": "Аня"}, "text": text}});
         assert_eq!(parse_update(&msg(json!("/start"), "private", now), now), Some(Incoming::Start { chat: 42, name: "Аня".into() }));
-        assert_eq!(parse_update(&msg(json!(" через 20 мин чай "), "private", now), now), Some(Incoming::Text { chat: 42, text: "через 20 мин чай".into(), reply: 0 }));
+        assert_eq!(parse_update(&msg(json!(" через 20 мин чай "), "private", now), now), Some(Incoming::Text { chat: 42, text: "через 20 мин чай".into(), reply: 0, thread: 0 }));
         let mut r = msg(json!("сделай тесты"), "private", now);
         r["message"]["reply_to_message"] = json!({"message_id": 77});
-        assert_eq!(parse_update(&r, now), Some(Incoming::Text { chat: 42, text: "сделай тесты".into(), reply: 77 }));
+        assert_eq!(parse_update(&r, now), Some(Incoming::Text { chat: 42, text: "сделай тесты".into(), reply: 77, thread: 0 }));
+        let mut t = msg(json!("дальше"), "private", now);
+        t["message"]["message_thread_id"] = json!(12);
+        t["message"]["is_topic_message"] = json!(true);
+        assert_eq!(parse_update(&t, now), Some(Incoming::Text { chat: 42, text: "дальше".into(), reply: 0, thread: 12 }));
         assert_eq!(parse_update(&msg(json!("чай"), "group", now), now), None);
         assert_eq!(parse_update(&msg(json!("чай"), "private", now - 3600), now), None);
         assert_eq!(parse_update(&msg(Value::Null, "private", now), now), Some(Incoming::Other { chat: 42 }));
         let cb = json!({"update_id": 2, "callback_query": {"id": "q1", "data": "d:7", "message": {"message_id": 9, "chat": {"id": 42}}}});
-        assert_eq!(parse_update(&cb, now), Some(Incoming::Button { chat: 42, query: "q1".into(), data: "d:7".into(), msg: 9 }));
+        assert_eq!(parse_update(&cb, now), Some(Incoming::Button { chat: 42, query: "q1".into(), data: "d:7".into(), msg: 9, thread: 0 }));
     }
 }

@@ -301,19 +301,31 @@ fn processes() -> std::collections::HashMap<u32, (u32, String)> {
 /// на клавиатуре в его окне. Окно не активируется, фокус не забирается.
 /// Переводы строк заменяются пробелами: Enter в Claude Code отправляет запрос.
 pub fn type_into_console(pid: u32, text: &str) -> Result<(), String> {
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
-    use windows_sys::Win32::System::Console::{WriteConsoleInputW, INPUT_RECORD, KEY_EVENT};
-    let key = |ch: u16, vk: u16, down: bool| -> INPUT_RECORD {
-        let mut r: INPUT_RECORD = unsafe { std::mem::zeroed() };
-        r.EventType = KEY_EVENT as u16;
-        r.Event.KeyEvent.bKeyDown = down as i32;
-        r.Event.KeyEvent.wRepeatCount = 1;
-        r.Event.KeyEvent.wVirtualKeyCode = vk;
-        r.Event.KeyEvent.uChar.UnicodeChar = ch;
-        r
-    };
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let recs: Vec<INPUT_RECORD> = flat.encode_utf16().flat_map(|c| [key(c, 0, true), key(c, 0, false)]).collect();
+    let recs: Vec<_> = flat.encode_utf16().flat_map(|c| [console_key(c, 0, true), console_key(c, 0, false)]).collect();
+    console_input(pid, &recs, true)
+}
+
+/// Нажать Esc в консоли процесса `pid` (Claude Code: прервать, «Нет» в вопросе).
+pub fn esc_into_console(pid: u32) -> Result<(), String> {
+    console_input(pid, &[console_key(27, 0x1B, true), console_key(27, 0x1B, false)], false)
+}
+
+fn console_key(ch: u16, vk: u16, down: bool) -> windows_sys::Win32::System::Console::INPUT_RECORD {
+    use windows_sys::Win32::System::Console::{INPUT_RECORD, KEY_EVENT};
+    let mut r: INPUT_RECORD = unsafe { std::mem::zeroed() };
+    r.EventType = KEY_EVENT as u16;
+    r.Event.KeyEvent.bKeyDown = down as i32;
+    r.Event.KeyEvent.wRepeatCount = 1;
+    r.Event.KeyEvent.wVirtualKeyCode = vk;
+    r.Event.KeyEvent.uChar.UnicodeChar = ch;
+    r
+}
+
+fn console_input(pid: u32, recs: &[windows_sys::Win32::System::Console::INPUT_RECORD], enter: bool) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows_sys::Win32::System::Console::WriteConsoleInputW;
+    let key = console_key;
     unsafe {
         FreeConsole();
         if AttachConsole(pid) == 0 {
@@ -333,9 +345,11 @@ pub fn type_into_console(pid: u32, text: &str) -> Result<(), String> {
         let mut n = 0u32;
         let mut ok = recs.is_empty() || WriteConsoleInputW(h, recs.as_ptr(), recs.len() as u32, &mut n) != 0;
         // Enter отдельно и чуть позже: иначе Claude примет его за часть вставки
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        let enter = [key(13, 0x0D, true), key(13, 0x0D, false)];
-        ok &= WriteConsoleInputW(h, enter.as_ptr(), 2, &mut n) != 0;
+        if enter {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let enter = [key(13, 0x0D, true), key(13, 0x0D, false)];
+            ok &= WriteConsoleInputW(h, enter.as_ptr(), 2, &mut n) != 0;
+        }
         CloseHandle(h);
         FreeConsole();
         if ok {

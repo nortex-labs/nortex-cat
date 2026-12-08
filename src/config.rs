@@ -84,6 +84,8 @@ pub struct Config {
     pub tg_wx_at: u32,
     pub tg_wx_day: i64,
     pub tg_wx_rain: bool,
+    /// Claude в Telegram: у каждого проекта своя ветка.
+    pub tg_topics: bool,
     /// Мяу-свитчер: включён ли, программы-исключения (имя exe), сочетание для выделенного.
     pub sw_on: bool,
     pub sw_skip: Vec<String>,
@@ -351,6 +353,7 @@ impl Config {
             tg_wx_at: v["tg_wx_at"].as_u64().filter(|&m| m < 24 * 60).unwrap_or(8 * 60) as u32,
             tg_wx_day: v["tg_wx_day"].as_i64().unwrap_or(0),
             tg_wx_rain: v["tg_wx_rain"].as_bool().unwrap_or(true),
+            tg_topics: v["tg_topics"].as_bool().unwrap_or(true),
             sw_on: v["sw_on"].as_bool().unwrap_or(true),
             sw_skip: v["sw_skip"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             sw_hotkey: v["sw_hotkey"]
@@ -426,6 +429,7 @@ impl Config {
             "tg_wx_at": self.tg_wx_at,
             "tg_wx_day": self.tg_wx_day,
             "tg_wx_rain": self.tg_wx_rain,
+            "tg_topics": self.tg_topics,
             "sw_on": self.sw_on,
             "sw_skip": self.sw_skip,
             "sw_hotkey": self.sw_hotkey,

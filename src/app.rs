@@ -879,6 +879,12 @@ impl App {
             Notice::Need { project, text, .. } => (format!("⏳ {text} · {project}"), project.clone()),
         };
         let can_reply = self.cfg.tg_reply && from.pid != 0;
+        // в ветке проекта отвечают просто сообщением — кнопка «Ответить» нужна только в общем чате
+        let in_topics = self.cfg.tg_topics && crate::telegram::status().topics.is_none();
+        let need = match n {
+            Notice::Need { text, .. } if can_reply && from.who == "Claude" => text.clone(),
+            _ => String::new(),
+        };
         // журнал дописывается чуть позже хука — ждём секунду в своём потоке
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1200));
@@ -888,11 +894,9 @@ impl App {
                 body = body.chars().take(3000).collect::<String>() + "…";
             }
             let text = if body.is_empty() { head } else { format!("{head}\n\n{body}") };
-            if can_reply {
-                crate::telegram::send_tagged(&text, crate::telegram::Kb::Claude, &format!("{}|{project}", from.pid));
-            } else {
-                crate::telegram::send(&text, crate::telegram::Kb::None);
-            }
+            let kb = claude_kb(&need, &from.ask, can_reply && !in_topics);
+            let tag = format!("{}|{project}", from.pid);
+            crate::telegram::send_project(&project, &from.dir, &text, kb, can_reply.then_some(tag.as_str()));
         });
     }
 
@@ -2568,10 +2572,61 @@ pub(crate) fn test_ring(kind: crate::alarm::Kind) {
 
 // ---------------------------------------------------------------- Telegram
 
-const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\nНапиши «погода» — расскажу, что на улице сегодня; утром пришлю сам (время: «погода в 7:30»).\n\n🐾 Пульт (кнопка внизу или /menu) — скриншот, звук, буфер обмена, ссылка на компьютере, «Почему тормозит?», выключить.\nПришлёшь ссылку — открою её на компьютере.\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.";
+const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\nНапиши «погода» — расскажу, что на улице сегодня; утром пришлю сам (время: «погода в 7:30»).\n\n🐾 Пульт (кнопка внизу или /menu) — скриншот, звук, буфер обмена, ссылка на компьютере, «Почему тормозит?», выключить.\nПришлёшь ссылку — открою её на компьютере.\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.\n\nУ каждого проекта Claude — своя ветка в этом чате: пиши в ветку, и текст уйдёт в его терминал.";
+
+/// Кнопки под сообщением Claude: «Да / Нет» на разрешение, «Одобрить» план,
+/// варианты вопроса — цифрой; «Ответить» — в общем чате.
+fn claude_kb(need: &str, ask: &str, reply: bool) -> crate::telegram::Kb {
+    let b = |t: &str, d: &str| (t.to_string(), d.to_string());
+    let mut rows: Vec<Vec<(String, String)>> = Vec::new();
+    match need {
+        "Нужно разрешение" => rows.push(vec![b("✅ Да", "c:1"), b("❌ Нет", "c:e")]),
+        "Ждёт одобрения плана" => rows.push(vec![b("✅ Одобрить", "c:1"), b("✏️ Доработать", "c:e")]),
+        "Задал тебе вопрос" => {
+            for (n, label) in question_options(ask) {
+                let t: String = format!("{n}. {label}").chars().take(48).collect();
+                rows.push(vec![(t, format!("c:{n}"))]);
+            }
+        }
+        _ => {}
+    }
+    if reply {
+        rows.push(vec![b("✍️ Ответить", "r")]);
+    }
+    if rows.is_empty() {
+        crate::telegram::Kb::None
+    } else {
+        crate::telegram::Kb::Rows(rows)
+    }
+}
+
+/// Варианты одного вопроса («1. SQLite»). Вопросов несколько — кнопок нет:
+/// цифра выберет ответ только в первом.
+fn question_options(ask: &str) -> Vec<(u32, String)> {
+    let mut opts = Vec::new();
+    let mut questions = 0;
+    for l in ask.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match l.split_once(". ").and_then(|(n, t)| Some((n.parse::<u32>().ok()?, t))) {
+            Some((n, t)) if (1..=9).contains(&n) && n as usize == opts.len() + 1 => opts.push((n, t.to_string())),
+            _ => questions += 1,
+        }
+    }
+    if questions == 1 { opts } else { Vec::new() }
+}
 
 /// Пришло из Telegram. Слушаем только свой чат; /start запоминает чат, если он ещё не выбран.
 fn tg_incoming(inc: crate::telegram::Incoming) {
+    let thread = match &inc {
+        crate::telegram::Incoming::Text { thread, .. } | crate::telegram::Incoming::Button { thread, .. } => *thread,
+        _ => 0,
+    };
+    // отвечаем в ту же ветку, откуда написали
+    crate::telegram::reply_in(thread);
+    tg_incoming_here(inc);
+    crate::telegram::reply_in(0);
+}
+
+fn tg_incoming_here(inc: crate::telegram::Incoming) {
     use crate::telegram::{self as tg, Incoming, Kb};
     let Some(mine) = with_app(|a| a.cfg.tg_chat) else { return };
     match inc {
@@ -2590,7 +2645,7 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
             }
             tg::send(TG_HELLO, Kb::Pult);
         }
-        Incoming::Text { chat, text, reply } if chat == mine && reply != 0 && tg::tag_of(reply).is_some() => {
+        Incoming::Text { chat, text, reply, .. } if chat == mine && reply != 0 && tg::tag_of(reply).is_some() => {
             let tag = tg::tag_of(reply).unwrap_or_default();
             if tag.starts_with("p:") {
                 if tg_remote_ok() {
@@ -2599,6 +2654,23 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
                 return;
             }
             tg_to_claude(&tag, &text);
+        }
+        // ветка проекта: всё, кроме команд и пульта, — в терминал этого Claude
+        Incoming::Text { chat, text, thread, .. }
+            if chat == mine && !text.starts_with('/') && !crate::remote::is_menu(&text) && tg::project_of(thread).is_some() =>
+        {
+            let (project, dir) = tg::project_of(thread).unwrap_or_default();
+            tg_topic_text(&project, &dir, &text);
+        }
+        Incoming::Text { chat, text, thread, .. } if chat == mine && tg::project_of(thread).is_some() && claude_cmd(&text) => {
+            // /claude в ветке — новая задача в этом же проекте
+            let (project, dir) = tg::project_of(thread).unwrap_or_default();
+            let task = text.split_once(char::is_whitespace).map_or("", |r| r.1).trim().to_string();
+            if task.is_empty() {
+                tg::send(&format!("Напиши: /claude <что сделать> — открою новый Claude в «{project}»."), Kb::None);
+            } else {
+                tg::send(&tg_launch(&project, &dir, &task), Kb::None);
+            }
         }
         Incoming::Text { chat, text, .. } if chat == mine => {
             if crate::remote::is_menu(&text) || crate::remote::only_url(&text).is_some() {
@@ -2664,7 +2736,24 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
         Incoming::Other { chat } if chat == mine => {
             tg::send("Голосовые и стикеры не разбираю — напиши фразой, например «через 20 мин чай».", Kb::None);
         }
-        Incoming::Button { chat, query, data, msg } if chat == mine => {
+        Incoming::Button { chat, query, data, msg, .. } if chat == mine => {
+            if let Some(key) = data.strip_prefix("c:") {
+                tg_claude_key(&query, key, msg);
+                return;
+            }
+            if data == "cn" {
+                tg::answer(&query, "");
+                tg::strip(msg);
+                match tg::tag_of(msg).and_then(|t| t.strip_prefix("n:").map(String::from)) {
+                    Some(t) => {
+                        let mut it = t.splitn(3, '\u{1f}');
+                        let (project, dir, task) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+                        tg::send(&tg_launch(project, dir, task), Kb::None);
+                    }
+                    None => tg::send("Не помню, что запускать (котик перезапускался). Напиши задачу ещё раз.", Kb::None),
+                }
+                return;
+            }
             if let Some(d) = data.strip_prefix("p:") {
                 if with_app(|a| a.cfg.tg_remote).unwrap_or(false) {
                     crate::remote::on_button(&query, d, msg);
@@ -2769,8 +2858,99 @@ fn tg_to_claude(tag: &str, text: &str) {
     crate::mood::note(&format!("telegram: ответ для Claude ({project})"));
     let tag = tag.to_string();
     std::thread::spawn(move || match crate::win::type_into_console(pid, &text) {
-        Ok(()) => tg::send_tagged(&format!("📨 Отправил в «{project}». Напишу, когда Claude закончит."), Kb::None, &tag),
-        Err(e) => tg::send(&format!("Не получилось отправить в «{project}»: {e}"), Kb::None),
+        Ok(()) => tg::send_project(
+            &project,
+            "",
+            &format!("📨 Отправил в «{project}». Напишу, когда Claude закончит."),
+            Kb::Rows(vec![vec![("⏹ Остановить".into(), "c:e".into())]]),
+            Some(&tag),
+        ),
+        Err(e) => tg::send_project(&project, "", &format!("Не получилось отправить в «{project}»: {e}"), Kb::None, None),
+    });
+}
+
+/// `/claude` или `/c` (можно с @бот).
+fn claude_cmd(text: &str) -> bool {
+    let cmd = text.split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("").to_lowercase();
+    cmd == "/claude" || cmd == "/c"
+}
+
+/// Написали в ветку проекта: в терминал Claude, что последним работал в нём.
+/// Его нет — предложить открыть новый с этой задачей.
+fn tg_topic_text(project: &str, dir: &str, text: &str) {
+    use crate::telegram::{self as tg, Kb};
+    if !with_app(|a| a.cfg.tg_reply).unwrap_or(false) {
+        tg::send("Ответы для Claude выключены — включи «Claude из Telegram» на странице «Telegram» в Кошкином доме.", Kb::None);
+        return;
+    }
+    let pid = with_app(|a| a.state.pid_of(project)).flatten().filter(|p| crate::win::is_claude_exe(&crate::win::process_name(*p)));
+    if let Some(pid) = pid {
+        tg_to_claude(&format!("{pid}|{project}"), text);
+        return;
+    }
+    let dir = project_dir(project, dir);
+    if dir.is_empty() {
+        tg::send(&format!("Claude в «{project}» сейчас не запущен, и я не знаю папку проекта. Добавь её в проекты котика (двойной клик → «Добавить проект…»)."), Kb::None);
+        return;
+    }
+    let tag = format!("n:{project}\u{1f}{dir}\u{1f}{text}");
+    tg::send_tagged(
+        &format!("Claude в «{project}» сейчас не запущен. Открыть новый с этой задачей?\n\n{text}"),
+        Kb::Rows(vec![vec![("🚀 Запустить".into(), "cn".into())]]),
+        &tag,
+    );
+}
+
+/// Папка проекта: из ветки, иначе из списка проектов котика по имени.
+fn project_dir(project: &str, dir: &str) -> String {
+    if !dir.is_empty() && std::path::Path::new(dir).is_dir() {
+        return dir.to_string();
+    }
+    Config::load().projects.into_iter().find(|p| p.name.eq_ignore_ascii_case(project) && std::path::Path::new(&p.path).is_dir()).map(|p| p.path).unwrap_or_default()
+}
+
+/// Открыть Claude Code с задачей в папке проекта; ответ — что вышло.
+fn tg_launch(project: &str, dir: &str, task: &str) -> String {
+    if !with_app(|a| a.cfg.tg_reply).unwrap_or(false) {
+        return "Задачи для Claude из Telegram выключены — включи «Claude из Telegram» на странице «Telegram».".into();
+    }
+    let dir = project_dir(project, dir);
+    if dir.is_empty() {
+        return format!("Папки проекта «{project}» больше нет.");
+    }
+    let ok = with_app(|a| a.open_claude_task(&dir, task)).unwrap_or(false);
+    crate::mood::note(&format!("telegram: задача для Claude в «{project}»"));
+    if ok {
+        format!("🚀 Claude в «{project}» взялся: {task}\nНапишу сюда, когда закончит.")
+    } else {
+        "Не получилось открыть терминал с Claude.".into()
+    }
+}
+
+/// Кнопка под сообщением Claude: цифра варианта (с Enter) или Esc.
+fn tg_claude_key(query: &str, key: &str, msg: i64) {
+    use crate::telegram as tg;
+    let Some(tag) = tg::tag_of(msg) else {
+        tg::answer(query, "Не помню, из какого терминала это сообщение");
+        tg::strip(msg);
+        return;
+    };
+    let (pid, project) = tag.split_once('|').map_or((0, ""), |(p, n)| (p.parse::<u32>().unwrap_or(0), n));
+    if pid == 0 || !crate::win::is_claude_exe(&crate::win::process_name(pid)) {
+        tg::answer(query, &format!("Claude в «{project}» уже закрыт"));
+        tg::strip(msg);
+        return;
+    }
+    let key = key.to_string();
+    let (query, project) = (query.to_string(), project.to_string());
+    crate::mood::note(&format!("telegram: кнопка «{key}» для Claude ({project})"));
+    tg::strip(msg);
+    std::thread::spawn(move || {
+        let r = if key == "e" { crate::win::esc_into_console(pid) } else { crate::win::type_into_console(pid, &key) };
+        match r {
+            Ok(()) => tg::answer(&query, if key == "e" { "Нажал Esc" } else { "Отправил" }),
+            Err(e) => tg::answer(&query, &format!("Не вышло: {e}")),
+        }
     });
 }
 
@@ -2834,10 +3014,10 @@ fn tg_list() -> String {
 
 /// Для страницы: (токен есть, чат, чьё имя, писать ли, только когда нет).
 /// Для страницы: (токен есть, чат, чьё имя, переключатели — см. `tg_set`).
-pub(crate) fn tg_state() -> Option<(bool, i64, String, [bool; 9])> {
+pub(crate) fn tg_state() -> Option<(bool, i64, String, [bool; 10])> {
     with_app(|a| {
         let c = &a.cfg;
-        (!c.tg_token.is_empty(), c.tg_chat, c.tg_name.clone(), [c.tg_on, c.tg_done, c.tg_need, c.tg_pc, c.tg_reply, c.tg_away, c.tg_remote, c.tg_wx_morning, c.tg_wx_rain])
+        (!c.tg_token.is_empty(), c.tg_chat, c.tg_name.clone(), [c.tg_on, c.tg_done, c.tg_need, c.tg_pc, c.tg_reply, c.tg_away, c.tg_remote, c.tg_wx_morning, c.tg_wx_rain, c.tg_topics])
     })
 }
 
@@ -2856,12 +3036,14 @@ pub(crate) fn tg_connect(token: &str) {
 }
 
 /// Переключатель: 0 — будильник, 1 — Claude закончил, 2 — Claude ждёт, 3 — важное о ПК,
-/// 4 — ответы в терминал, 5 — только когда тебя нет, 6 — пульт, 7 — погода утром, 8 — скоро дождь.
+/// 4 — ответы в терминал, 5 — только когда тебя нет, 6 — пульт, 7 — погода утром, 8 — скоро дождь,
+/// 9 — Claude по веткам.
 pub(crate) fn tg_set(i: usize, v: bool) {
     with_app(|a| {
         let c = &mut a.cfg;
-        *[&mut c.tg_on, &mut c.tg_done, &mut c.tg_need, &mut c.tg_pc, &mut c.tg_reply, &mut c.tg_away, &mut c.tg_remote, &mut c.tg_wx_morning, &mut c.tg_wx_rain][i.min(8)] = v;
+        *[&mut c.tg_on, &mut c.tg_done, &mut c.tg_need, &mut c.tg_pc, &mut c.tg_reply, &mut c.tg_away, &mut c.tg_remote, &mut c.tg_wx_morning, &mut c.tg_wx_rain, &mut c.tg_topics][i.min(9)] = v;
         a.cfg.save();
+        crate::telegram::want_topics(a.cfg.tg_topics);
     });
 }
 
@@ -3271,6 +3453,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             crate::toys::publish(&a.cfg.toys);
             a.mood.holidays = a.cfg.toys.has(Toy::Holidays);
             let token = if a.cfg.toys.has(Toy::Telegram) { a.cfg.tg_token.clone() } else { String::new() };
+            crate::telegram::want_topics(a.cfg.tg_topics);
             crate::telegram::start(hwnd as usize, WM_APP_TG, &token, a.cfg.tg_chat);
             crate::remote::init(hwnd as usize, WM_APP_BUBBLE);
             crate::awake::listen(hwnd, WM_APP_AWAKE, a.cfg.toys.has(Toy::Keyboard));
@@ -3316,4 +3499,24 @@ fn pc_critical(s: &crate::sensors::Snapshot) -> (Option<u8>, Vec<(String, u64)>)
         .map(|d| (d.root.clone(), d.free))
         .collect();
     (low, full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn question_buttons() {
+        assert_eq!(question_options("Какую базу взять?\n1. SQLite\n2. Postgres"), vec![(1, "SQLite".to_string()), (2, "Postgres".to_string())]);
+        // два вопроса — цифра сработает только в первом, кнопок нет
+        assert!(question_options("Какую базу?\n1. A\n2. B\nКакой язык?\n1. Rust\n2. Go").is_empty());
+        assert!(question_options("Bash: rm -rf build").is_empty());
+        let rows = |kb: crate::telegram::Kb| match kb {
+            crate::telegram::Kb::Rows(r) => r.into_iter().flatten().map(|b| b.1).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(rows(claude_kb("Нужно разрешение", "Bash: ls", false)), ["c:1", "c:e"]);
+        assert_eq!(rows(claude_kb("Задал тебе вопрос", "Что?\n1. Да\n2. Нет", true)), ["c:1", "c:2", "r"]);
+        assert!(rows(claude_kb("", "", false)).is_empty());
+    }
 }
