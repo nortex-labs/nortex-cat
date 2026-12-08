@@ -58,7 +58,7 @@ pub fn is_menu(text: &str) -> bool {
 
 pub fn menu() {
     let kb = rows(&[
-        &[("📸 Скриншот", "shot"), ("🖥 Состояние", "st")],
+        &[("📸 Скриншот", "shot"), ("🖥 Состояние", "st"), ("🌤 Погода", "wx")],
         &[("🐢 Почему тормозит?", "slow")],
         &[("🔉 Тише", "vd"), ("🔇 Звук вкл/выкл", "vm"), ("🔊 Громче", "vu")],
         &[("⏮", "prev"), ("⏯ Пауза", "play"), ("⏭", "next")],
@@ -181,6 +181,10 @@ pub fn on_button(query: &str, data: &str, msg: i64) {
         "st" => {
             say_ok("Смотрю…");
             std::thread::spawn(status);
+        }
+        "wx" => {
+            say_ok("");
+            crate::app::tg_weather_now();
         }
         "slow" => {
             say_ok("Смотрю 3 секунды…");

@@ -289,6 +289,7 @@ fn poller() {
                     // список команд в меню «/» у поля ввода
                     let cmds = json!({"commands": [
                         {"command": "menu", "description": "Пульт: скриншот, звук, выключить…"},
+                        {"command": "weather", "description": "Погода на сегодня"},
                         {"command": "list", "description": "Что стоит в Будильнике"},
                         {"command": "claude", "description": "Задача для Claude: /claude проект задача"},
                         {"command": "help", "description": "Что умеет котик"}

@@ -411,6 +411,7 @@ struct App {
     fit_w: (String, u32, i32),
     /// Telegram: про какой звонок пишем, сколько раз написали и когда последний раз.
     tg_ring: Option<(u64, u32, Option<Instant>)>,
+    tg_wx: crate::tgweather::Watch,
     /// Telegram, важное о ПК: уже написали про батарею и про какие диски
     /// (снова — когда беда прошла и вернулась).
     tg_pc_sent: (bool, Vec<String>),
@@ -990,11 +991,25 @@ impl App {
         crate::switcher::configure(self.cfg.sw_on && self.cfg.toys.has(Toy::Switch), &self.cfg.sw_skip, combo);
     }
 
+    /// Погода в Telegram: утренняя сводка и «скоро дождь».
+    fn tg_weather(&mut self) {
+        self.tg_wx.collect();
+        let d = crate::tgweather::take_sent_day();
+        if d != 0 {
+            self.cfg.tg_wx_day = d;
+            self.cfg.save();
+        }
+        let soon_ok = self.tg_can();
+        let c = &self.cfg;
+        self.tg_wx.tick(crate::tgweather::Prefs { city: c.city.as_ref(), morning: c.tg_wx_morning, at: c.tg_wx_at, sent_day: c.tg_wx_day, soon: c.tg_wx_rain, soon_ok });
+    }
+
     fn tg_tick(&mut self) {
         if !self.cfg.toys.has(Toy::Telegram) {
             return;
         }
         self.tg_pc();
+        self.tg_weather();
         let ringing = crate::ring::status().filter(|s| s.0 != 0);
         if let Some((id, ..)) = self.tg_ring {
             if ringing.as_ref().map(|s| s.0) != Some(id) {
@@ -2538,7 +2553,7 @@ pub(crate) fn test_ring(kind: crate::alarm::Kind) {
 
 // ---------------------------------------------------------------- Telegram
 
-const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\n🐾 Пульт (кнопка внизу или /menu) — скриншот, звук, буфер обмена, ссылка на компьютере, «Почему тормозит?», выключить.\nПришлёшь ссылку — открою её на компьютере.\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.";
+const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\nНапиши «погода» — расскажу, что на улице сегодня; утром пришлю сам (время: «погода в 7:30»).\n\n🐾 Пульт (кнопка внизу или /menu) — скриншот, звук, буфер обмена, ссылка на компьютере, «Почему тормозит?», выключить.\nПришлёшь ссылку — открою её на компьютере.\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.";
 
 /// Пришло из Telegram. Слушаем только свой чат; /start запоминает чат, если он ещё не выбран.
 fn tg_incoming(inc: crate::telegram::Incoming) {
@@ -2581,6 +2596,20 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
             let reply = match cmd.as_str() {
                 "/claude" | "/c" => tg_claude_task(text.split_once(char::is_whitespace).map_or("", |r| r.1)),
                 "/list" | "список" | "/список" => tg_list(),
+                "/weather" | "погода" | "/погода" if text.split_whitespace().count() == 1 => {
+                    tg_weather_now();
+                    return;
+                }
+                "/weather" | "погода" if crate::tgweather::parse_at(&text).is_some() => {
+                    let at = crate::tgweather::parse_at(&text).unwrap_or(8 * 60);
+                    with_app(|a| {
+                        a.cfg.tg_wx_at = at;
+                        a.cfg.tg_wx_morning = true;
+                        a.cfg.save();
+                    });
+                    home::alarms_changed();
+                    format!("☀️ Буду присылать погоду каждое утро в {}", crate::tgweather::fmt_at(at))
+                }
                 "/help" | "помощь" => {
                     tg::send(TG_HELLO, Kb::Pult);
                     return;
@@ -2663,6 +2692,25 @@ fn tg_incoming(inc: crate::telegram::Incoming) {
         // чужие чаты — молчим
         _ => {}
     }
+}
+
+/// Погода на сегодня — в Telegram (в своём потоке).
+pub(crate) fn tg_weather_now() {
+    let Some(city) = with_app(|a| a.cfg.city.clone()) else { return };
+    match city {
+        None => crate::telegram::send("Не знаю, где ты живёшь. На компьютере: Кошкин дом → «Котик» → город.", crate::telegram::Kb::None),
+        Some(c) => {
+            std::thread::spawn(move || {
+                let text = crate::tgweather::today(&c, false).unwrap_or_else(|e| format!("Не узнал погоду: {e}"));
+                crate::telegram::send(&text, crate::telegram::Kb::None);
+            });
+        }
+    }
+}
+
+/// Для страницы: во сколько утренняя погода и выбран ли город.
+pub(crate) fn tg_wx_state() -> Option<(u32, bool)> {
+    with_app(|a| (a.cfg.tg_wx_at, a.cfg.city.is_some()))
 }
 
 /// Пульт включён; нет — котик так и отвечает.
@@ -2771,10 +2819,10 @@ fn tg_list() -> String {
 
 /// Для страницы: (токен есть, чат, чьё имя, писать ли, только когда нет).
 /// Для страницы: (токен есть, чат, чьё имя, переключатели — см. `tg_set`).
-pub(crate) fn tg_state() -> Option<(bool, i64, String, [bool; 7])> {
+pub(crate) fn tg_state() -> Option<(bool, i64, String, [bool; 9])> {
     with_app(|a| {
         let c = &a.cfg;
-        (!c.tg_token.is_empty(), c.tg_chat, c.tg_name.clone(), [c.tg_on, c.tg_done, c.tg_need, c.tg_pc, c.tg_reply, c.tg_away, c.tg_remote])
+        (!c.tg_token.is_empty(), c.tg_chat, c.tg_name.clone(), [c.tg_on, c.tg_done, c.tg_need, c.tg_pc, c.tg_reply, c.tg_away, c.tg_remote, c.tg_wx_morning, c.tg_wx_rain])
     })
 }
 
@@ -2793,11 +2841,11 @@ pub(crate) fn tg_connect(token: &str) {
 }
 
 /// Переключатель: 0 — будильник, 1 — Claude закончил, 2 — Claude ждёт, 3 — важное о ПК,
-/// 4 — ответы в терминал, 5 — только когда тебя нет, 6 — пульт.
+/// 4 — ответы в терминал, 5 — только когда тебя нет, 6 — пульт, 7 — погода утром, 8 — скоро дождь.
 pub(crate) fn tg_set(i: usize, v: bool) {
     with_app(|a| {
         let c = &mut a.cfg;
-        *[&mut c.tg_on, &mut c.tg_done, &mut c.tg_need, &mut c.tg_pc, &mut c.tg_reply, &mut c.tg_away, &mut c.tg_remote][i.min(6)] = v;
+        *[&mut c.tg_on, &mut c.tg_done, &mut c.tg_need, &mut c.tg_pc, &mut c.tg_reply, &mut c.tg_away, &mut c.tg_remote, &mut c.tg_wx_morning, &mut c.tg_wx_rain][i.min(8)] = v;
         a.cfg.save();
     });
 }
@@ -3135,6 +3183,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             grow: 0,
             fit_w: (String::new(), 0, 0),
             tg_ring: None,
+            tg_wx: Default::default(),
             tg_pc_sent: (false, Vec::new()),
             life: crate::life::Life::new(Instant::now()),
             flip: false,

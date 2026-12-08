@@ -1,5 +1,8 @@
 //! Nortex Cat — котик на панели задач Windows 11: следит за компьютером и показывает, чем занят Claude Code.
 
+// config.json собирается одним json!: полей много
+#![recursion_limit = "256"]
+
 pub mod agents;
 pub mod alarm;
 pub mod app;
@@ -44,6 +47,7 @@ pub mod state;
 pub mod switcher;
 pub mod taskbar;
 pub mod text;
+pub mod tgweather;
 pub mod tips;
 pub mod toys;
 pub mod updates;

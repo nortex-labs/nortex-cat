@@ -16,6 +16,7 @@ impl Home {
         }
         if let Some(t) = crate::app::tg_state() {
             self.tg = t;
+            self.tg_wx = crate::app::tg_wx_state().unwrap_or((8 * 60, false));
             self.tg_status = crate::telegram::status();
         }
         if self.tg_confirm.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
