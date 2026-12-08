@@ -121,6 +121,8 @@ fn page_open(p: Page) -> bool {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Nav(Page),
+    /// Закрепить в меню котика (номер в `pins::ALL`) или открепить.
+    Pin(u8),
     CatPref(u8),
     Toy(u8),
     ToyOff(u8),
@@ -1332,6 +1334,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return 0;
         }
+        WM_RBUTTONUP => {
+            // правый клик по разделу в боковой панели — закрепить его в меню котика
+            let (x, y) = xy();
+            if let Some(Some(Hit::Nav(page))) = with_home(|h| h.hit_at(x, y)) {
+                pin_menu(page);
+            }
+            return 0;
+        }
         WM_CAPTURECHANGED => {
             with_home(|h| h.drag = None);
             return 0;
@@ -1470,8 +1480,32 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     CallWindowProcW(old, hwnd, msg, wp, lp)
 }
 
+/// Меню по правому клику на разделе: закрепить его главное действие в меню котика.
+unsafe fn pin_menu(page: Page) {
+    let Some(pin) = crate::pins::for_page(page) else { return };
+    let pinned = crate::app::pins().iter().any(|c| c == pin.code);
+    let items = if pinned {
+        vec![crate::menu::Item::new(1, "Убрать из меню котика").hint(pin.label)]
+    } else {
+        vec![crate::menu::Item::new(1, "Закрепить в меню котика").hint(pin.label)]
+    };
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    let dpi = with_home(|h| h.dpi).unwrap_or(96);
+    if crate::menu::popup(items, pt.x, pt.y, dpi) == Some(1) {
+        let _ = crate::app::toggle_pin(pin.code);
+        with_home(|h| h.invalidate());
+    }
+}
+
 fn click(hit: Hit) {
     match hit {
+        Hit::Pin(i) => {
+            if let Some(pin) = crate::pins::ALL.get(i as usize) {
+                let _ = crate::app::toggle_pin(pin.code);
+            }
+            with_home(|h| h.invalidate());
+        }
         Hit::ExtInstall(i) => {
             let Some(b) = crate::browser::ALL.into_iter().find(|b| *b as u8 == i) else { return };
             let guide = match crate::browser::start_install(b) {

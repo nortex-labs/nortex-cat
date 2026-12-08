@@ -10,6 +10,7 @@ impl Home {
         let (x0, cw) = self.area(c.w);
         let y0 = self.header(c, x0, "Магазин игрушек", "Котик умеет больше. Включи то, что нужно: выключенная игрушка не работает и не тратит ресурсы.");
         let toys = crate::toys::current();
+        let pins = crate::app::pins();
         let gap = p(14);
         let pad = p(16);
         let w2 = (cw - gap) / 2;
@@ -27,6 +28,23 @@ impl Home {
                 }
                 self.toy_icon(c, t.icon, x + pad + p(14), y + pad + p(14));
                 text(c, t.name, self.fonts.bold, x + pad + p(40), y + pad + p(4), self.pal.text);
+                // включённую игрушку можно закрепить в меню котика (правый клик по нему)
+                if let (true, Some(pin)) = (on, crate::pins::for_toy(t.toy)) {
+                    let pinned = pins.iter().any(|c| c == pin.code);
+                    let label = if pinned { "✓ в меню котика" } else { "+ в меню котика" };
+                    let m = mask_of(label, self.fonts.small, 4000);
+                    let (bw, bh) = (m.w + p(16), p(24));
+                    let (bx, by) = (x + w2 - pad - bw + p(6), y + pad);
+                    let i = crate::pins::ALL.iter().position(|x| x.code == pin.code).unwrap_or(0);
+                    let hot = self.hit(bx, by, bw, bh, Hit::Pin(i as u8));
+                    if pinned {
+                        c.round_rect(bx, by, bw, bh, p(8) as f32, self.pal.accent_soft);
+                    } else if hot {
+                        c.round_rect(bx, by, bw, bh, p(8) as f32, self.pal.hover);
+                    }
+                    let col = if pinned || hot { self.pal.accent } else { self.pal.sub };
+                    c.mask(&m, bx + p(8), by + (bh - m.h) / 2, col);
+                }
                 para(c, t.about, self.fonts.small, x + pad + p(40), y + pad + p(30), text_w2, self.pal.sub);
                 let label = if on { "Включено" } else { "Включить" };
                 self.button(c, x + pad + p(40), y + h - pad - p(32), p(130), p(32), label, on, Hit::Toy(t.toy as u8));

@@ -102,6 +102,8 @@ const IDM_TERM_ADD: usize = 21;
 const IDM_TERM_REMOVE: usize = 22;
 /// Проекты: IDM_PROJECT + номер в списке.
 const IDM_PROJECT: usize = 100;
+/// Закреплённые пункты: IDM_PIN + номер в `pins::ALL`.
+const IDM_PIN: usize = 60;
 
 /// Кадр мини-мира (дождь, снег, ветер), мс.
 const WORLD_MS: u32 = 100;
@@ -409,6 +411,8 @@ struct App {
     /// Своя жизнь в простое и куда котик смотрит, пока идёт.
     life: crate::life::Life,
     flip: bool,
+    /// Уборку лотка попросили из меню: сказать итог, даже если убирать было нечего.
+    clean_asked: bool,
 }
 
 impl App {
@@ -1429,6 +1433,7 @@ unsafe fn show_menu(hwnd: HWND) {
         (a.cfg.overlay.on, a.cfg.overlay.hotkey.clone(), a.cfg.toys.has(Toy::Eye), a.cfg.toys.has(Toy::Claude), a.cfg.dbl_term, a.cfg.toys.count())
     })
     .unwrap_or_default();
+    let pinned = with_app(|a| pin_items(a)).unwrap_or_default();
     let shop_hint = if toys == 0 { String::new() } else { format!("включено {toys}") };
     let mut items = vec![menu::Item::new(IDM_HOME, "Кошкин дом").hint(if dbl { "" } else { "2× клик" })];
     if eye {
@@ -1437,6 +1442,10 @@ unsafe fn show_menu(hwnd: HWND) {
     items.push(menu::Item::new(IDM_SHOP, "Магазин игрушек").hint(&shop_hint));
     if claude {
         items.push(menu::Item::new(IDM_OPEN, "Открыть терминал…").hint(if dbl { "2× клик" } else { "" }));
+    }
+    if !pinned.is_empty() {
+        items.push(menu::Item::sep());
+        items.extend(pinned);
     }
     items.extend([
         menu::Item::sep(),
@@ -1456,9 +1465,113 @@ unsafe fn show_menu(hwnd: HWND) {
         home::open(None);
     } else if cmd == IDM_EYE {
         change_overlay(|o| o.on = !o.on);
+    } else if let Some(pin) = cmd.checked_sub(IDM_PIN).and_then(|i| crate::pins::ALL.get(i)) {
+        run_pin(hwnd, pin);
     } else {
         with_app(|a| a.menu_command(cmd));
     }
+}
+
+/// Закреплённые пункты для меню котика.
+fn pin_items(a: &App) -> Vec<menu::Item> {
+    use crate::pins::Act;
+    crate::pins::visible(&a.cfg.pins, |t| a.cfg.toys.has(t))
+        .into_iter()
+        .map(|p| {
+            let i = crate::pins::ALL.iter().position(|x| x.code == p.code).unwrap_or(0);
+            let item = menu::Item::new(IDM_PIN + i, p.label);
+            match p.act {
+                Act::Picker => item.hint("Ctrl+Alt+C"),
+                Act::Ocr => item.hint("Ctrl+Alt+T"),
+                Act::Awake => item.checked(crate::awake::is_on()),
+                Act::Switch => item.checked(a.cfg.sw_on),
+                Act::Clean => match crate::litter::latest().map(|r| r.junk()).filter(|&b| b > 0) {
+                    Some(b) => item.hint(&crate::sensors::fmt_bytes(b)),
+                    None => item,
+                },
+                _ => item,
+            }
+        })
+        .collect()
+}
+
+/// Выполняет закреплённый пункт.
+unsafe fn run_pin(hwnd: HWND, pin: &crate::pins::Pin) {
+    use crate::pins::Act;
+    crate::mood::note(&format!("меню: {}", pin.code));
+    match pin.act {
+        Act::Page(p) => home::open(Some(p)),
+        Act::Picker => crate::pick::start(hwnd, WM_APP_PICK, crate::pick::Mode::Color),
+        Act::Ocr => crate::pick::start(hwnd, WM_APP_PICK, crate::pick::Mode::Area),
+        Act::Mute => crate::pins::press_mute(),
+        Act::Switch => {
+            let on = with_app(|a| !a.cfg.sw_on).unwrap_or(true);
+            sw_set_on(on);
+            with_app(|a| {
+                a.bubble_claude = false;
+                if on {
+                    a.show_bubble("Мяу-свитчер включён", "Набрал не в той раскладке — Tab исправит", Face::Happy, 4);
+                } else {
+                    a.show_bubble("Мяу-свитчер выключен", "Раскладку не трогаю", Face::Happy, 3);
+                }
+            });
+        }
+        Act::Awake => {
+            with_app(|a| a.set_awake(!crate::awake::is_on()));
+        }
+        Act::Clean => {
+            crate::litter::clean_now();
+            with_app(|a| {
+                a.clean_asked = true;
+                a.bubble_claude = false;
+                a.show_bubble("Убираю лоток…", "Временные файлы, отчёты о сбоях, остатки установщиков", Face::Happy, 4);
+            });
+        }
+        Act::Weather => {
+            with_app(|a| {
+                a.bubble_claude = false;
+                let city = a.cfg.city.as_ref().map(|c| c.name.clone());
+                match (a.weather.latest(), city) {
+                    (Some(w), city) => {
+                        let mut sub = format!("ветер {} км/ч", w.wind.round() as i32);
+                        if let Some(c) = city {
+                            sub = format!("{c} · {sub}");
+                        }
+                        if w.rain() && !w.storm() {
+                            sub.push_str(" · возьми зонт");
+                        }
+                        a.show_bubble(&w.line(), &sub, Face::Happy, 6);
+                    }
+                    (None, None) => {
+                        a.show_bubble("Где ты живёшь?", "Кликни — выберу город", Face::Happy, 8);
+                        a.bubble_city = true;
+                    }
+                    (None, Some(_)) => a.show_bubble("Погода ещё не пришла", "Нет интернета или сайт молчит", Face::Alert, 4),
+                }
+            });
+        }
+    }
+}
+
+/// Закреплённое в меню (для «Кошкина дома»).
+pub(crate) fn pins() -> Vec<String> {
+    with_app(|a| a.cfg.pins.clone()).unwrap_or_default()
+}
+
+/// Закрепить или открепить пункт. Ошибка — котик говорит её облачком.
+pub(crate) fn toggle_pin(code: &str) -> Result<bool, String> {
+    with_app(|a| {
+        let r = crate::pins::toggle(&mut a.cfg.pins, code);
+        match &r {
+            Ok(_) => a.cfg.save(),
+            Err(e) => {
+                a.bubble_claude = false;
+                a.show_bubble("Меню уже полное", e, Face::Alert, 5);
+            }
+        }
+        r
+    })
+    .unwrap_or(Err("Котик не запущен".into()))
 }
 
 /// Проводник не может удалить файл — его держит программа. Котик говорит кто
@@ -1918,7 +2031,11 @@ fn sensors_tick() {
             }
             if d.bytes > 0 {
                 alerts.push(a.mood.fire("cleaned", crate::sensors::fmt_bytes(d.bytes), now));
+            } else if a.clean_asked {
+                a.bubble_claude = false;
+                a.show_bubble("Лоток и так чистый", "Убирать нечего", Face::Happy, 4);
             }
+            a.clean_asked = false;
         }
         // погода: спрашиваем раз в полчаса в фоне, смотрим на неё раз в 5 секунд
         if slow {
@@ -2689,6 +2806,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             tg_pc_sent: (false, Vec::new()),
             life: crate::life::Life::new(Instant::now()),
             flip: false,
+            clean_asked: false,
             visible: false,
             light: false,
             fonts: None,

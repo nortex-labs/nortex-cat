@@ -78,6 +78,8 @@ pub struct Config {
     pub toys: crate::toys::Toys,
     /// Двойной клик по котику (когда включены Нейросети): терминал, а не Кошкин дом.
     pub dbl_term: bool,
+    /// Закреплённое в меню котика (коды из `pins::ALL`).
+    pub pins: Vec<String>,
 }
 
 /// Город из поиска Open-Meteo.
@@ -339,6 +341,7 @@ impl Config {
                 t
             },
             dbl_term: v["dbl_term"].as_bool().unwrap_or(old_user),
+            pins: crate::pins::from_value(&v["pins"]),
         }
     }
 
@@ -390,6 +393,7 @@ impl Config {
             "toys": self.toys.to_value(),
             "toys_v": 2,
             "dbl_term": self.dbl_term,
+            "pins": self.pins,
         })
     }
 
