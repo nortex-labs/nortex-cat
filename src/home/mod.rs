@@ -188,6 +188,9 @@ enum Hit {
     VoiceDelete,
     VoiceKey,
     TgBotFather,
+    /// Мастер Telegram: шаг вперёд и назад.
+    TgNext,
+    TgBack,
     TgPaste,
     TgOpenBot,
     TgPref(u8),
@@ -600,6 +603,8 @@ struct Home {
     tg_wx: (u32, bool),
     tg_status: crate::telegram::Status,
     tg_note: (String, bool),
+    /// Шаг мастера подключения Telegram (с нуля).
+    tg_step: u8,
     tg_confirm: Option<Instant>,
     /// Мяу-свитчер: (включён, исключения, сочетание), где была лапка, что сказать про сочетание,
     /// какие программы в списке (для кнопок), ждём ли сочетание для него (а не для голоса).
@@ -1254,6 +1259,7 @@ pub fn open(page: Option<Page>) {
             tg_wx: (8 * 60, false),
             tg_status: Default::default(),
             tg_note: (String::new(), false),
+            tg_step: 0,
             tg_confirm: None,
             sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
             sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
@@ -1900,6 +1906,13 @@ fn click(hit: Hit) {
         }
         Hit::SwLang => crate::win::open_uri("ms-settings:regionlanguage"),
         Hit::TgBotFather => crate::win::open_uri("https://t.me/BotFather"),
+        Hit::TgNext | Hit::TgBack => {
+            with_home(|h| {
+                h.tg_step = if matches!(hit, Hit::TgNext) { (h.tg_step + 1).min(2) } else { h.tg_step.saturating_sub(1) };
+                h.tg_note = (String::new(), false);
+                h.invalidate();
+            });
+        }
         Hit::TgOpenBot => {
             if let Some(bot) = with_home(|h| h.tg_status.bot.clone()).filter(|b| !b.is_empty()) {
                 crate::win::open_uri(&format!("https://t.me/{bot}"));
@@ -2188,6 +2201,7 @@ pub fn render_page(
         tg_wx: (8 * 60, true),
         tg_status: crate::telegram::Status { bot: "my_cat_bot".into(), ..Default::default() },
         tg_note: (String::new(), false),
+        tg_step: 0,
         tg_confirm: None,
         sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
         sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
@@ -2197,6 +2211,14 @@ pub fn render_page(
         ai_note: Vec::new(),
         ext_guide: None,
     };
+    // предпросмотр мастера Telegram: CLAUDECAT_PREVIEW_TG=1..4
+    if let Some(n) = std::env::var("CLAUDECAT_PREVIEW_TG").ok().and_then(|v| v.parse::<u8>().ok()) {
+        h.tg = (n == 4, 0, String::new(), h.tg.3);
+        h.tg_step = n.saturating_sub(1);
+        if n < 4 {
+            h.tg_status.bot.clear();
+        }
+    }
     // предпросмотр шагов установки расширения: CLAUDECAT_PREVIEW_EXT=edge|firefox|chrome
     if let Some(b) = std::env::var("CLAUDECAT_PREVIEW_EXT").ok().as_deref().and_then(crate::browser::Browser::from_code) {
         let g = crate::browser::guide(b, false);

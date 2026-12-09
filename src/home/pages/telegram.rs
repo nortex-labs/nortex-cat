@@ -31,6 +31,10 @@ impl Home {
         let confirm = self.tg_confirm.is_some();
         let off = (if confirm { "Точно?" } else { "Отключить" }, p(130), confirm, Hit::TgOff);
         let ready = has_token && chat != 0 && !st.bot.is_empty() && st.bad.is_none();
+        // не подключено — пошаговый мастер с картинками
+        if !ready {
+            return self.tg_wizard(c, x0, y, cw);
+        }
         let (small, body) = (self.fonts.small, self.fonts.body);
         let (txt, sub, warn, accent) = (self.pal.text, self.pal.sub, self.pal.warn, self.pal.accent);
 

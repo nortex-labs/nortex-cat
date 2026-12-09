@@ -7,6 +7,7 @@ mod litter;
 mod alarm;
 mod switch;
 mod telegram;
+mod tgsetup;
 mod tips;
 mod updates;
 mod cat;
