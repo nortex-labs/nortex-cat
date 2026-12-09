@@ -74,7 +74,9 @@ impl Home {
                 self.toy_icon(c, t.icon, x + pad + p(14), y + pad + p(14));
                 text(c, t.name, self.fonts.bold, x + pad + p(40), y + pad + p(4), self.pal.text);
                 // включённую игрушку можно закрепить в меню котика (правый клик по нему)
-                if let (true, Some(pin)) = (on, crate::pins::for_toy(t.toy)) {
+                // у кого есть своя страница — булавка там, в шапке; тут — только у тех, у кого её нет
+                let own_page = crate::pins::for_toy(t.toy).is_some_and(|p| crate::pins::has_page(p.code));
+                if let (true, false, Some(pin)) = (on, own_page, crate::pins::for_toy(t.toy)) {
                     let pinned = pins.iter().any(|c| c == pin.code);
                     let label = if pinned { "✓ в меню котика" } else { "+ в меню котика" };
                     let m = mask_of(label, self.fonts.small, 4000);

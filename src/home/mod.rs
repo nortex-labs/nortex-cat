@@ -605,6 +605,8 @@ struct Home {
     tg_note: (String, bool),
     /// Шаг мастера подключения Telegram (с нуля).
     tg_step: u8,
+    /// Подсказка при наведении: правый край, верх, текст (рисуется поверх всего).
+    tip: Option<(i32, i32, String)>,
     tg_confirm: Option<Instant>,
     /// Мяу-свитчер: (включён, исключения, сочетание), где была лапка, что сказать про сочетание,
     /// какие программы в списке (для кнопок), ждём ли сочетание для него (а не для голоса).
@@ -769,6 +771,7 @@ impl Home {
         let mut c = Canvas::new(w, h, self.pal.bg);
         self.hits.clear();
         self.tracks.clear();
+        self.tip = None;
         let max_scroll = (self.content_h - h).max(0);
         self.scroll = self.scroll.clamp(0, max_scroll);
         let bottom = match self.page {
@@ -797,6 +800,7 @@ impl Home {
             let ty = p(8) + (track_h - th) * self.scroll / (self.content_h - h).max(1);
             c.round_rect(w - p(8), ty, p(4), th, p(2) as f32, self.pal.border);
         }
+        self.draw_tip(&mut c);
         self.sidebar(&mut c, h);
         unsafe {
             let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -885,13 +889,68 @@ impl Home {
     }
 
     /// Заголовок страницы. Возвращает y, с которого начинается содержимое.
-    fn header(&self, c: &mut Canvas, x: i32, title: &str, sub: &str) -> i32 {
+    fn header(&mut self, c: &mut Canvas, x: i32, title: &str, sub: &str) -> i32 {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let y = p(22) - self.scroll;
-        let (_, th) = text(c, title, self.fonts.title, x, y, self.pal.text);
-        let (_, sh) = text(c, sub, self.fonts.body, x, y + th, self.pal.sub);
+        let (_, cw) = self.area(c.w);
+        // булавка справа: закрепить главное действие страницы в меню котика
+        let pin = crate::pins::for_page(self.page).filter(|p| p.toy.is_none_or(crate::toys::on_any_thread));
+        let room = if pin.is_some() { p(52) } else { 0 };
+        let (_, th) = text_w(c, title, self.fonts.title, x, y, cw - room, self.pal.text);
+        let (_, sh) = text_w(c, sub, self.fonts.body, x, y + th, cw - room, self.pal.sub);
+        if let Some(pin) = pin {
+            self.pin_button(c, x + cw - p(40), y + p(4), pin);
+        }
         y + th + sh + p(18)
+    }
+
+    /// Круглая кнопка-булавка. Наведёшь — подсказка, что окажется в меню котика.
+    fn pin_button(&mut self, c: &mut Canvas, x: i32, y: i32, pin: &'static crate::pins::Pin) {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let s = p(40);
+        let i = crate::pins::ALL.iter().position(|q| q.code == pin.code).unwrap_or(0);
+        let pinned = crate::app::pins().iter().any(|c| c == pin.code);
+        let hot = self.hit(x, y, s, s, Hit::Pin(i as u8));
+        let (bg, fg) = if pinned {
+            (self.pal.accent, self.pal.on_accent)
+        } else if hot {
+            (self.pal.accent_soft, self.pal.accent)
+        } else {
+            (self.pal.track, self.pal.sub)
+        };
+        let (cx, cy) = ((x + s / 2) as f32, (y + s / 2) as f32);
+        c.ellipse(cx, cy, s as f32 / 2.0, s as f32 / 2.0, bg);
+        draw_pin(c, cx, cy, p(22) as f32, fg);
+        if hot {
+            let tip = if pinned {
+                format!("В меню котика есть «{}». Нажми — убрать", pin.label)
+            } else {
+                format!("Закрепить в меню котика: «{}» — правый клик по котику, и сразу там", pin.label)
+            };
+            self.tip = Some((x + s, y + s + p(6), tip));
+        }
+    }
+
+    /// Подсказка поверх страницы: правым краем к `x`.
+    fn draw_tip(&mut self, c: &mut Canvas) {
+        let Some((right, y, s)) = self.tip.take() else { return };
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let f = self.fonts.small;
+        let maxw = p(280);
+        let lines = wrap(&s, f, maxw);
+        let w = lines.iter().map(|l| mask_of(l, f, 4000).w).max().unwrap_or(0) + p(20);
+        let h: i32 = lines.iter().map(|l| mask_of(l, f, 4000).h).sum::<i32>() + p(14);
+        let x = (right - w).max(p(SIDE) + p(8));
+        c.round_rect(x, y, w, h, p(8) as f32, self.pal.border);
+        c.round_rect(x + 1, y + 1, w - 2, h - 2, p(7) as f32, self.pal.card);
+        let mut ty = y + p(7);
+        for l in &lines {
+            let (_, lh) = text(c, l, f, x + p(10), ty, self.pal.text);
+            ty += lh;
+        }
     }
 
     fn area(&self, cw: i32) -> (i32, i32) {
@@ -1030,6 +1089,22 @@ impl Home {
         self.button(c, bx + bs + vw, y, bs, bs, "+", false, plus);
         bx + bs * 2 + vw - x
     }
+}
+
+/// Булавка (кнопка закрепления): наклонная, шляпка сверху справа.
+fn draw_pin(c: &mut Canvas, cx: f32, cy: f32, s: f32, col: u32) {
+    // всё в координатах иголки, повёрнутой на 45°
+    let (sin, cos) = (std::f32::consts::FRAC_PI_4.sin(), std::f32::consts::FRAC_PI_4.cos());
+    let at = |dx: f32, dy: f32| (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+    let pts = |v: &[(f32, f32)]| v.iter().map(|&(x, y)| at(x * s, y * s)).collect::<Vec<_>>();
+    // шляпка
+    c.poly(&pts(&[(-0.22, -0.5), (0.22, -0.5), (0.22, -0.4), (-0.22, -0.4)]), col);
+    // корпус
+    c.poly(&pts(&[(-0.13, -0.4), (0.13, -0.4), (0.13, -0.05), (-0.13, -0.05)]), col);
+    // тарелочка
+    c.poly(&pts(&[(-0.3, -0.05), (0.3, -0.05), (0.3, 0.05), (-0.3, 0.05)]), col);
+    // иголка
+    c.poly(&pts(&[(-0.03, 0.05), (0.03, 0.05), (0.0, 0.5)]), col);
 }
 
 /// Кладёт картинку с прозрачностью, обрезая по прямоугольнику.
@@ -1260,6 +1335,7 @@ pub fn open(page: Option<Page>) {
             tg_status: Default::default(),
             tg_note: (String::new(), false),
             tg_step: 0,
+            tip: None,
             tg_confirm: None,
             sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
             sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
@@ -2202,6 +2278,7 @@ pub fn render_page(
         tg_status: crate::telegram::Status { bot: "my_cat_bot".into(), ..Default::default() },
         tg_note: (String::new(), false),
         tg_step: 0,
+        tip: None,
         tg_confirm: None,
         sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
         sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
@@ -2211,6 +2288,13 @@ pub fn render_page(
         ai_note: Vec::new(),
         ext_guide: None,
     };
+    // предпросмотр подсказки у булавки: CLAUDECAT_PREVIEW_PIN=1
+    if std::env::var_os("CLAUDECAT_PREVIEW_PIN").is_some() {
+        if let Some(pin) = crate::pins::for_page(page) {
+            let i = crate::pins::ALL.iter().position(|q| q.code == pin.code).unwrap_or(0);
+            h.hover = Some(Hit::Pin(i as u8));
+        }
+    }
     // предпросмотр мастера Telegram: CLAUDECAT_PREVIEW_TG=1..4
     if let Some(n) = std::env::var("CLAUDECAT_PREVIEW_TG").ok().and_then(|v| v.parse::<u8>().ok()) {
         h.tg = (n == 4, 0, String::new(), h.tg.3);
@@ -2266,6 +2350,7 @@ pub fn render_page(
         Page::Health => h.health_page(&mut c),
         Page::Week => h.week_page(&mut c),
     };
+    h.draw_tip(&mut c);
     h.sidebar(&mut c, full);
     c
 }

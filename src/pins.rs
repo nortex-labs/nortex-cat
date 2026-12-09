@@ -84,6 +84,12 @@ pub fn for_page(page: Page) -> Option<&'static Pin> {
     by_code(code)
 }
 
+/// Есть ли у пункта своя страница в «Кошкином доме» (булавка — в её шапке).
+pub fn has_page(code: &str) -> bool {
+    use Page::*;
+    [Meter, Alarm, Litter, Fleas, Ears, Switch, Health, Updates, Tips, Week, Tg].into_iter().any(|p| for_page(p).is_some_and(|q| q.code == code))
+}
+
 /// Что закрепить для игрушки из Магазина.
 pub fn for_toy(t: Toy) -> Option<&'static Pin> {
     ALL.iter().find(|p| p.toy == Some(t))
