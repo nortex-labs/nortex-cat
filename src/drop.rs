@@ -99,6 +99,88 @@ impl Media {
     }
 }
 
+// ---------------------------------------------------------------- понятные ошибки
+
+/// Ошибка Windows — словами человека. Непонятную пишем в журнал как есть.
+pub fn why(e: &windows::core::Error) -> String {
+    let code = e.code().0 as u32;
+    human(code).unwrap_or_else(|| {
+        crate::mood::note(&format!("перетащи: ошибка Windows {code:#x} {}", e.message()));
+        "Windows не справилась с этим файлом".into()
+    })
+}
+
+/// Ошибка файла (запись, чтение) — словами человека.
+pub fn io_why(e: &std::io::Error) -> String {
+    if let Some(c) = e.raw_os_error().and_then(|c| human(0x8007_0000 | c as u32)) {
+        return c;
+    }
+    crate::mood::note(&format!("перетащи: ошибка файла {e}"));
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "Файл пропал — его переместили или удалили?".into(),
+        std::io::ErrorKind::PermissionDenied => "Нет доступа к файлу или папке".into(),
+        _ => "Не получилось прочитать или записать файл".into(),
+    }
+}
+
+fn human(code: u32) -> Option<String> {
+    Some(
+        match code {
+            0x8007_0005 => "Нет доступа к файлу или папке",
+            0x8007_0020 | 0x8007_0021 => "Файл занят другой программой — закрой её и попробуй ещё раз",
+            0x8007_0070 | 0x8007_0027 => "На диске не хватило места",
+            0x8007_0002 | 0x8007_0003 => "Файл пропал — его переместили или удалили?",
+            0x8007_000E | 0x8007_0216 | 0x8007_0057 | 0x8898_2F80..=0x8898_2F8F => "Картинка слишком большая — нажми «Сжать»",
+            0x8898_2F00..=0x8898_2FFF => "Файл повреждён или это не картинка",
+            0xC00D_0000..=0xC00D_FFFF => "Файл повреждён или Windows не знает такой формат",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
+/// Куда класть готовое: рядом с исходным. Нельзя (защищённая папка, диск только
+/// для чтения) или исходное во временной папке (бросили прямо из архива или
+/// из Outlook) — на Рабочий стол.
+pub fn out_dir(src: &Path) -> PathBuf {
+    let dir = src.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+    let tmp = std::env::temp_dir();
+    // (проверки и тестовый котик работают во временной папке — им можно)
+    let in_temp = dir.starts_with(&tmp) && !cfg!(test) && std::env::var_os("CLAUDECAT_DATA_DIR").is_none();
+    if !in_temp && writable(&dir) {
+        return dir;
+    }
+    desktop().filter(|d| writable(d)).unwrap_or(dir)
+}
+
+fn writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".nortex-cat-{}.tmp", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn desktop() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath};
+    unsafe {
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        let ok = SHGetKnownFolderPath(&FOLDERID_Desktop, 0, std::ptr::null_mut(), &mut p) == 0 && !p.is_null();
+        let r = ok.then(|| {
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
+        });
+        if !p.is_null() {
+            CoTaskMemFree(p as _);
+        }
+        r
+    }
+}
+
 /// Итог: что сказать котику и что показать в Проводнике.
 #[derive(Clone, Debug, Default)]
 pub struct Done {
@@ -240,6 +322,19 @@ fn set_progress(p: u8) {
     PROG.store(p.min(100), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Что сейчас делаем («Упаковываю папку»); пусто — «Делаю».
+static STAGE: Mutex<String> = Mutex::new(String::new());
+
+fn set_stage(s: &str) {
+    if let Ok(mut g) = STAGE.lock() {
+        *g = s.into();
+    }
+}
+
+pub fn stage() -> String {
+    STAGE.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
 /// Ход работы, если ушёл вперёд на 10% с прошлого показа.
 pub fn take_progress() -> Option<u8> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -264,8 +359,18 @@ pub fn start(act: Act, paths: Vec<PathBuf>) {
     }
     PROG.store(255, std::sync::atomic::Ordering::Relaxed);
     PROG_SHOWN.store(255, std::sync::atomic::Ordering::Relaxed);
+    set_stage("");
     std::thread::spawn(move || {
-        let d = run(act, &paths);
+        crate::crash::doing(&format!("«{}»", paths.first().map(|p| name_of(p)).unwrap_or_default()));
+        let mut d = run(act, &paths);
+        crate::crash::doing("");
+        // готовое не рядом с исходным (туда нельзя) — сказать, где искать
+        if let (Some(r), Some(src)) = (&d.reveal, paths.first()) {
+            let near = r.parent().zip(src.parent()).is_some_and(|(a, b)| a == b);
+            if !near && desktop().is_some_and(|dt| r.parent() == Some(dt.as_path())) {
+                d.sub = format!("на Рабочем столе: {}", name_of(r));
+            }
+        }
         crate::mood::note(&format!("перетащи: {act:?} {} шт. → {} ({})", paths.len(), d.text, d.sub));
         if let Ok(mut g) = DONE.lock() {
             *g = Some(d);
@@ -316,9 +421,18 @@ pub fn run(act: Act, paths: &[PathBuf]) -> Done {
                 }
             }
             match last {
+                // одно фото, а «сжатое» не меньше: выбрасываем, оно и так лёгкое
+                Some(out) if after >= before && paths.len() == 1 => {
+                    let _ = std::fs::remove_file(&out);
+                    Done { ok: true, text: "Меньше не получится".into(), sub: format!("Фото и так лёгкое: {}", crate::sensors::fmt_bytes(before)), ..Done::default() }
+                }
                 Some(out) => Done {
                     ok: true,
-                    text: format!("Сжал: {} → {}", crate::sensors::fmt_bytes(before), crate::sensors::fmt_bytes(after)),
+                    text: if after < before {
+                        format!("Сжал: {} → {}", crate::sensors::fmt_bytes(before), crate::sensors::fmt_bytes(after))
+                    } else {
+                        "Готово, но меньше не стало".into()
+                    },
                     sub: err.unwrap_or_else(|| name_of(&out)),
                     reveal: Some(out),
                     ..Done::default()
@@ -332,7 +446,15 @@ pub fn run(act: Act, paths: &[PathBuf]) -> Done {
             Err(e) => fail("Не прочитал", e),
         },
         Act::PhotosPdf => match photos_pdf(paths) {
-            Ok(out) => Done { ok: true, text: "Готово: PDF".into(), sub: name_of(&out), reveal: Some(out), ..Done::default() },
+            Ok(out) => {
+                let skipped = SKIPPED.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let sub = match skipped {
+                    0 => name_of(&out),
+                    1 => "1 фото не открылось — пропустил".into(),
+                    n => format!("{n} фото не открылись — пропустил"),
+                };
+                Done { ok: true, text: "Готово: PDF".into(), sub, reveal: Some(out), ..Done::default() }
+            }
             Err(e) => fail("Не получилось", e),
         },
         Act::PdfImages => each(paths, |p, k| {
@@ -342,7 +464,7 @@ pub fn run(act: Act, paths: &[PathBuf]) -> Done {
         }),
         Act::WordPdf | Act::PdfWord => each(paths, |p, _| {
             let to_pdf = act == Act::WordPdf;
-            let out = free_name(p.parent().unwrap_or(Path::new(".")), &stem_of(p), if to_pdf { "pdf" } else { "docx" });
+            let out = free_name(&out_dir(p), &stem_of(p), if to_pdf { "pdf" } else { "docx" });
             crate::pdf::word(p, &out, to_pdf)?;
             Ok((out.clone(), name_of(&out)))
         }),
@@ -380,23 +502,35 @@ fn stem_of(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "файл".into())
 }
 
+/// Сколько фото не вошло в PDF (битые).
+static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Фото → один PDF рядом с первым (по порядку имён, как в Проводнике).
 fn photos_pdf(paths: &[PathBuf]) -> Result<PathBuf, String> {
     let mut paths = paths.to_vec();
     paths.sort_by(|a, b| natural(&name_of(a), &name_of(b)));
-    let f = factory().map_err(|e| e.message())?;
+    let f = factory().map_err(|e| why(&e))?;
     let mut pages = Vec::new();
+    let mut bad = Vec::new();
     for (i, p) in paths.iter().enumerate() {
-        let (px, w, h) = load(&f, p, Some(3000)).map_err(|e| format!("{}: {e}", name_of(p)))?;
-        pages.push(crate::pdf::Page { jpg: jpg_bytes(&px, w, h, 0.88)?, w, h });
+        match load(&f, p, Some(3000)).and_then(|(px, w, h)| Ok(crate::pdf::Page { jpg: jpg_bytes(&px, w, h, 0.88)?, w, h })) {
+            Ok(page) => pages.push(page),
+            Err(e) => bad.push(format!("{}: {e}", name_of(p))),
+        }
         set_progress(((i + 1) * 95 / paths.len()) as u8);
+    }
+    if pages.is_empty() {
+        return Err(bad.into_iter().next().unwrap_or_default());
+    }
+    if !bad.is_empty() {
+        SKIPPED.store(bad.len(), std::sync::atomic::Ordering::Relaxed);
     }
     let first = &paths[0];
     let stem = if paths.len() > 1 { format!("{} и ещё {}", stem_of(first), paths.len() - 1) } else { stem_of(first) };
-    let out = free_name(first.parent().unwrap_or(Path::new(".")), &stem, "pdf");
+    let out = free_name(&out_dir(first), &stem, "pdf");
     crate::pdf::write_pdf(&pages, &out).map_err(|e| {
         let _ = std::fs::remove_file(&out);
-        format!("не записать PDF: {e}")
+        io_why(&e)
     })?;
     Ok(out)
 }
@@ -432,7 +566,7 @@ fn media(p: &Path, m: Media, k: &dyn Fn(u8)) -> Result<PathBuf, String> {
         Media::Wav => Out::Wav,
     };
     let stem = if m == Media::ShrinkVideo { format!("{} (сжато)", stem_of(p)) } else { stem_of(p) };
-    let out = free_name(p.parent().unwrap_or(Path::new(".")), &stem, m.ext());
+    let out = free_name(&out_dir(p), &stem, m.ext());
     crate::media::convert(p, &out, to, k)?;
     if m == Media::ShrinkVideo && size_of(&out) >= size_of(p) {
         let _ = std::fs::remove_file(&out);
@@ -469,7 +603,7 @@ fn video_telegram(p: &Path) -> Result<String, String> {
         if len > crate::telegram::SEND_LIMIT - (1 << 20) {
             return Err("Сжатое всё равно больше 50 МБ".to_string());
         }
-        let b = std::fs::read(&out).map_err(|e| e.to_string())?;
+        let b = std::fs::read(&out).map_err(|e| crate::drop::io_why(&e))?;
         crate::telegram::send_video(&name, &b, "")?;
         Ok(format!("{}p, {}", short, crate::sensors::fmt_bytes(len)))
     })();
@@ -542,11 +676,16 @@ fn to_telegram(paths: &[PathBuf]) -> Result<(usize, u64), String> {
         let (file, name, temp) = if p.is_dir() {
             let name = format!("{}.zip", name_of(p));
             let z = tmp.join(&name);
-            zip_dir(p, &z).map_err(|e| format!("не собрал архив: {e}"))?;
+            set_stage("Упаковываю папку");
+            if let Err(e) = zip_dir(p, &z, &|pc| set_progress(pc / 2)) {
+                let _ = std::fs::remove_file(&z);
+                return Err(format!("Не упаковал папку: {}", io_why(&e)));
+            }
             (z, name, true)
         } else {
             (p.clone(), name_of(p), false)
         };
+        set_stage("Отправляю");
         let r = send_parts(&file, &name);
         if temp {
             let _ = std::fs::remove_file(&file);
@@ -558,18 +697,19 @@ fn to_telegram(paths: &[PathBuf]) -> Result<(usize, u64), String> {
 
 /// Файл целиком или частями по 48 МБ: «имя.001», «имя.002»…
 fn send_parts(file: &Path, name: &str) -> Result<u64, String> {
-    let len = std::fs::metadata(file).map_err(|e| e.to_string())?.len();
-    let mut f = std::fs::File::open(file).map_err(|e| format!("файл занят или пропал: {e}"))?;
+    let len = std::fs::metadata(file).map_err(|e| crate::drop::io_why(&e))?.len();
+    let mut f = std::fs::File::open(file).map_err(|e| io_why(&e))?;
     if len <= crate::telegram::SEND_LIMIT - (1 << 20) {
         let mut b = Vec::with_capacity(len as usize);
-        f.read_to_end(&mut b).map_err(|e| e.to_string())?;
+        f.read_to_end(&mut b).map_err(|e| crate::drop::io_why(&e))?;
         crate::telegram::send_file(name, &b, "")?;
         return Ok(1);
     }
     let n = len.div_ceil(PART);
     for i in 0..n {
+        set_progress((50 + i * 50 / n) as u8);
         let mut b = vec![0u8; PART.min(len - i * PART) as usize];
-        f.read_exact(&mut b).map_err(|e| e.to_string())?;
+        f.read_exact(&mut b).map_err(|e| crate::drop::io_why(&e))?;
         let caption = if i == 0 { format!("{name} — {n} частей. Собрать: открой .001 в 7-Zip или WinRAR («Объединить файлы»)") } else { String::new() };
         crate::telegram::send_file(&format!("{name}.{:03}", i + 1), &b, &caption)?;
     }
@@ -582,9 +722,11 @@ fn send_parts(file: &Path, name: &str) -> Result<u64, String> {
 const PACKED: [&str; 18] = ["zip", "7z", "rar", "gz", "xz", "bz2", "jpg", "jpeg", "png", "gif", "webp", "heic", "mp4", "mkv", "mov", "avi", "mp3", "m4a"];
 
 /// Папка → zip (UTF-8 имена, без zip64: до 4 ГБ). Ссылки внутри пропускаем.
-pub fn zip_dir(dir: &Path, out: &Path) -> std::io::Result<()> {
+pub fn zip_dir(dir: &Path, out: &Path, k: &dyn Fn(u8)) -> std::io::Result<()> {
     let mut files = Vec::new();
     collect(dir, dir, &mut files);
+    let total: u64 = files.iter().map(|(p, _)| std::fs::metadata(p).map_or(0, |m| m.len())).sum::<u64>().max(1);
+    let mut done = 0u64;
     let mut z = std::fs::File::create(out)?;
     let root = name_of(dir);
     let mut central = Vec::new();
@@ -631,6 +773,8 @@ pub fn zip_dir(dir: &Path, out: &Path) -> std::io::Result<()> {
             (n, n)
         };
         let crc = crc.finalize();
+        done += usize_;
+        k((done * 100 / total).min(100) as u8);
         let end = z.stream_position()?;
         z.seek(SeekFrom::Start(off as u64 + 14))?;
         let mut fix = Vec::new();
@@ -742,24 +886,28 @@ fn load(f: &IWICImagingFactory, path: &Path, max: Option<u32>) -> Result<(Vec<u8
             "webp" => "Нет кодека WebP: поставь «Расширения для изображений Webp» из Microsoft Store".to_string(),
             _ => "Windows не открывает этот файл как картинку".to_string(),
         })?;
-        let frame = dec.GetFrame(0).map_err(|e| e.message())?;
+        let frame = dec.GetFrame(0).map_err(|e| why(&e))?;
         let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h).map_err(|e| e.message())?;
-        let mut src: IWICBitmapSource = frame.cast().map_err(|e| e.message())?;
+        frame.GetSize(&mut w, &mut h).map_err(|e| why(&e))?;
+        // огромную картинку целиком в память не берём: 120 Мп — уже ~0,5 ГБ
+        if max.is_none() && w as u64 * h as u64 > 120_000_000 {
+            return Err(format!("Картинка огромная ({w}×{h}) — нажми «Сжать», уменьшу до 2560 px"));
+        }
+        let mut src: IWICBitmapSource = frame.cast().map_err(|e| why(&e))?;
         if let Some(m) = max {
             if w.max(h) > m {
                 let k = m as f64 / w.max(h) as f64;
                 let (nw, nh) = (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1));
-                let sc = f.CreateBitmapScaler().map_err(|e| e.message())?;
-                sc.Initialize(&src, nw, nh, WICBitmapInterpolationModeFant).map_err(|e| e.message())?;
-                src = sc.cast().map_err(|e| e.message())?;
+                let sc = f.CreateBitmapScaler().map_err(|e| why(&e))?;
+                sc.Initialize(&src, nw, nh, WICBitmapInterpolationModeFant).map_err(|e| why(&e))?;
+                src = sc.cast().map_err(|e| why(&e))?;
                 (w, h) = (nw, nh);
             }
         }
-        let conv = f.CreateFormatConverter().map_err(|e| e.message())?;
-        conv.Initialize(&src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).map_err(|e| e.message())?;
+        let conv = f.CreateFormatConverter().map_err(|e| why(&e))?;
+        conv.Initialize(&src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).map_err(|e| why(&e))?;
         let mut px = vec![0u8; (w * h * 4) as usize];
-        conv.CopyPixels(std::ptr::null(), w * 4, &mut px).map_err(|e| e.message())?;
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut px).map_err(|e| why(&e))?;
         Ok((px, w, h))
     }
 }
@@ -786,7 +934,7 @@ fn save(f: &IWICImagingFactory, px: &[u8], w: u32, h: u32, fmt: Fmt, quality: f3
         }
     }
     unsafe {
-        let m = |e: windows::core::Error| e.message();
+        let m = |e: windows::core::Error| why(&e);
         let bmp = f.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGRA, w * 4, &px).map_err(m)?;
         let stream = f.CreateStream().map_err(m)?;
         let path = HSTRING::from(out.to_string_lossy().as_ref());
@@ -844,21 +992,22 @@ pub fn png_bytes(px: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
 }
 
 fn encode(px: &[u8], w: u32, h: u32, fmt: Fmt, quality: f32) -> Result<Vec<u8>, String> {
-    let f = factory().map_err(|e| e.message())?;
+    let f = factory().map_err(|e| why(&e))?;
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!("nortex-cat-{}-{n}.{}", std::process::id(), fmt.ext()));
-    let r = save(&f, px, w, h, fmt, quality, &tmp).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
+    let r = save(&f, px, w, h, fmt, quality, &tmp).and_then(|_| std::fs::read(&tmp).map_err(|e| crate::drop::io_why(&e)));
     let _ = std::fs::remove_file(&tmp);
     r
 }
 
 /// Фото → `fmt` рядом с исходным. `max` — уменьшить по длинной стороне.
 fn convert(path: &Path, fmt: Fmt, max: Option<u32>, quality: f32) -> Result<PathBuf, String> {
-    let f = factory().map_err(|e| e.message())?;
+    let f = factory().map_err(|e| why(&e))?;
     let max = if fmt == Fmt::Ico { Some(max.unwrap_or(256).min(256)) } else { max };
     let (px, w, h) = load(&f, path, max)?;
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let dir = out_dir(path);
+    let dir = dir.as_path();
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "фото".into());
     let stem = if max.is_some() && fmt != Fmt::Ico { format!("{stem} (сжато)") } else { stem };
     let out = free_name(dir, &stem, fmt.ext());
@@ -866,9 +1015,9 @@ fn convert(path: &Path, fmt: Fmt, max: Option<u32>, quality: f32) -> Result<Path
         // ICO-кодировщика в Windows нет: значок — это PNG в обёртке ICO
         let tmp = out.with_extension("ico.png");
         save(&f, &px, w, h, Fmt::Png, quality, &tmp)?;
-        let png = std::fs::read(&tmp).map_err(|e| e.to_string());
+        let png = std::fs::read(&tmp).map_err(|e| io_why(&e));
         let _ = std::fs::remove_file(&tmp);
-        std::fs::write(&out, ico_wrap(&png?, w, h)).map_err(|e| e.to_string())?;
+        std::fs::write(&out, ico_wrap(&png?, w, h)).map_err(|e| io_why(&e))?;
     } else if let Err(e) = save(&f, &px, w, h, fmt, quality, &out) {
         let _ = std::fs::remove_file(&out);
         return Err(e);
@@ -896,7 +1045,7 @@ fn ico_wrap(png: &[u8], w: u32, h: u32) -> Vec<u8> {
 
 /// Текст с фото — встроенным OCR.
 fn read_text(path: &Path) -> Result<String, String> {
-    let f = factory().map_err(|e| e.message())?;
+    let f = factory().map_err(|e| why(&e))?;
     let (px, w, h) = load(&f, path, Some(4000))?;
     let rgb: Vec<u32> = px.chunks_exact(4).map(|p| (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32).collect();
     crate::ocr::read(&rgb, w as i32, h as i32)
@@ -951,7 +1100,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "мяу ".repeat(1000)).unwrap();
         std::fs::write(dir.join(r"вложено\b.jpg"), vec![9u8; 5000]).unwrap();
         let z = d.join("p.zip");
-        zip_dir(&dir, &z).unwrap();
+        zip_dir(&dir, &z, &|_| {}).unwrap();
         // проверяем встроенным в Windows tar (bsdtar умеет zip)
         let o = std::process::Command::new("tar").arg("-tf").arg(&z).output().unwrap();
         let list = String::from_utf8_lossy(&o.stdout).to_string();

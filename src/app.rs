@@ -20,7 +20,7 @@ use crate::win::{
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -66,6 +66,10 @@ const WM_APP_PICK: u32 = WM_APP + 10;
 const WM_APP_SLOW: u32 = WM_APP + 11;
 /// Тестовый котик: «бросили» файлы (Box<Vec<PathBuf>> в lParam).
 const WM_APP_DROP: u32 = WM_APP + 12;
+/// Боту написали /start — спросить «Это ты?».
+const WM_APP_TGASK: u32 = WM_APP + 13;
+/// Папку для «Перетащи» измерили — показать меню.
+const WM_APP_DROPREADY: u32 = WM_APP + 14;
 const T_VOICE: usize = 5;
 /// Нажали клавишу Котоглаза, когда котик был занят, — повторяем, а не теряем.
 const T_EYE_RETRY: usize = 6;
@@ -894,7 +898,7 @@ impl App {
                 body = body.chars().take(3000).collect::<String>() + "…";
             }
             let text = if body.is_empty() { head } else { format!("{head}\n\n{body}") };
-            let kb = claude_kb(&need, &from.ask, can_reply && !in_topics);
+            let kb = claude_kb(&need, &from.ask, can_reply && !in_topics, from.need);
             let tag = format!("{}|{project}", from.pid);
             crate::telegram::send_project(&project, &from.dir, &text, kb, can_reply.then_some(tag.as_str()));
         });
@@ -1170,6 +1174,12 @@ impl App {
         } else if v["e"] == "__home" {
             let page = page_code(v["p"].as_str().unwrap_or(""));
             unsafe { PostMessageW(self.hwnd, WM_APP_HOME, page, 0) };
+        } else if v["e"] == "__crash" && std::env::var_os("CLAUDECAT_DATA_DIR").is_some() {
+            // только у тестового котика: проверить, что после падения он встанет и скажет
+            std::thread::spawn(|| {
+                crate::crash::doing("«проверка.jpg»");
+                panic!("проверка падения");
+            });
         } else if v["e"] == "__drop" && std::env::var_os("CLAUDECAT_DATA_DIR").is_some() {
             // только у тестового котика: «бросить» файлы без мыши (пути через |)
             let paths: Vec<std::path::PathBuf> = v["p"].as_str().unwrap_or("").split('|').filter(|s| !s.is_empty()).map(Into::into).collect();
@@ -1186,7 +1196,16 @@ impl App {
                 return;
             }
             let ev = Ev::from_json(&v);
-            if let Some(n) = self.state.apply(&ev, now) {
+            let before = self.state.live(ev.cp);
+            let n = self.state.apply(&ev, now);
+            // ответили на компьютере или ход кончился — старые кнопки в Telegram убрать
+            if let Some(b) = before {
+                let after = self.state.live(ev.cp);
+                if after.is_none_or(|a| a.need != b.need || (b.working && !a.working)) {
+                    crate::telegram::strip_claude(ev.cp);
+                }
+            }
+            if let Some(n) = n {
                 self.notify(n);
             }
         }
@@ -1921,11 +1940,38 @@ unsafe fn show_drop_menu(paths: Vec<std::path::PathBuf>) {
     if paths.is_empty() || !crate::toys::on(Toy::Drop) {
         return;
     }
-    if crate::drop::busy() {
+    if crate::drop::busy() || DROP_SCAN.load(Ordering::Relaxed) {
         with_app(|a| a.show_bubble("Погоди, я ещё занят", "Доделываю прошлое", Face::Alert, 4));
         return;
     }
-    let acts = crate::drop::actions(&paths, crate::toys::on(Toy::Telegram) && crate::telegram::ready());
+    let tg = crate::toys::on(Toy::Telegram) && crate::telegram::ready();
+    // папку для Telegram надо измерить, а большая меряется минуту-другую: в фоне,
+    // чтобы котик не замер
+    if tg && paths.iter().any(|p| p.is_dir()) {
+        DROP_SCAN.store(true, Ordering::Relaxed);
+        let name = paths[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        with_app(|a| {
+            a.bubble_claude = false;
+            a.show_bubble("Смотрю, что в папке…", &short_path(&name, 30), Face::Happy, 120);
+        });
+        let main = MAIN.load(Ordering::Relaxed) as usize;
+        std::thread::spawn(move || {
+            let acts = crate::drop::actions(&paths, true);
+            let msg = Box::into_raw(Box::new((paths, acts)));
+            unsafe { PostMessageW(main as HWND, WM_APP_DROPREADY, 0, msg as isize) };
+        });
+        return;
+    }
+    let acts = crate::drop::actions(&paths, tg);
+    drop_menu(paths, acts);
+}
+
+/// Папку для «Перетащи» сейчас меряют в фоне.
+static DROP_SCAN: AtomicBool = AtomicBool::new(false);
+
+type DropActs = Vec<(crate::drop::Act, String, String)>;
+
+unsafe fn drop_menu(paths: Vec<std::path::PathBuf>, acts: DropActs) {
     let what = match paths.as_slice() {
         [one] => short_path(&one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 30),
         many => format!("{} шт.", many.len()),
@@ -2157,6 +2203,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             tg_incoming(*inc);
             return 0;
         }
+        WM_APP_DROPREADY => {
+            let (paths, acts) = *Box::from_raw(lp as *mut (Vec<std::path::PathBuf>, DropActs));
+            DROP_SCAN.store(false, Ordering::Relaxed);
+            with_app(|a| a.hide_bubble());
+            drop_menu(paths, acts);
+            return 0;
+        }
+        WM_APP_TGASK => {
+            tg_ask_owner();
+            return 0;
+        }
         WM_APP_VOICE => {
             let r = Box::from_raw(lp as *mut Result<String, String>);
             with_app(|a| a.voice_done(*r));
@@ -2265,7 +2322,9 @@ fn sensors_tick() {
             a.bubble_claude = false;
             a.bubble_week = false;
             let label = a.drop_label.clone();
-            a.show_bubble(&format!("Делаю… {p}%"), &label, Face::Happy, 30);
+            let stage = crate::drop::stage();
+            let stage = if stage.is_empty() { "Делаю".to_string() } else { stage };
+            a.show_bubble(&format!("{stage}… {p}%"), &label, Face::Happy, 30);
         }
         if let Some(d) = crate::drop::take_done() {
             if let Some(t) = &d.copy {
@@ -2575,9 +2634,10 @@ pub(crate) fn test_ring(kind: crate::alarm::Kind) {
 const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\nНапиши «погода» — расскажу, что на улице сегодня; утром пришлю сам (время: «погода в 7:30»).\n\n🐾 Пульт (кнопка внизу или /menu) — скриншот, звук, буфер обмена, ссылка на компьютере, «Почему тормозит?», выключить.\nПришлёшь ссылку — открою её на компьютере.\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.\n\nУ каждого проекта Claude — своя ветка в этом чате: пиши в ветку, и текст уйдёт в его терминал.";
 
 /// Кнопки под сообщением Claude: «Да / Нет» на разрешение, «Одобрить» план,
-/// варианты вопроса — цифрой; «Ответить» — в общем чате.
-fn claude_kb(need: &str, ask: &str, reply: bool) -> crate::telegram::Kb {
-    let b = |t: &str, d: &str| (t.to_string(), d.to_string());
+/// варианты вопроса — цифрой; «Ответить» — в общем чате. `no` — номер вопроса:
+/// кнопка сработает, только пока Claude ждёт ответа именно на него.
+fn claude_kb(need: &str, ask: &str, reply: bool, no: u64) -> crate::telegram::Kb {
+    let b = |t: &str, d: &str| (t.to_string(), format!("{d}:{no}"));
     let mut rows: Vec<Vec<(String, String)>> = Vec::new();
     match need {
         "Нужно разрешение" => rows.push(vec![b("✅ Да", "c:1"), b("❌ Нет", "c:e")]),
@@ -2585,13 +2645,13 @@ fn claude_kb(need: &str, ask: &str, reply: bool) -> crate::telegram::Kb {
         "Задал тебе вопрос" => {
             for (n, label) in question_options(ask) {
                 let t: String = format!("{n}. {label}").chars().take(48).collect();
-                rows.push(vec![(t, format!("c:{n}"))]);
+                rows.push(vec![(t, format!("c:{n}:{no}"))]);
             }
         }
         _ => {}
     }
     if reply {
-        rows.push(vec![b("✍️ Ответить", "r")]);
+        rows.push(vec![("✍️ Ответить".into(), "r".into())]);
     }
     if rows.is_empty() {
         crate::telegram::Kb::None
@@ -2614,6 +2674,52 @@ fn question_options(ask: &str) -> Vec<(u32, String)> {
     if questions == 1 { opts } else { Vec::new() }
 }
 
+/// Кто написал боту /start и ждёт «Да, это я» на компьютере: чат, имя.
+static TG_PENDING: std::sync::Mutex<Option<(i64, String)>> = std::sync::Mutex::new(None);
+
+fn lock_pending() -> std::sync::MutexGuard<'static, Option<(i64, String)>> {
+    TG_PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Спросить у человека за компьютером: этот чат — его?
+unsafe fn tg_ask_owner() {
+    use crate::telegram::{self as tg, Kb};
+    let Some((chat, name)) = lock_pending().take() else { return };
+    if with_app(|a| a.cfg.tg_chat != 0).unwrap_or(true) {
+        return;
+    }
+    crate::meow::play(crate::meow::Voice::Alert);
+    let who = if name.is_empty() { "без имени".to_string() } else { format!("«{name}»") };
+    let items = vec![
+        menu::Item::info("Telegram: это ты?"),
+        menu::Item::info(&format!("Боту написал {who}")),
+        menu::Item::sep(),
+        menu::Item::new(1, "Да, это я").hint("котик будет слушаться этот чат"),
+        menu::Item::new(2, "Нет, не я").hint("не подключать"),
+    ];
+    let (place, dpi) = menu_place();
+    match menu::show(items, place, dpi) {
+        Some(1) => {
+            tg::set_chat(chat);
+            with_app(|a| {
+                a.cfg.tg_chat = chat;
+                a.cfg.tg_name = name.clone();
+                a.cfg.save();
+                a.show_bubble("Telegram подключён", &format!("Буду писать: {name}"), Face::Happy, 6);
+                a.render(Instant::now());
+            });
+            crate::mood::note("telegram: чат подтверждён и запомнен");
+            home::alarms_changed();
+            tg::send(TG_HELLO, Kb::Pult);
+        }
+        Some(_) => {
+            crate::mood::note("telegram: /start отклонён на компьютере");
+            tg::send_to(chat, "На компьютере сказали «не я» — не подключаюсь.", Kb::None);
+        }
+        None => tg::send_to(chat, "Котика на компьютере не подтвердили. Напиши /start ещё раз, когда будешь рядом с ним.", Kb::None),
+    }
+}
+
 /// Пришло из Telegram. Слушаем только свой чат; /start запоминает чат, если он ещё не выбран.
 fn tg_incoming(inc: crate::telegram::Incoming) {
     let thread = match &inc {
@@ -2630,21 +2736,16 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
     use crate::telegram::{self as tg, Incoming, Kb};
     let Some(mine) = with_app(|a| a.cfg.tg_chat) else { return };
     match inc {
-        Incoming::Start { chat, name } if mine == 0 || chat == mine => {
-            if mine == 0 {
-                tg::set_chat(chat);
-                with_app(|a| {
-                    a.cfg.tg_chat = chat;
-                    a.cfg.tg_name = name.clone();
-                    a.cfg.save();
-                    a.show_bubble("Telegram подключён", &format!("Буду писать: {name}"), Face::Happy, 6);
-                    a.render(Instant::now());
-                });
-                crate::mood::note("telegram: чат запомнен");
-                home::alarms_changed();
-            }
-            tg::send(TG_HELLO, Kb::Pult);
+        // чат ещё не выбран: подключаем, только если человек у компьютера скажет «Да, это я» —
+        // иначе пульт достался бы первому, кто найдёт бота по имени
+        Incoming::Start { chat, name } if mine == 0 => {
+            *lock_pending() = Some((chat, name));
+            tg::send_to(chat, "Подтверди на компьютере: котик спрашивает «Это ты?» — нажми «Да, это я».", Kb::None);
+            crate::mood::note("telegram: /start, жду подтверждения на компьютере");
+            let main = MAIN.load(Ordering::Relaxed) as HWND;
+            unsafe { PostMessageW(main, WM_APP_TGASK, 0, 0) };
         }
+        Incoming::Start { chat, .. } if chat == mine => tg::send(TG_HELLO, Kb::Pult),
         Incoming::Text { chat, text, reply, .. } if chat == mine && reply != 0 && tg::tag_of(reply).is_some() => {
             let tag = tg::tag_of(reply).unwrap_or_default();
             if tag.starts_with("p:") {
@@ -2859,12 +2960,14 @@ fn tg_to_claude(tag: &str, text: &str) {
     // ответ пришлём, даже если Claude управится быстрее 10 секунд
     with_app(|a| a.state.expect_reply(pid));
     let tag = tag.to_string();
+    // «Остановить» сработает, только пока Claude занят этой задачей, а не следующей
+    let prompts = with_app(|a| a.state.live(pid)).flatten().map_or(0, |l| l.prompts);
     std::thread::spawn(move || match crate::win::type_into_console(pid, &text) {
         Ok(()) => tg::send_project(
             &project,
             "",
             &format!("📨 Отправил в «{project}». Напишу, когда Claude закончит."),
-            Kb::Rows(vec![vec![("⏹ Остановить".into(), "c:e".into())]]),
+            Kb::Rows(vec![vec![("⏹ Остановить".into(), format!("c:s:{prompts}"))]]),
             Some(&tag),
         ),
         Err(e) => tg::send_project(&project, "", &format!("Не получилось отправить в «{project}»: {e}"), Kb::None, None),
@@ -2943,20 +3046,50 @@ fn tg_claude_key(query: &str, key: &str, msg: i64) {
         tg::strip(msg);
         return;
     }
-    let key = key.to_string();
+    // старая кнопка: нажимаем, только если Claude ждёт ровно этого (иначе «Да»
+    // одобрил бы другой, новый вопрос, а Esc прервал бы чужую работу)
+    let live = with_app(|a| a.state.live(pid)).flatten();
+    if let Some(why) = stale_key(key, live) {
+        tg::answer(query, why);
+        tg::strip(msg);
+        return;
+    }
+    let key = key.split(':').next().unwrap_or("").to_string();
     let (query, project) = (query.to_string(), project.to_string());
     crate::mood::note(&format!("telegram: кнопка «{key}» для Claude ({project})"));
-    if key != "e" {
+    if key != "e" && key != "s" {
         with_app(|a| a.state.expect_reply(pid));
     }
     tg::strip(msg);
     std::thread::spawn(move || {
-        let r = if key == "e" { crate::win::esc_into_console(pid) } else { crate::win::type_into_console(pid, &key) };
+        let esc = key == "e" || key == "s";
+        let r = if esc { crate::win::esc_into_console(pid) } else { crate::win::type_into_console(pid, &key) };
         match r {
-            Ok(()) => tg::answer(&query, if key == "e" { "Нажал Esc" } else { "Отправил" }),
+            Ok(()) => tg::answer(&query, if esc { "Нажал Esc" } else { "Отправил" }),
             Err(e) => tg::answer(&query, &format!("Не вышло: {e}")),
         }
     });
+}
+
+/// Кнопка Claude устарела? `key` — «1», «e», «2:17» (ответ на вопрос №17), «s:3»
+/// (остановить задачу после третьей). Причина — для всплывающей подсказки.
+fn stale_key(key: &str, live: Option<crate::state::Live>) -> Option<&'static str> {
+    let Some(l) = live else { return Some("Котик перезапускался — ответь в терминале") };
+    let (k, no) = key.split_once(':').map_or((key, None), |(k, n)| (k, n.parse::<u64>().ok()));
+    if k == "s" {
+        // задачу из Telegram Claude ещё не взял (no) или делает её (no + 1)
+        return match no {
+            Some(n) if l.working && l.prompts <= n + 1 => None,
+            _ => Some("Уже не актуально: эта задача закончилась"),
+        };
+    }
+    match (l.need, no) {
+        (None, _) => Some("Уже не актуально: на это уже ответили"),
+        (Some(cur), Some(n)) if cur != n => Some("Уже не актуально: Claude спрашивает другое — смотри свежее сообщение"),
+        // кнопки без номера — из прошлой версии котика
+        (Some(_), None) => Some("Уже не актуально — смотри свежее сообщение"),
+        _ => None,
+    }
 }
 
 /// `/claude <проект> <задача>`: открыть Claude Code в папке проекта с задачей.
@@ -3326,6 +3459,7 @@ pub fn run(demo: bool) {
 pub fn run_with(demo: bool, open_home: bool) {
     // До создания потоков: чистим служебные переменные Claude Code.
     crate::win::scrub_claude_env();
+    crate::crash::install();
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Тестовый котик со своей папкой настроек не мешает настоящему.
@@ -3445,6 +3579,12 @@ pub fn run_with(demo: bool, open_home: bool) {
             crate::fps::ensure(a.cfg.overlay.on && a.cfg.overlay.has("fps"));
             a.set_interval(125);
             a.on_frame();
+            // перезапустился после падения — сказать честно, а не исчезнуть молча
+            if let Some(what) = crate::crash::take_last() {
+                a.bubble_claude = false;
+                let sub = if what.is_empty() { "Уже всё хорошо".to_string() } else { format!("Не справился с {what} — попробуй другой файл") };
+                a.show_bubble("Ой, я споткнулся", &sub, Face::Sad, 10);
+            }
         });
         SetTimer(hwnd, T_SENSORS, 1000, None);
         with_app(|a| {
@@ -3520,8 +3660,21 @@ mod tests {
             crate::telegram::Kb::Rows(r) => r.into_iter().flatten().map(|b| b.1).collect::<Vec<_>>(),
             _ => Vec::new(),
         };
-        assert_eq!(rows(claude_kb("Нужно разрешение", "Bash: ls", false)), ["c:1", "c:e"]);
-        assert_eq!(rows(claude_kb("Задал тебе вопрос", "Что?\n1. Да\n2. Нет", true)), ["c:1", "c:2", "r"]);
-        assert!(rows(claude_kb("", "", false)).is_empty());
+        assert_eq!(rows(claude_kb("Нужно разрешение", "Bash: ls", false, 7)), ["c:1:7", "c:e:7"]);
+        assert_eq!(rows(claude_kb("Задал тебе вопрос", "Что?\n1. Да\n2. Нет", true, 8)), ["c:1:8", "c:2:8", "r"]);
+        assert!(rows(claude_kb("", "", false, 0)).is_empty());
+        // старые кнопки
+        use crate::state::Live;
+        let need = |n| Some(Live { need: Some(n), working: false, prompts: 2 });
+        assert_eq!(stale_key("1:7", need(7)), None, "ждёт этого вопроса");
+        assert!(stale_key("1:7", need(8)).is_some(), "уже другой вопрос");
+        assert!(stale_key("e:7", Some(Live { need: None, working: true, prompts: 2 })).is_some(), "ответили на компьютере");
+        assert!(stale_key("1", need(7)).is_some(), "кнопка без номера");
+        assert!(stale_key("1:7", None).is_some(), "котик перезапускался");
+        let work = |p| Some(Live { need: None, working: true, prompts: p });
+        assert_eq!(stale_key("s:2", work(3)), None, "делает задачу из Telegram");
+        assert_eq!(stale_key("s:2", work(2)), None, "ещё не взял");
+        assert!(stale_key("s:2", work(4)).is_some(), "уже следующая задача");
+        assert!(stale_key("s:2", Some(Live { need: None, working: false, prompts: 3 })).is_some(), "закончил");
     }
 }

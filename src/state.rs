@@ -60,6 +60,22 @@ struct Session {
     who: &'static str,
     /// Claude Code в терминале (у него журнал, токены, окно).
     claude: bool,
+    /// Номер вопроса, которого Claude ждёт сейчас (кнопки в Telegram проверяют его).
+    need_no: u64,
+    /// Сколько задач ему отправили (UserPromptSubmit).
+    prompts: u64,
+}
+
+/// Сквозная нумерация вопросов Claude: старая кнопка не ответит на новый вопрос.
+static NEED_NO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Что сейчас с Claude в этом процессе — чтобы старые кнопки в Telegram не нажали лишнего.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Live {
+    /// Ждёт ответа: номер вопроса.
+    pub need: Option<u64>,
+    pub working: bool,
+    pub prompts: u64,
 }
 
 impl Session {
@@ -86,6 +102,8 @@ impl Session {
             pid: 0,
             who: "Claude",
             claude: true,
+            need_no: 0,
+            prompts: 0,
         }
     }
 
@@ -248,6 +266,11 @@ impl State {
         }
     }
 
+    pub fn live(&self, pid: u32) -> Option<Live> {
+        let s = self.sessions.values().filter(|s| pid != 0 && s.pid == pid).max_by_key(|s| s.last)?;
+        Some(Live { need: matches!(s.phase, Phase::Need(_)).then_some(s.need_no), working: s.phase == Phase::Working, prompts: s.prompts })
+    }
+
     pub fn pid_of(&self, project: &str) -> Option<u32> {
         self.sessions.values().filter(|s| s.claude && s.pid != 0 && s.project == project).max_by_key(|s| s.last).map(|s| s.pid)
     }
@@ -271,6 +294,8 @@ pub struct From {
     pub who: String,
     /// Папка проекта целиком (пусто — старый хук).
     pub dir: String,
+    /// Номер вопроса (у «ждёт тебя»).
+    pub need: u64,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -425,8 +450,9 @@ impl State {
         let mut need = |s: &mut Session, text: &str| {
             if s.phase != Phase::Need(text.to_string()) {
                 s.phase = Phase::Need(text.to_string());
+                s.need_no = NEED_NO.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let ask = if ev.ask.is_empty() { ev.m.clone() } else { ev.ask.clone() };
-                let from = From { transcript: s.transcript.clone(), pid: s.pid, ask, who: s.who.into(), dir: s.dir.clone() };
+                let from = From { transcript: s.transcript.clone(), pid: s.pid, ask, who: s.who.into(), dir: s.dir.clone(), need: s.need_no };
                 notice = Some(Notice::Need { project: s.project().to_string(), text: text.to_string(), from });
             }
         };
@@ -457,6 +483,7 @@ impl State {
             }
             "UserPromptSubmit" => {
                 start_turn(s, true);
+                s.prompts += 1;
                 s.phase = Phase::Working;
                 s.tool = None;
                 wake = true;
@@ -510,7 +537,7 @@ impl State {
                             project: s.project().to_string(),
                             secs: s.turn_secs,
                             failed: s.failed,
-                            from: From { transcript: s.transcript.clone(), pid: s.pid, ask: ev.lm.clone(), who: s.who.into(), dir: s.dir.clone() },
+                            from: From { transcript: s.transcript.clone(), pid: s.pid, ask: ev.lm.clone(), who: s.who.into(), dir: s.dir.clone(), need: 0 },
                         });
                     }
                 }

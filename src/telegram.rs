@@ -109,6 +109,8 @@ enum Where {
     Thread(i64),
     /// Ветка проекта (создаётся при первом сообщении): имя, папка.
     Project(String, String),
+    /// Другой чат (ещё не подтверждённый: «Это ты?»).
+    Chat(i64),
 }
 
 enum Cmd {
@@ -184,6 +186,11 @@ fn here() -> Where {
 /// Написать в чат.
 pub fn send(text: &str, kb: Kb) {
     push(Cmd::Send { text: text.into(), kb, ring: None, tag: None, to: here() });
+}
+
+/// Написать в чат, который ещё не подключён (ответ на /start до подтверждения).
+pub fn send_to(chat: i64, text: &str, kb: Kb) {
+    push(Cmd::Send { text: text.into(), kb, ring: None, tag: None, to: Where::Chat(chat) });
 }
 
 /// Написать с меткой: ответят на это сообщение — `tag_of` вернёт метку.
@@ -355,6 +362,24 @@ static TAGS: Mutex<std::collections::VecDeque<(i64, String)>> = Mutex::new(std::
 /// Метка сообщения котика, на которое ответили.
 pub fn tag_of(msg: i64) -> Option<String> {
     lock(&TAGS).iter().rev().find(|(m, _)| *m == msg).map(|(_, t)| t.clone())
+}
+
+/// Сообщения с кнопками для Claude: номер → метка («pid|проект»).
+static KEYED: Mutex<Vec<(i64, String)>> = Mutex::new(Vec::new());
+
+/// Claude процесса `pid` ответили (или он закончил) — кнопки под его сообщениями
+/// больше не нужны: убрать, чтобы в телефоне не нажали старое.
+pub fn strip_claude(pid: u32) {
+    let pre = format!("{pid}|");
+    let gone: Vec<i64> = {
+        let mut k = lock(&KEYED);
+        let gone = k.iter().filter(|(_, t)| t.starts_with(&pre)).map(|(m, _)| *m).collect();
+        k.retain(|(_, t)| !t.starts_with(&pre));
+        gone
+    };
+    for m in gone {
+        strip(m);
+    }
 }
 
 fn remember_tag(msg: i64, tag: String) {
@@ -751,17 +776,20 @@ fn sender(cmd: Cmd, rings: &mut HashMap<u64, (i64, String)>) {
         Cmd::Answer { query, text } => {
             report(api(&token, "answerCallbackQuery", &json!({"callback_query_id": query, "text": text}), 15_000));
         }
-        _ if chat == 0 => {}
+        // чат ещё не выбран: можно только ответить тому, кто ждёт «Это ты?»
+        _ if chat == 0 && !matches!(&cmd, Cmd::Send { to: Where::Chat(_), .. }) => {}
         Cmd::Send { text, kb, ring, tag, to } => {
             if let Some((m, _)) = ring.and_then(|r| rings.remove(&r)) {
                 let _ = api(&token, "deleteMessage", &json!({"chat_id": chat, "message_id": m}), 15_000);
             }
+            let chat = if let Where::Chat(c) = to { c } else { chat };
             let mut body = json!({"chat_id": chat, "text": text});
+            let keyed = matches!(kb, Kb::Rows(_));
             if let Some(k) = keyboard(&kb) {
                 body["reply_markup"] = k;
             }
             let thread = match &to {
-                Where::Main => None,
+                Where::Main | Where::Chat(_) => None,
                 Where::Thread(t) => Some(*t),
                 Where::Project(name, dir) => project_thread(&token, chat, name, dir),
             };
@@ -791,6 +819,13 @@ fn sender(cmd: Cmd, rings: &mut HashMap<u64, (i64, String)>) {
                 if let (Some(r), Some(m)) = (ring, v["message_id"].as_i64()) {
                     rings.insert(r, (m, text));
                 } else if let (Some(t), Some(m)) = (tag, v["message_id"].as_i64()) {
+                    if keyed {
+                        let mut k = lock(&KEYED);
+                        if k.len() >= 100 {
+                            k.remove(0);
+                        }
+                        k.push((m, t.clone()));
+                    }
                     remember_tag(m, t);
                 }
             }

@@ -80,13 +80,13 @@ pub fn render(pdf: &Path, dir: &Path, progress: &dyn Fn(u8)) -> Result<u32, Stri
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
     let full = std::path::absolute(pdf).map_err(|e| e.to_string())?;
-    let file = StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(full.to_string_lossy().as_ref())).and_then(|a| a.join()).map_err(|e| format!("не открыть файл: {}", e.message()))?;
+    let file = StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(full.to_string_lossy().as_ref())).and_then(|a| a.join()).map_err(|e| crate::drop::why(&e))?;
     let doc = PdfDocument::LoadFromFileAsync(&file).and_then(|a| a.join()).map_err(|_| "PDF не открылся: он под паролем или повреждён".to_string())?;
-    let n = doc.PageCount().map_err(|e| e.message())?;
+    let n = doc.PageCount().map_err(|e| crate::drop::why(&e))?;
     if n == 0 {
         return Err("В PDF нет страниц".into());
     }
-    std::fs::create_dir_all(dir).map_err(|e| format!("не создать папку: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| crate::drop::io_why(&e))?;
     let digits = n.to_string().len().max(2);
     for i in 0..n {
         let run = || -> windows::core::Result<Vec<u8>> {
@@ -105,8 +105,8 @@ pub fn render(pdf: &Path, dir: &Path, progress: &dyn Fn(u8)) -> Result<u32, Stri
             rd.ReadBytes(&mut b)?;
             Ok(b)
         };
-        let png = run().map_err(|e| format!("страница {}: {}", i + 1, e.message()))?;
-        std::fs::write(dir.join(format!("стр. {:0digits$}.png", i + 1)), png).map_err(|e| format!("не записать картинку: {e}"))?;
+        let png = run().map_err(|e| format!("страница {}: {}", i + 1, crate::drop::why(&e)))?;
+        std::fs::write(dir.join(format!("стр. {:0digits$}.png", i + 1)), png).map_err(|e| crate::drop::io_why(&e))?;
         progress(((i + 1) * 100 / n) as u8);
     }
     Ok(n)
@@ -239,7 +239,8 @@ fn kill(pid: u32) {
 
 /// Папка для страниц PDF рядом с ним: «отчёт — страницы».
 pub fn pages_dir(pdf: &Path) -> PathBuf {
-    let dir = pdf.parent().unwrap_or(Path::new("."));
+    let dir = crate::drop::out_dir(pdf);
+    let dir = dir.as_path();
     let stem = pdf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "PDF".into());
     crate::drop::free_name(dir, &format!("{stem} — страницы"), "")
 }

@@ -36,6 +36,13 @@ fn main() {
             }
         }
         Some("--demo") => claudecat::app::run(true),
+        // перезапуск после падения: дождаться, пока прежний котик закроется
+        Some("--after") => {
+            if let Some(pid) = std::env::args().nth(2).and_then(|p| p.parse().ok()) {
+                claudecat::crash::wait_for(pid);
+            }
+            claudecat::app::run(false)
+        }
         Some("home") => claudecat::app::run_with(false, true),
         Some("install") => report(claudecat::install::install()),
         Some("uninstall") => report(claudecat::install::uninstall()),

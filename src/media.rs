@@ -35,7 +35,7 @@ impl Mf {
     fn start() -> Result<Mf, String> {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| e.message())?;
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| crate::drop::why(&e))?;
         }
         Ok(Mf)
     }
@@ -49,7 +49,7 @@ impl Drop for Mf {
 }
 
 fn m(e: windows::core::Error) -> String {
-    e.message()
+    crate::drop::why(&e)
 }
 
 fn hi_lo(v: u64) -> (u32, u32) {
@@ -201,8 +201,8 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
         let (i, cur) = ain.ok_or("В файле нет звука")?;
         let rate = cur.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(m)?;
         let ch = cur.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(m)?;
-        let mut f = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| format!("не записать файл: {e}"))?);
-        f.write_all(&wav_head(rate, ch, 0)).map_err(|e| e.to_string())?;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| crate::drop::io_why(&e))?);
+        f.write_all(&wav_head(rate, ch, 0)).map_err(|e| crate::drop::io_why(&e))?;
         let mut n = 0u64;
         let mut last = 0u8;
         loop {
@@ -214,7 +214,7 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
                 b.Lock(&mut p, None, Some(&mut len)).map_err(m)?;
                 let w = f.write_all(std::slice::from_raw_parts(p, len as usize));
                 let _ = b.Unlock();
-                w.map_err(|e| e.to_string())?;
+                w.map_err(|e| crate::drop::io_why(&e))?;
                 n += len as u64;
             }
             let pc = ((ts as f64 / 1e7 / secs) * 100.0).clamp(0.0, 99.0) as u8;
@@ -229,10 +229,10 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
                 return Err("Звук длиннее, чем помещается в WAV (4 ГБ)".into());
             }
         }
-        let mut f = f.into_inner().map_err(|e| e.to_string())?;
+        let mut f = f.into_inner().map_err(|e| crate::drop::io_why(e.error()))?;
         use std::io::Seek;
-        f.seek(std::io::SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        f.write_all(&wav_head(rate, ch, n as u32)).map_err(|e| e.to_string())?;
+        f.seek(std::io::SeekFrom::Start(0)).map_err(|e| crate::drop::io_why(&e))?;
+        f.write_all(&wav_head(rate, ch, n as u32)).map_err(|e| crate::drop::io_why(&e))?;
         progress(100);
         return Ok(());
     }
@@ -247,7 +247,7 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
         _ => MFTranscodeContainerType_MPEG4,
     };
     attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &container).map_err(m)?;
-    let w = MFCreateSinkWriterFromURL(&HSTRING::from(out.to_string_lossy().as_ref()), None, &attrs).map_err(|e| format!("не записать файл: {}", e.message()))?;
+    let w = MFCreateSinkWriterFromURL(&HSTRING::from(out.to_string_lossy().as_ref()), None, &attrs).map_err(|e| crate::drop::why(&e))?;
 
     let mut map: Vec<(u32, u32)> = Vec::new(); // поток читателя → поток писателя
     if let (Some((i, cur, rot)), Out::Mp4 { vbr, .. }) = (&vin, to) {
@@ -264,8 +264,8 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
             // видео с телефона «на боку»: поворот пишем в файл, как было
             let _ = t.SetUINT32(&MF_MT_VIDEO_ROTATION, *rot);
         }
-        let k = w.AddStream(&t).map_err(|e| format!("кодировщик видео: {}", e.message()))?;
-        w.SetInputMediaType(k, cur, None).map_err(|e| format!("кодировщик видео: {}", e.message()))?;
+        let k = w.AddStream(&t).map_err(|e| format!("Видео не перекодировалось: {}", crate::drop::why(&e)))?;
+        w.SetInputMediaType(k, cur, None).map_err(|e| format!("Видео не перекодировалось: {}", crate::drop::why(&e)))?;
         map.push((*i, k));
     }
     if let Some((i, cur)) = &ain {
@@ -279,21 +279,21 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
         // тип выхода берём из тех, что предлагает сам кодировщик: свой он часто не принимает
         let t = audio_type(&sub, rate, ch, want);
         let k = match t {
-            Some(t) => w.AddStream(&t).and_then(|k| w.SetInputMediaType(k, cur, None).map(|_| k)).map_err(|e| e.message()),
-            None => Err(format!("нет кодировщика на {rate} Гц, {ch} кан.")),
+            Some(t) => w.AddStream(&t).and_then(|k| w.SetInputMediaType(k, cur, None).map(|_| k)).map_err(|e| crate::drop::why(&e)),
+            None => Err(format!("Windows не умеет сохранять такой звук ({rate} Гц, {ch} кан.)")),
         };
         match k {
             Ok(k) => map.push((*i, k)),
             Err(_) if video_out => {
                 r.SetStreamSelection(*i, false).map_err(m)?;
             }
-            Err(e) => return Err(format!("кодировщик звука: {e}")),
+            Err(e) => return Err(format!("Звук не перекодировался: {e}")),
         }
     }
     if map.is_empty() {
         return Err("Нечего записывать".into());
     }
-    w.BeginWriting().map_err(|e| format!("кодировщик: {}", e.message()))?;
+    w.BeginWriting().map_err(|e| format!("Не перекодировалось: {}", crate::drop::why(&e)))?;
     let mut ended = 0;
     let mut last = 0u8;
     let mut first: Option<i64> = None;
@@ -315,7 +315,7 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
             if let Ok(t) = s.GetSampleTime() {
                 let _ = s.SetSampleTime((t - t0).max(0));
             }
-            w.WriteSample(k, &s).map_err(|e| format!("кодировщик: {}", e.message()))?;
+            w.WriteSample(k, &s).map_err(|e| format!("Не перекодировалось: {}", crate::drop::why(&e)))?;
         }
         let pc = ((ts as f64 / 1e7 / secs) * 100.0).clamp(0.0, 99.0) as u8;
         if pc > last {
@@ -326,7 +326,7 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
             ended += 1;
         }
     }
-    w.Finalize().map_err(|e| format!("не дописал файл: {}", e.message()))?;
+    w.Finalize().map_err(|e| format!("Не дописал файл: {}", crate::drop::why(&e)))?;
     progress(100);
     Ok(())
 }

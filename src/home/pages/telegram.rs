@@ -42,7 +42,7 @@ impl Home {
             for s in [
                 "1. В Telegram открой @BotFather, отправь /newbot, придумай имя и адрес бота (на «bot»). Бесплатно, 1 минута.",
                 "2. Он пришлёт токен — длинную строку вида 123456789:AAE… Скопируй её (можно всё сообщение) и нажми «Вставить токен».",
-                "3. Напиши своему новому боту /start — котик запомнит, куда писать.",
+                "3. Напиши своему новому боту /start и нажми «Да, это я» у котика.",
             ] {
                 paras.push((s.into(), small, txt));
             }
@@ -56,7 +56,7 @@ impl Home {
             buttons.push(("Вставить токен", p(170), true, Hit::TgPaste));
             buttons.push(off);
         } else if chat == 0 {
-            paras.push((format!("Бот {bot} готов. Напиши ему /start — котик запомнит, куда писать."), body, accent));
+            paras.push((format!("Бот {bot} готов. Напиши ему /start и нажми «Да, это я» у котика."), body, accent));
             buttons.push((&open_bot, p(220), true, Hit::TgOpenBot));
             buttons.push(off);
         } else {

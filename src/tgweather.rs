@@ -265,6 +265,12 @@ pub struct Watch {
 /// До скольки ещё шлём пропущенную утреннюю сводку (компьютер включили позже).
 const MORNING_UNTIL: i64 = 12 * 3600;
 
+/// Пора ли сводке: с заданного времени до полудня (компьютер включили позже —
+/// пришлём, пока утро). Время после полудня — окно три часа.
+fn in_window(sec: i64, at: i64) -> bool {
+    sec >= at && sec < if at < MORNING_UNTIL { MORNING_UNTIL } else { (at + 3 * 3600).min(86400) }
+}
+
 pub struct Prefs<'a> {
     pub city: Option<&'a City>,
     pub morning: bool,
@@ -288,7 +294,7 @@ impl Watch {
         let (day, sec) = (now.div_euclid(86400), now.rem_euclid(86400));
         let at = p.at as i64 * 60;
         let t = Instant::now();
-        if p.morning && p.sent_day != day && sec >= at && sec < at.max(MORNING_UNTIL) && self.next_morning.is_none_or(|n| t >= n) {
+        if p.morning && p.sent_day != day && in_window(sec, at) && self.next_morning.is_none_or(|n| t >= n) {
             self.next_morning = Some(t + Duration::from_secs(5 * 60));
             let c = city.clone();
             BUSY.store(true, Ordering::Relaxed);
@@ -443,5 +449,9 @@ mod tests {
         assert_eq!(parse_at("погода в 25"), None);
         assert_eq!(parse_at("через 20 мин чай"), None);
         assert_eq!(fmt_at(450), "7:30");
+        // утро — до полудня; день и вечер — три часа
+        assert!(in_window(9 * 3600, 8 * 3600) && !in_window(12 * 3600, 8 * 3600));
+        assert!(in_window(13 * 3600 + 60, 13 * 3600) && !in_window(16 * 3600, 13 * 3600) && !in_window(12 * 3600, 13 * 3600));
+        assert!(in_window(23 * 3600 + 59 * 60, 23 * 3600 + 30 * 60));
     }
 }
