@@ -25,7 +25,14 @@ impl Home {
             ("Всё свежее".to_string(), "Новых версий нет. Мур!".to_string())
         } else {
             let n = list.len() as u64;
-            (format!("Можно обновить: {n}"), if working { "Котик обновляет — можно заниматься своими делами.".into() } else { "Открытые программы лучше закрыть перед обновлением.".to_string() })
+            let sub = if v.stopping {
+                format!("Доставлю «{}» и остановлюсь: обрывать установку опасно.", updates::busy_name(&v).unwrap_or_default())
+            } else if working {
+                "Котик обновляет — занимайся своими делами.".into()
+            } else {
+                "Открытые программы лучше закрыть перед обновлением.".to_string()
+            };
+            (format!("Можно обновить: {n}"), sub)
         };
         let lw = cw - 2 * pad - p(345);
         text_w(c, &status, self.fonts.mid, x0 + pad, y + p(18), lw, self.pal.text);
@@ -40,8 +47,13 @@ impl Home {
             self.button(c, bx, y + p(26), p(170), p(38), "Открыть Store", true, Hit::UpdStore);
         } else if !list.is_empty() {
             bx -= p(170) + p(8);
-            let label = if working { "Обновляю…" } else { "Обновить всё" };
-            self.button(c, bx, y + p(26), p(170), p(38), label, !working, Hit::UpdAll);
+            if v.stopping {
+                text_r(c, "Останавливаю…", self.fonts.bold, bx + p(170), y + p(36), self.pal.accent);
+            } else if working {
+                self.button(c, bx, y + p(26), p(170), p(38), "Остановить", false, Hit::UpdStop);
+            } else {
+                self.button(c, bx, y + p(26), p(170), p(38), "Обновить всё", true, Hit::UpdAll);
+            }
         }
         y += h + gap;
 

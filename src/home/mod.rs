@@ -241,6 +241,8 @@ enum Hit {
     TipRemove(u16),
     UpdCheck,
     UpdAll,
+    /// «Остановить» очередь обновлений.
+    UpdStop,
     UpdOne(u16),
     UpdStore,
     HealthScan,
@@ -2221,6 +2223,10 @@ fn click(hit: Hit) {
             with_home(|h| h.invalidate());
         }
         Hit::UpdCheck => crate::updates::refresh(),
+        Hit::UpdStop => {
+            crate::updates::stop();
+            with_home(|h| h.invalidate());
+        }
         Hit::UpdAll => {
             let ids: Vec<String> = crate::updates::view().list.unwrap_or_default().into_iter().map(|p| p.id).collect();
             crate::updates::upgrade(&ids);

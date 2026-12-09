@@ -104,7 +104,7 @@ pub(in crate::home) fn steps(page: Page) -> Vec<Step> {
         Page::Updates => vec![
             h(|x| matches!(x, Hit::UpdCheck), "Проверить", "Найти программы, для которых вышла новая версия."),
             h(|x| matches!(x, Hit::UpdOne(_)), "Обновить", "Обновить одну программу."),
-            h(|x| matches!(x, Hit::UpdAll), "Обновить всё", "Всё разом. Можно работать, пока обновляется."),
+            h(|x| matches!(x, Hit::UpdAll | Hit::UpdStop), "Обновить всё", "Всё разом. Можно работать, пока обновляется. Передумал — «Остановить»: то, что уже ставится, котик доставит, остальное отменит."),
             h(|x| matches!(x, Hit::UpdStore), "Microsoft Store", "Обновления приложений из Store — там же, в Store."),
         ],
         Page::Tg => vec![

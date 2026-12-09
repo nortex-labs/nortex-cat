@@ -40,9 +40,29 @@ pub struct View {
     pub queue: Vec<String>,
     pub done: Vec<Done>,
     pub checked: Option<Instant>,
+    /// Нажали «Остановить»: очередь снята, ждём, пока доставится текущая программа.
+    pub stopping: bool,
 }
 
-static STATE: Mutex<View> = Mutex::new(View { scanning: false, list: None, err: None, busy: None, queue: Vec::new(), done: Vec::new(), checked: None });
+static STATE: Mutex<View> = Mutex::new(View { scanning: false, list: None, err: None, busy: None, queue: Vec::new(), done: Vec::new(), checked: None, stopping: false });
+
+/// «Остановить»: всё, что ждёт, снимается сразу. Текущую установку не обрываем —
+/// прерванная на середине программа может не запуститься; остановимся, когда она доставится.
+pub fn stop() {
+    let mut s = lock();
+    let left = s.queue.len();
+    s.queue.clear();
+    if s.busy.is_some() {
+        s.stopping = true;
+    }
+    crate::mood::note(&format!("обновления: остановить (снято из очереди: {left})"));
+}
+
+/// Имя того, что обновляется сейчас.
+pub fn busy_name(v: &View) -> Option<String> {
+    let id = v.busy.as_ref()?;
+    Some(v.list.as_ref().and_then(|l| l.iter().find(|p| &p.id == id)).map_or(id.clone(), |p| p.name.clone()))
+}
 
 fn lock() -> std::sync::MutexGuard<'static, View> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -88,6 +108,8 @@ pub fn refresh() {
 pub fn upgrade(ids: &[String]) {
     let start = {
         let mut s = lock();
+        // снова попросили обновить — значит, уже не останавливаемся
+        s.stopping = false;
         for id in ids {
             if s.busy.as_deref() != Some(id.as_str()) && !s.queue.contains(id) {
                 s.queue.push(id.clone());
@@ -104,7 +126,12 @@ fn worker() {
     loop {
         let (id, name) = {
             let mut s = lock();
-            if s.queue.is_empty() {
+            if s.queue.is_empty() || s.stopping {
+                if s.stopping {
+                    crate::mood::note("обновления: остановлено");
+                }
+                s.queue.clear();
+                s.stopping = false;
                 s.busy = None;
                 break;
             }
@@ -192,6 +219,10 @@ fn decode(b: &[u8]) -> String {
 }
 
 fn scan() -> Result<Vec<Pkg>, String> {
+    if fake() {
+        let p = |n: &str, id: &str| Pkg { name: n.into(), id: id.into(), version: "1.0".into(), available: "2.0".into() };
+        return Ok(vec![p("Тест-один", "test.one"), p("Тест-два", "test.two"), p("Тест-три", "test.three")]);
+    }
     let (_, out) = run(&["upgrade", "--accept-source-agreements", "--disable-interactivity"], Duration::from_secs(180))?;
     let list = parse(&out);
     if list.is_empty() && !out.contains("---") && out.trim().len() > 200 {
@@ -200,7 +231,18 @@ fn scan() -> Result<Vec<Pkg>, String> {
     Ok(list)
 }
 
+/// Проверка без настоящих обновлений: `CLAUDECAT_UPD_FAKE=1` — три придуманные программы,
+/// «обновление» каждой — 6 секунд ожидания.
+fn fake() -> bool {
+    std::env::var_os("CLAUDECAT_UPD_FAKE").is_some()
+}
+
 fn run_upgrade(id: &str) -> Result<(), String> {
+    if fake() {
+        std::thread::sleep(Duration::from_secs(6));
+        crate::mood::note(&format!("обновления: (проверка) {id}"));
+        return Ok(());
+    }
     let args = ["upgrade", "--id", id, "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"];
     let (code, out) = run(&args, Duration::from_secs(20 * 60))?;
     if code == 0 {
@@ -295,6 +337,25 @@ pub fn parse(out: &str) -> Vec<Pkg> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stop_clears_queue_and_waits_for_current() {
+        {
+            let mut v = lock();
+            v.busy = Some("a".into());
+            v.queue = vec!["b".into(), "c".into()];
+        }
+        stop();
+        let v = view();
+        assert!(v.queue.is_empty() && v.stopping && v.busy.as_deref() == Some("a"));
+        // снова «Обновить» — уже не останавливаемся
+        upgrade(&["d".to_string()]);
+        let v = view();
+        assert!(!v.stopping && v.queue == vec!["d".to_string()]);
+        let mut v = lock();
+        v.busy = None;
+        v.queue.clear();
+    }
+
     use super::*;
 
     #[test]
