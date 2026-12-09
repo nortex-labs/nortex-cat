@@ -89,20 +89,27 @@ impl Home {
             let kind = if g.nvidia || g.vram_total >= 1 << 30 { "дискретная" } else { "встроенная" };
             text(c, kind, f.small, x0 + pad, ry + p(22), pal.sub);
             let sx = x0 + pad + p(170);
-            if let Some(hh) = self.hist.gpu.get(&g.luid) {
-                spark(c, sx, ry + p(4), p(140), p(34), hh, 100.0, pal.accent, true);
-            }
-            let col = level_color(pal, g.load, 80.0, 95.0, pal.text);
-            text(c, &format!("{:.0}%", g.load), f.mid, sx + p(156), ry + p(6), col);
-            let vx = sx + p(230);
-            text(c, "видеопамять", f.small, vx, ry + p(2), pal.sub);
+            let right = x0 + cw - pad;
             let vram = if g.vram_total > 0 {
                 format!("{} из {}", fmt_bytes(g.vram_used), fmt_bytes(g.vram_total))
             } else {
                 fmt_bytes(g.vram_used)
             };
-            text(c, &vram, f.body, vx, ry + p(20), pal.text);
-            let right = x0 + cw - pad;
+            // справа у NVIDIA — температура или «спит»: не наезжать на неё
+            let reserve = if g.nvidia { p(130) } else { 0 };
+            let vw = mask_of(&vram, f.body, 4000).w.max(mask_of("видеопамять", f.small, 4000).w);
+            // узкое окно — без графика, цифры ближе
+            let wide = sx + p(230) + vw + reserve + p(12) <= right;
+            let (lx, vx) = if wide { (sx + p(156), sx + p(230)) } else { (sx, sx + p(74)) };
+            if wide {
+                if let Some(hh) = self.hist.gpu.get(&g.luid) {
+                    spark(c, sx, ry + p(4), p(140), p(34), hh, 100.0, pal.accent, true);
+                }
+            }
+            let col = level_color(pal, g.load, 80.0, 95.0, pal.text);
+            text(c, &format!("{:.0}%", g.load), f.mid, lx, ry + p(6), col);
+            text(c, "видеопамять", f.small, vx, ry + p(2), pal.sub);
+            text_w(c, &vram, f.body, vx, ry + p(20), (right - reserve - vx).max(p(60)), pal.text);
             if g.nvidia {
                 match g.temp {
                     Some(t) => {

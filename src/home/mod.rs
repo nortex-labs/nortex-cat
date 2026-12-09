@@ -580,6 +580,8 @@ struct Home {
     hover: Option<Hit>,
     tracking: bool,
     scroll: i32,
+    /// Прокрутка списка разделов слева (когда игрушек больше, чем влезает).
+    side_scroll: i32,
     content_h: i32,
     /// Звук: живые объекты Windows (только пока открыта страница) и что показать.
     ears: Option<Ears>,
@@ -914,53 +916,83 @@ impl Home {
         let tx = p(18) + self.cat.as_ref().map_or(0, |i| i.w) + p(6);
         let (_, th) = text(c, "Кошкин дом", self.fonts.bold, tx, ty, self.pal.text);
         text(c, "котик следит за ПК", self.fonts.small, tx, ty + th, self.pal.sub);
-        let mut y = p(104);
-        for i in pages::section_order(&self.look.2) {
-            let (page, label, icon, toy) = SECTIONS[i];
-            if toy.is_some_and(|t| !crate::toys::on_any_thread(t)) {
-                continue;
+        // Магазин и Настройки всегда внизу, видны при любом числе игрушек;
+        // остальные разделы листаются колесом, если не влезают
+        let (x, iw, ih) = (p(12), sw - p(24), p(38));
+        let step = ih + p(2);
+        let order = pages::section_order(&self.look.2);
+        let visible = |i: &usize| SECTIONS[*i].3.is_none_or(crate::toys::on_any_thread);
+        let fixed: Vec<usize> = order.iter().copied().filter(|&i| matches!(SECTIONS[i].0, Some(Page::Shop | Page::Prefs))).filter(visible).collect();
+        let list: Vec<usize> = order.iter().copied().filter(|i| !fixed.contains(i)).filter(visible).collect();
+        let bottom = h - p(12) - fixed.len() as i32 * step;
+        let top = p(104);
+        let room = (bottom - p(10) - top).max(0);
+        let need = list.len() as i32 * step;
+        let max_scroll = (need - room).max(0);
+        self.side_scroll = self.side_scroll.clamp(0, max_scroll);
+        let mut y = top - self.side_scroll;
+        for i in list {
+            // показываем только то, что целиком влезает в окно списка
+            if y >= top && y + ih <= top + room {
+                self.side_item(c, i, x, y, iw, ih);
             }
-            let (x, iw, ih) = (p(12), sw - p(24), p(38));
-            if page == Some(Page::Shop) {
-                // магазин — отдельно, под чертой
-                c.fill_rect(x + p(8), y + p(4), iw - p(16), 1, self.pal.border);
-                y += p(10);
-            }
-            match page {
-                Some(pg) => {
-                    let active = self.page == pg;
-                    let hot = self.hit(x, y, iw, ih, Hit::Nav(pg));
-                    if active {
-                        c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.accent_soft);
-                    } else if hot {
-                        c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.hover);
-                    }
-                    if icon == "shop" {
-                        shop_icon(c, x + p(17), y + ih / 2, dpi, self.pal.accent);
-                    } else if icon == "gear" {
-                        gear_icon(c, x + p(17), y + ih / 2, dpi, self.pal.sub, self.pal.side);
-                    } else {
-                        self.toy_icon(c, icon, x + p(17), y + ih / 2);
-                    }
-                    let f = if active { self.fonts.bold } else { self.fonts.body };
-                    let col = if active { self.pal.accent } else { self.pal.text };
-                    let m = mask_of(label, f, 4000);
-                    c.mask(&m, x + p(36), y + (ih - m.h) / 2, col);
+            y += step;
+        }
+        // есть что листать — стрелки-подсказки
+        if self.side_scroll > 0 {
+            let m = mask_of("▲", self.fonts.small, 4000);
+            c.mask(&m, sw / 2 - m.w / 2, top - m.h - p(2), self.pal.sub);
+        }
+        if self.side_scroll < max_scroll {
+            let m = mask_of("▼ ещё", self.fonts.small, 4000);
+            c.mask(&m, sw / 2 - m.w / 2, top + room - p(2), self.pal.sub);
+        }
+        // черта и закреплённые внизу
+        c.fill_rect(x + p(8), bottom - p(6), iw - p(16), 1, self.pal.border);
+        let mut y = bottom;
+        for i in fixed {
+            self.side_item(c, i, x, y, iw, ih);
+            y += step;
+        }
+    }
+
+    fn side_item(&mut self, c: &mut Canvas, i: usize, x: i32, y: i32, iw: i32, ih: i32) {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let (page, label, icon, _) = SECTIONS[i];
+        match page {
+            Some(pg) => {
+                let active = self.page == pg;
+                let hot = self.hit(x, y, iw, ih, Hit::Nav(pg));
+                if active {
+                    c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.accent_soft);
+                } else if hot {
+                    c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.hover);
                 }
-                None => {
-                    if let Some(img) = self.icons.get(icon) {
-                        let (ix, iy) = (x + p(17) - img.w / 2, y + (ih - img.h) / 2);
-                        c.image(img, ix, iy);
-                        // ещё не готово — значок бледнее
-                        c.fill_rect(ix, iy, img.w, img.h, (self.pal.side & 0x00FF_FFFF) | 0x9900_0000);
-                    }
-                    let m = mask_of(label, self.fonts.body, 4000);
-                    c.mask(&m, x + p(36), y + (ih - m.h) / 2, self.pal.sub);
-                    let s = mask_of("скоро", self.fonts.small, 4000);
-                    c.mask(&s, x + iw - p(10) - s.w, y + (ih - s.h) / 2, (self.pal.sub & 0x00FF_FFFF) | 0x8C00_0000);
+                if icon == "shop" {
+                    shop_icon(c, x + p(17), y + ih / 2, dpi, self.pal.accent);
+                } else if icon == "gear" {
+                    gear_icon(c, x + p(17), y + ih / 2, dpi, self.pal.sub, self.pal.side);
+                } else {
+                    self.toy_icon(c, icon, x + p(17), y + ih / 2);
                 }
+                let f = if active { self.fonts.bold } else { self.fonts.body };
+                let col = if active { self.pal.accent } else { self.pal.text };
+                let m = mask_of(label, f, 4000);
+                c.mask(&m, x + p(36), y + (ih - m.h) / 2, col);
             }
-            y += ih + p(2);
+            None => {
+                if let Some(img) = self.icons.get(icon) {
+                    let (ix, iy) = (x + p(17) - img.w / 2, y + (ih - img.h) / 2);
+                    c.image(img, ix, iy);
+                    // ещё не готово — значок бледнее
+                    c.fill_rect(ix, iy, img.w, img.h, (self.pal.side & 0x00FF_FFFF) | 0x9900_0000);
+                }
+                let m = mask_of(label, self.fonts.body, 4000);
+                c.mask(&m, x + p(36), y + (ih - m.h) / 2, self.pal.sub);
+                let s = mask_of("скоро", self.fonts.small, 4000);
+                c.mask(&s, x + iw - p(10) - s.w, y + (ih - s.h) / 2, (self.pal.sub & 0x00FF_FFFF) | 0x8C00_0000);
+            }
         }
     }
 
@@ -1368,6 +1400,7 @@ pub fn open(page: Option<Page>) {
             hover: None,
             tracking: false,
             scroll: 0,
+            side_scroll: 0,
             content_h: 0,
             ears: None,
             ev: audio::View::default(),
@@ -1547,6 +1580,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             h.ev = e.view.clone();
                         }
                     }
+                } else if pt.x < h.p(SIDE) {
+                    // над боковой панелью листаем разделы
+                    h.side_scroll -= delta * h.p(40) / 120;
                 } else {
                     h.scroll -= delta * h.p(56) / 120;
                 }
@@ -2352,6 +2388,7 @@ pub fn render_page(
         hover: None,
         tracking: false,
         scroll: 0,
+        side_scroll: 0,
         content_h: 0,
         ears: None,
         ev: ears.clone(),
