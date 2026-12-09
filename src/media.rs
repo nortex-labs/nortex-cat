@@ -222,6 +222,7 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
                 last = pc;
                 progress(pc);
             }
+            crate::drop::check()?;
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 break;
             }
@@ -322,6 +323,7 @@ unsafe fn run(src: &Path, out: &Path, to: Out, progress: &dyn Fn(u8)) -> Result<
             last = pc;
             progress(pc);
         }
+        crate::drop::check()?;
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             ended += 1;
         }

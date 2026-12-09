@@ -43,6 +43,40 @@ pub fn request(url: &str, body: Option<(&str, &[u8])>, wait_ms: i32) -> Result<(
 
 /// То же, но со своим временем на отправку: большой файл уходит долго.
 pub fn request_t(url: &str, body: Option<(&str, &[u8])>, send_ms: i32, wait_ms: i32) -> Result<(u32, Vec<u8>), String> {
+    let mut out = Vec::new();
+    let status = fetch(url, body, send_ms, wait_ms, &mut |b| {
+        out.extend_from_slice(b);
+        if out.len() > 4 << 20 {
+            return Err("слишком длинный ответ".into());
+        }
+        Ok(())
+    })?;
+    Ok((status, out))
+}
+
+/// Скачать в файл (GET, переходы по ссылкам WinHTTP делает сам). `progress` — скачано байт.
+pub fn download(url: &str, dest: &std::path::Path, progress: &dyn Fn(u64)) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(dest).map_err(|e| format!("не записать файл: {e}"))?);
+    let mut got = 0u64;
+    let r = fetch(url, None, 15_000, 60_000, &mut |b| {
+        got += b.len() as u64;
+        progress(got);
+        f.write_all(b).map_err(|e| format!("не записать файл: {e}"))
+    });
+    let r = r.and_then(|status| {
+        f.flush().map_err(|e| format!("не записать файл: {e}"))?;
+        if status == 200 { Ok(()) } else { Err(format!("сервер ответил {status}")) }
+    });
+    if r.is_err() {
+        drop(f);
+        let _ = std::fs::remove_file(dest);
+    }
+    r
+}
+
+/// Запрос; тело ответа уходит в `sink` кусками.
+fn fetch(url: &str, body: Option<(&str, &[u8])>, send_ms: i32, wait_ms: i32, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<u32, String> {
     let (secure, host, port, path) = split_url(url).ok_or("неверная ссылка")?;
     let err = || unsafe { windows_sys::Win32::Foundation::GetLastError() };
     unsafe {
@@ -83,8 +117,7 @@ pub fn request_t(url: &str, body: Option<(&str, &[u8])>, send_ms: i32, wait_ms: 
             &mut len,
             null_mut(),
         );
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 16 << 10];
+        let mut buf = vec![0u8; 64 << 10];
         loop {
             let mut n = 0u32;
             if WinHttpReadData(req.0, buf.as_mut_ptr() as _, buf.len() as u32, &mut n) == 0 {
@@ -93,12 +126,9 @@ pub fn request_t(url: &str, body: Option<(&str, &[u8])>, send_ms: i32, wait_ms: 
             if n == 0 {
                 break;
             }
-            out.extend_from_slice(&buf[..n as usize]);
-            if out.len() > 4 << 20 {
-                return Err("слишком длинный ответ".into());
-            }
+            sink(&buf[..n as usize])?;
         }
-        Ok((status, out))
+        Ok(status)
     }
 }
 

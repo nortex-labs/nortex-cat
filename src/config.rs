@@ -86,6 +86,13 @@ pub struct Config {
     pub tg_wx_rain: bool,
     /// Claude в Telegram: у каждого проекта своя ветка.
     pub tg_topics: bool,
+    /// Два главных выключателя Telegram: «Напоминания» (будильник, погода, важное,
+    /// итог Лотка) и «Пульт и Claude» (пульт, сообщения Claude, ответы в терминал).
+    pub tg_easy: bool,
+    pub tg_power: bool,
+    /// Самообновление: проверять ли новую версию; о какой версии уже сказали.
+    pub upd_auto: bool,
+    pub upd_seen: String,
     /// Мяу-свитчер: включён ли, программы-исключения (имя exe), сочетание для выделенного.
     pub sw_on: bool,
     pub sw_skip: Vec<String>,
@@ -254,6 +261,38 @@ pub fn data_dir() -> PathBuf {
 }
 
 impl Config {
+    // Что писать в Telegram на самом деле: отдельный переключатель и главный выключатель его группы.
+    pub fn tg_on(&self) -> bool {
+        self.tg_easy && self.tg_on
+    }
+    pub fn tg_wx_morning(&self) -> bool {
+        self.tg_easy && self.tg_wx_morning
+    }
+    pub fn tg_wx_rain(&self) -> bool {
+        self.tg_easy && self.tg_wx_rain
+    }
+    pub fn tg_pc(&self) -> bool {
+        self.tg_easy && self.tg_pc
+    }
+    pub fn litter_tg(&self) -> bool {
+        self.tg_easy && self.litter_tg
+    }
+    pub fn tg_done(&self) -> bool {
+        self.tg_power && self.tg_done
+    }
+    pub fn tg_need(&self) -> bool {
+        self.tg_power && self.tg_need
+    }
+    pub fn tg_reply(&self) -> bool {
+        self.tg_power && self.tg_reply
+    }
+    pub fn tg_remote(&self) -> bool {
+        self.tg_power && self.tg_remote
+    }
+    pub fn tg_topics(&self) -> bool {
+        self.tg_power && self.tg_topics
+    }
+
     pub fn load() -> Config {
         let v: Value = std::fs::read(data_dir().join("config.json"))
             .ok()
@@ -358,6 +397,11 @@ impl Config {
             tg_wx_day: v["tg_wx_day"].as_i64().unwrap_or(0),
             tg_wx_rain: v["tg_wx_rain"].as_bool().unwrap_or(true),
             tg_topics: v["tg_topics"].as_bool().unwrap_or(true),
+            tg_easy: v["tg_easy"].as_bool().unwrap_or(true),
+            // кто подключил бота до появления выключателя — у того всё остаётся как было
+            tg_power: v["tg_power"].as_bool().unwrap_or(!v["tg_token"].as_str().unwrap_or("").is_empty()),
+            upd_auto: v["upd_auto"].as_bool().unwrap_or(true),
+            upd_seen: v["upd_seen"].as_str().unwrap_or("").to_string(),
             sw_on: v["sw_on"].as_bool().unwrap_or(true),
             sw_skip: v["sw_skip"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             sw_hotkey: v["sw_hotkey"]
@@ -437,6 +481,10 @@ impl Config {
             "tg_wx_day": self.tg_wx_day,
             "tg_wx_rain": self.tg_wx_rain,
             "tg_topics": self.tg_topics,
+            "tg_easy": self.tg_easy,
+            "tg_power": self.tg_power,
+            "upd_auto": self.upd_auto,
+            "upd_seen": self.upd_seen,
             "sw_on": self.sw_on,
             "sw_skip": self.sw_skip,
             "sw_hotkey": self.sw_hotkey,

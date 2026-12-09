@@ -182,6 +182,11 @@ impl Face {
     }
 }
 
+/// Ширина кнопки в облачке (без отступа справа).
+pub fn bubble_button_w(label: &str, fonts: &Fonts) -> i32 {
+    fonts.width(label, true) + px(28, fonts.dpi)
+}
+
 /// Всплывающее уведомление над панелью задач.
 #[allow(clippy::too_many_arguments)]
 pub fn bubble(
@@ -194,6 +199,7 @@ pub fn bubble(
     fonts: &Fonts,
     cache: &mut TextCache,
     sprites: &Sprites,
+    button: Option<&str>,
 ) -> Canvas {
     let th = theme(light);
     let dpi = fonts.dpi;
@@ -202,6 +208,21 @@ pub fn bubble(
     c.round_rect(0, 0, w, h, r, th.bubble_border);
     c.round_rect(1, 1, w - 2, h - 2, r - 1.0, th.bubble_bg);
     c.round_rect(px(6, dpi), px(8, dpi), px(3, dpi), h - px(16, dpi), 1.5, th.fill);
+    // кнопка справа («Отмена»): рамка цвета акцента, нажимается вся правая часть
+    let w = if let Some(label) = button {
+        let bw = bubble_button_w(label, fonts);
+        let bh = px(28, dpi);
+        let bx = w - bw - px(10, dpi);
+        let by = (h - bh) / 2;
+        c.round_rect(bx, by, bw, bh, bh as f32 / 2.0, th.fill);
+        c.round_rect(bx + 1, by + 1, bw - 2, bh - 2, bh as f32 / 2.0 - 1.0, th.bubble_bg);
+        let m = cache.get(fonts, label, true, bw);
+        let (mw, mh) = (m.w, m.h);
+        c.mask(cache.get(fonts, label, true, bw), bx + (bw - mw) / 2, by + (bh - mh) / 2, th.accent);
+        bx
+    } else {
+        w
+    };
 
     let fx = px(14, dpi);
     let mut tx = fx + px(10, dpi);

@@ -154,6 +154,8 @@ enum Hit {
     Accent(u8),
     SecMove(u8, bool),
     CatPref(u8),
+    /// Версия котика: 0 — проверить, 1 — обновить, 2 — проверять самому, 3 — страница выпусков.
+    Upgrade(u8),
     Toy(u8),
     ToyOff(u8),
     AgentOn(u8),
@@ -648,7 +650,7 @@ struct Home {
     voice_note: (String, bool),
     /// Telegram: (токен есть, чат, имя, писать ли, только когда нет), что с ботом,
     /// что сказать под кнопками (текст, предупреждение ли), «Точно?» у «Отключить».
-    tg: (bool, i64, String, [bool; 10]),
+    tg: (bool, i64, String, [bool; 12]),
     /// Погода в Telegram: во сколько утром, выбран ли город.
     tg_wx: (u32, bool),
     tg_status: crate::telegram::Status,
@@ -740,6 +742,15 @@ fn demo_alarms() -> Vec<alarm::Item> {
 pub fn browser_changed() {
     with_home(|h| {
         if h.page == Page::Ai {
+            h.invalidate();
+        }
+    });
+}
+
+/// Самообновление продвинулось.
+pub fn upgrade_changed() {
+    with_home(|h| {
+        if h.page == Page::Cat {
             h.invalidate();
         }
     });
@@ -1402,7 +1413,7 @@ pub fn open(page: Option<Page>) {
             voice_combo: crate::keys::Combo { mods: 3, vk: 0x20 },
             key_capture: false,
             voice_note: (String::new(), false),
-            tg: (false, 0, String::new(), [true, true, true, true, true, false, true, true, true, true]),
+            tg: (false, 0, String::new(), [true, true, true, true, true, false, true, true, true, true, true, true]),
             tg_wx: (8 * 60, false),
             tg_status: Default::default(),
             tg_note: (String::new(), false),
@@ -1744,6 +1755,10 @@ fn click(hit: Hit) {
         }
         Hit::CatPref(i) => {
             crate::app::cat_pref(i);
+            with_home(|h| h.invalidate());
+        }
+        Hit::Upgrade(i) => {
+            crate::app::upgrade_cmd(i);
             with_home(|h| h.invalidate());
         }
         Hit::Toy(i) | Hit::ToyOff(i) => {
@@ -2382,7 +2397,7 @@ pub fn render_page(
         voice_combo: crate::keys::Combo { mods: 3, vk: 0x20 },
         key_capture: false,
         voice_note: ("Готово, но: Ctrl+C — это «копировать» почти во всех программах".into(), true),
-        tg: (true, 1, "Аня".into(), [true, true, true, true, true, false, true, true, true, true]),
+        tg: (true, 1, "Аня".into(), [true, true, true, true, true, false, true, true, true, true, true, true]),
         tg_wx: (8 * 60, true),
         tg_status: crate::telegram::Status { bot: "my_cat_bot".into(), ..Default::default() },
         tg_note: (String::new(), false),

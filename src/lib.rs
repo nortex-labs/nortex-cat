@@ -54,6 +54,7 @@ pub mod tgweather;
 pub mod tips;
 pub mod toys;
 pub mod updates;
+pub mod upgrade;
 pub mod watch;
 pub mod weather;
 pub mod week;

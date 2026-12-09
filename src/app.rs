@@ -68,6 +68,8 @@ const WM_APP_SLOW: u32 = WM_APP + 11;
 const WM_APP_DROP: u32 = WM_APP + 12;
 /// Боту написали /start — спросить «Это ты?».
 const WM_APP_TGASK: u32 = WM_APP + 13;
+/// Самообновление: проверка или установка продвинулась (wparam 1 — есть новая версия).
+const WM_APP_UPGRADE: u32 = WM_APP + 15;
 /// Папку для «Перетащи» измерили — показать меню.
 const WM_APP_DROPREADY: u32 = WM_APP + 14;
 const T_VOICE: usize = 5;
@@ -106,6 +108,7 @@ const IDM_CAT_VOICE: usize = 12;
 const IDM_SHOP: usize = 13;
 const IDM_SLOW: usize = 14;
 const IDM_POWER_CANCEL: usize = 15;
+const IDM_DROP_CANCEL: usize = 16;
 // меню терминалов (двойной клик)
 const IDM_TERM_HOME: usize = 20;
 const IDM_TERM_ADD: usize = 21;
@@ -336,12 +339,27 @@ struct Drag {
     petted: bool,
 }
 
+/// Что делает кнопка в облачке.
+#[derive(Clone, Debug, Default)]
+enum BubbleAct {
+    #[default]
+    None,
+    /// Отменить долгую работу «Перетащи на котика».
+    Cancel,
+    /// Открыть отчёт об ошибке после падения.
+    Report(crate::crash::Last),
+    /// Поставить новую версию котика.
+    Update,
+}
+
 struct Bubble {
     x: i32,
     y: i32,
     born: Instant,
     life: Duration,
     steady: bool,
+    /// Левый край кнопки в облачке (своими пикселями); None — кнопки нет.
+    btn_x: Option<i32>,
 }
 
 struct App {
@@ -408,9 +426,15 @@ struct App {
     drop_label: String,
     /// Облачко «Где ты живёшь?»: клик открывает страницу «Котик».
     bubble_city: bool,
+    /// Что делает кнопка в облачке, если она есть.
+    bubble_act: BubbleAct,
     /// Первое знакомство: какую подсказку показать следующей (0 — всё показано) и когда.
     hello: u8,
     hello_at: Instant,
+    /// Когда в следующий раз спросить GitHub про новую версию.
+    upd_next: Instant,
+    /// Человек сам нажал «Обновить» — о неудаче сказать облачком.
+    upd_asked: bool,
     /// Насколько котик сейчас расширен влево под длинную фразу (лог. пиксели).
     grow: i32,
     /// Последняя измеренная фраза: (текст, dpi, ширина).
@@ -867,8 +891,8 @@ impl App {
             return;
         }
         let (want, mut from) = match n {
-            Notice::Done { from, .. } => (self.cfg.tg_done, from.clone()),
-            Notice::Need { from, .. } => (self.cfg.tg_need, from.clone()),
+            Notice::Done { from, .. } => (self.cfg.tg_done(), from.clone()),
+            Notice::Need { from, .. } => (self.cfg.tg_need(), from.clone()),
         };
         // «ждёт тебя» без подробностей — не подставлять старый ответ из журнала
         if matches!(n, Notice::Need { .. }) && from.ask.is_empty() {
@@ -882,9 +906,9 @@ impl App {
             Notice::Done { project, secs, .. } => (format!("✅ {} закончил · {project} · {}", from.who, fmt_secs(*secs)), project.clone()),
             Notice::Need { project, text, .. } => (format!("⏳ {text} · {project}"), project.clone()),
         };
-        let can_reply = self.cfg.tg_reply && from.pid != 0;
+        let can_reply = self.cfg.tg_reply() && from.pid != 0;
         // в ветке проекта отвечают просто сообщением — кнопка «Ответить» нужна только в общем чате
-        let in_topics = self.cfg.tg_topics && crate::telegram::status().topics.is_none();
+        let in_topics = self.cfg.tg_topics() && crate::telegram::status().topics.is_none();
         let need = match n {
             Notice::Need { text, .. } if can_reply && from.who == "Claude" => text.clone(),
             _ => String::new(),
@@ -933,7 +957,7 @@ impl App {
         }
         // снова напишем, когда место освободится (больше 5 ГБ) и опять кончится
         sent.1.retain(|r| snap.disks.iter().any(|d| d.root == *r && d.free < 5 << 30));
-        if msgs.is_empty() || !self.cfg.tg_pc || !self.tg_can() {
+        if msgs.is_empty() || !self.cfg.tg_pc() || !self.tg_can() {
             return;
         }
         for text in msgs {
@@ -953,7 +977,7 @@ impl App {
             self.bubble_week = false;
             self.show_bubble(&head, "Лоток по расписанию", Face::Happy, 8);
         }
-        if !(self.cfg.litter_tg && self.cfg.toys.has(Toy::Telegram) && self.tg_can()) {
+        if !(self.cfg.litter_tg() && self.cfg.toys.has(Toy::Telegram) && self.tg_can()) {
             return;
         }
         let mut lines = vec![format!("🧹 {head} — лоток по расписанию")];
@@ -1011,7 +1035,7 @@ impl App {
         }
         let soon_ok = self.tg_can();
         let c = &self.cfg;
-        self.tg_wx.tick(crate::tgweather::Prefs { city: c.city.as_ref(), morning: c.tg_wx_morning, at: c.tg_wx_at, sent_day: c.tg_wx_day, soon: c.tg_wx_rain, soon_ok });
+        self.tg_wx.tick(crate::tgweather::Prefs { city: c.city.as_ref(), morning: c.tg_wx_morning(), at: c.tg_wx_at, sent_day: c.tg_wx_day, soon: c.tg_wx_rain(), soon_ok });
     }
 
     fn tg_tick(&mut self) {
@@ -1028,7 +1052,7 @@ impl App {
             }
         }
         let Some((id, kind, _, title)) = ringing else { return };
-        if !self.cfg.tg_on || !crate::telegram::ready() {
+        if !self.cfg.tg_on() || !crate::telegram::ready() {
             return;
         }
         let st = self.tg_ring.get_or_insert((id, 0, None));
@@ -1276,25 +1300,33 @@ impl App {
     }
 
     fn show_bubble(&mut self, title: &str, sub: &str, face: Face, secs: u64) {
+        self.show_bubble_btn(title, sub, face, secs, None);
+    }
+
+    /// Облачко с кнопкой справа (`button` — её надпись).
+    fn show_bubble_btn(&mut self, title: &str, sub: &str, face: Face, secs: u64, button: Option<&str>) {
         self.bubble_city = false;
+        self.bubble_act = BubbleAct::None;
         let (Some(l), true) = (self.layout, self.visible) else { return };
         self.ensure_sprites(&l);
         let (Some(fonts), Some(sprites)) = (self.fonts.as_ref(), self.sprites.as_ref()) else { return };
         // заголовок и подпись целиком: облачко расширяется под них (до 580)
         let face_w = sprites.frame(face.key(), 0).map_or(0, |i| i.w);
-        let need = px(24, l.dpi) + face_w + fonts.width(title, true).max(fonts.width(sub, false)) + px(12, l.dpi);
-        let w = need.clamp(px(260, l.dpi), px(580, l.dpi));
+        let btn_w = button.map_or(0, |b| scene::bubble_button_w(b, fonts) + px(10, l.dpi));
+        let need = px(24, l.dpi) + face_w + fonts.width(title, true).max(fonts.width(sub, false)) + px(12, l.dpi) + btn_w;
+        let w = need.clamp(px(260, l.dpi), px(580, l.dpi) + btn_w);
         let h = px(56, l.dpi);
         let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let x = (l.x + l.w - w).min(sw - w - px(8, l.dpi)).max(px(8, l.dpi));
         let y = if l.top_edge { l.tb_bottom + px(10, l.dpi) } else { l.tb_top - h - px(10, l.dpi) };
-        let canvas = scene::bubble(title, sub, face, w, h, self.light, fonts, &mut self.cache, sprites);
+        let canvas = scene::bubble(title, sub, face, w, h, self.light, fonts, &mut self.cache, sprites, button);
+        let btn_x = button.map(|b| w - scene::bubble_button_w(b, fonts) - px(10, l.dpi));
         if let Some(s) = ensure_surface(&mut self.bubble_surface, w, h) {
             s.load(&canvas);
         } else {
             return;
         }
-        self.bubble = Some(Bubble { x, y, born: Instant::now(), life: Duration::from_secs(secs), steady: false });
+        self.bubble = Some(Bubble { x, y, born: Instant::now(), life: Duration::from_secs(secs), steady: false, btn_x });
         unsafe {
             ShowWindow(self.bubble_hwnd, SW_SHOWNOACTIVATE);
             SetTimer(self.hwnd, T_BUBBLE, 15, None);
@@ -1522,6 +1554,11 @@ unsafe fn show_menu(hwnd: HWND) {
         items.push(menu::Item::new(IDM_POWER_CANCEL, &format!("Отменить {}", p.noun())).hint(&clock));
         items.push(menu::Item::sep());
     }
+    if crate::drop::busy() && !crate::drop::stopped() {
+        let label = with_app(|a| a.drop_label.clone()).unwrap_or_default();
+        items.push(menu::Item::new(IDM_DROP_CANCEL, "Отменить").hint(&label));
+        items.push(menu::Item::sep());
+    }
     items.push(menu::Item::new(IDM_HOME, "Кошкин дом").hint(if dbl { "" } else { "2× клик" }));
     if eye {
         items.push(menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key));
@@ -1559,11 +1596,88 @@ unsafe fn show_menu(hwnd: HWND) {
         why_slow(hwnd);
     } else if cmd == IDM_POWER_CANCEL {
         crate::remote::cancel_power("на компьютере");
+    } else if cmd == IDM_DROP_CANCEL {
+        cancel_drop();
     } else if let Some(pin) = cmd.checked_sub(IDM_PIN).and_then(|i| crate::pins::ALL.get(i)) {
         run_pin(hwnd, pin);
     } else {
         with_app(|a| a.menu_command(cmd));
     }
+}
+
+/// Самообновление продвинулось: обновить страницу, сказать о новой версии (один раз).
+fn upgrade_changed(found: bool) {
+    use crate::upgrade::Stage;
+    home::upgrade_changed();
+    match crate::upgrade::stage() {
+        Stage::Avail(rel) if found => {
+            with_app(|a| {
+                if a.cfg.upd_seen == rel.version {
+                    return;
+                }
+                a.cfg.upd_seen = rel.version.clone();
+                a.cfg.save();
+                a.bubble_claude = false;
+                a.show_bubble_btn(&format!("Вышел новый котик {}", rel.version), &format!("У тебя {}", crate::upgrade::current()), Face::Happy, 60, Some("Обновить"));
+                a.bubble_act = BubbleAct::Update;
+            });
+        }
+        Stage::Installing => {
+            with_app(|a| {
+                a.bubble_claude = false;
+                a.show_bubble("Обновляюсь…", "Вернусь через пару секунд", Face::Happy, 30);
+            });
+        }
+        Stage::Failed(e) if with_app(|a| a.upd_asked).unwrap_or(false) => {
+            with_app(|a| {
+                a.upd_asked = false;
+                a.show_bubble("Не обновился", &e, Face::Alert, 8);
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Поставить новую версию (кнопка в облачке или на странице «Котик»).
+fn start_update() {
+    with_app(|a| {
+        a.upd_asked = true;
+        a.bubble_claude = false;
+        a.show_bubble("Скачиваю новую версию…", "Это минута, не больше", Face::Happy, 60);
+        crate::upgrade::install(a.hwnd as usize, WM_APP_UPGRADE);
+    });
+}
+
+/// Для страницы «Котик»: проверить сейчас, поставить, включить или выключить проверку.
+pub(crate) fn upgrade_cmd(i: u8) {
+    match i {
+        0 => {
+            with_app(|a| crate::upgrade::check(a.hwnd as usize, WM_APP_UPGRADE));
+        }
+        1 => start_update(),
+        2 => {
+            with_app(|a| {
+                a.cfg.upd_auto = !a.cfg.upd_auto;
+                a.cfg.save();
+            });
+        }
+        _ => crate::win::open_uri(crate::upgrade::PAGE),
+    }
+    home::upgrade_changed();
+}
+
+pub(crate) fn upgrade_auto() -> bool {
+    with_app(|a| a.cfg.upd_auto).unwrap_or(true)
+}
+
+/// «Отмена» долгой работы «Перетащи на котика».
+fn cancel_drop() {
+    crate::drop::cancel();
+    crate::mood::note("перетащи: отмена");
+    with_app(|a| {
+        a.bubble_claude = false;
+        a.show_bubble("Отменяю…", "Убираю недоделанное", Face::Alert, 30);
+    });
 }
 
 /// «Почему тормозит?»: котик ищет виновника в фоне, итог — облачко-меню.
@@ -2013,13 +2127,13 @@ unsafe fn drop_menu(paths: Vec<std::path::PathBuf>, acts: DropActs) {
         crate::drop::Act::Telegram => "Отправляю в Telegram…",
         crate::drop::Act::VideoTelegram => "Сжимаю для Telegram…",
         crate::drop::Act::Media(_) => "Перекодирую, это не быстро…",
-        crate::drop::Act::WordPdf | crate::drop::Act::PdfWord => "Прошу Word…",
         _ => "Делаю…",
     };
     with_app(|a| {
         a.bubble_claude = false;
         a.drop_label = label.clone();
-        a.show_bubble(busy, label, Face::Happy, 30);
+        a.show_bubble_btn(busy, label, Face::Happy, 3600, Some("Отмена"));
+        a.bubble_act = BubbleAct::Cancel;
     });
     crate::drop::start(act, paths);
 }
@@ -2080,6 +2194,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_LBUTTONDOWN => {
             if is_bubble {
+                // «Отмена» в облачке долгой работы
+                let x = (lp & 0xFFFF) as i16 as i32;
+                let act = with_app(|a| {
+                    let on = a.bubble.as_ref().and_then(|b| b.btn_x).is_some_and(|bx| x >= bx);
+                    if on { std::mem::take(&mut a.bubble_act) } else { BubbleAct::None }
+                })
+                .unwrap_or_default();
+                match act {
+                    BubbleAct::None => {}
+                    BubbleAct::Cancel => {
+                        if crate::drop::busy() {
+                            cancel_drop();
+                        }
+                        return 0;
+                    }
+                    BubbleAct::Report(last) => {
+                        with_app(|a| a.hide_bubble());
+                        crate::crash::send_report(&last);
+                        return 0;
+                    }
+                    BubbleAct::Update => {
+                        with_app(|a| a.hide_bubble());
+                        start_update();
+                        return 0;
+                    }
+                }
                 // клик по уведомлению — переходим к этому Claude
                 if let Some(h) = with_app(|a| {
                     a.hide_bubble();
@@ -2228,6 +2368,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             tg_ask_owner();
             return 0;
         }
+        WM_APP_UPGRADE => {
+            upgrade_changed(wp == 1);
+            return 0;
+        }
         WM_APP_VOICE => {
             let r = Box::from_raw(lp as *mut Result<String, String>);
             with_app(|a| a.voice_done(*r));
@@ -2320,6 +2464,13 @@ fn sensors_tick() {
         let (clock, idle, online) = (Clock::now(), mood::idle_secs(), mood::online());
         a.alarm_tick();
         a.tg_tick();
+        // новая версия котика: через 2 минуты после запуска, потом раз в сутки
+        if now >= a.upd_next {
+            a.upd_next = now + Duration::from_secs(24 * 3600);
+            if a.cfg.upd_auto && crate::upgrade::installed() {
+                crate::upgrade::check(a.hwnd as usize, WM_APP_UPGRADE);
+            }
+        }
         // в игре и в кино на весь экран лапка не нужна
         crate::switcher::set_game(a.mood.dnd() && !a.mood.in_call());
         // модель докачалась — занимаем клавишу
@@ -2338,7 +2489,10 @@ fn sensors_tick() {
             let label = a.drop_label.clone();
             let stage = crate::drop::stage();
             let stage = if stage.is_empty() { "Делаю".to_string() } else { stage };
-            a.show_bubble(&format!("{stage}… {p}%"), &label, Face::Happy, 30);
+            if !crate::drop::stopped() {
+                a.show_bubble_btn(&format!("{stage}… {p}%"), &label, Face::Happy, 3600, Some("Отмена"));
+                a.bubble_act = BubbleAct::Cancel;
+            }
         }
         if let Some(d) = crate::drop::take_done() {
             if let Some(t) = &d.copy {
@@ -2870,7 +3024,7 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
                 return;
             }
             if let Some(d) = data.strip_prefix("p:") {
-                if with_app(|a| a.cfg.tg_remote).unwrap_or(false) {
+                if with_app(|a| a.cfg.tg_remote()).unwrap_or(false) {
                     crate::remote::on_button(&query, d, msg);
                 } else {
                     tg::answer(&query, "Пульт выключен — включи его на странице «Telegram»");
@@ -2934,7 +3088,7 @@ pub(crate) fn tg_wx_state() -> Option<(u32, bool)> {
 
 /// Пульт включён; нет — котик так и отвечает.
 fn tg_remote_ok() -> bool {
-    let on = with_app(|a| a.cfg.tg_remote).unwrap_or(false);
+    let on = with_app(|a| a.cfg.tg_remote()).unwrap_or(false);
     if !on {
         crate::telegram::send("Пульт выключен — включи «Пульт» на странице «Telegram» в Кошкином доме.", crate::telegram::Kb::None);
     }
@@ -2957,7 +3111,7 @@ pub(crate) fn say_bubble(title: &str, sub: &str) {
 /// Напечатать ответ из Telegram в терминал Claude (метка «pid|проект»).
 fn tg_to_claude(tag: &str, text: &str) {
     use crate::telegram::{self as tg, Kb};
-    let on = with_app(|a| a.cfg.tg_reply).unwrap_or(false);
+    let on = with_app(|a| a.cfg.tg_reply()).unwrap_or(false);
     if !on {
         tg::send("Ответы для Claude выключены — включи на странице «Telegram» в Кошкином доме.", Kb::None);
         return;
@@ -2998,7 +3152,7 @@ fn claude_cmd(text: &str) -> bool {
 /// Его нет — предложить открыть новый с этой задачей.
 fn tg_topic_text(project: &str, dir: &str, text: &str) {
     use crate::telegram::{self as tg, Kb};
-    if !with_app(|a| a.cfg.tg_reply).unwrap_or(false) {
+    if !with_app(|a| a.cfg.tg_reply()).unwrap_or(false) {
         tg::send("Ответы для Claude выключены — включи «Claude из Telegram» на странице «Telegram» в Кошкином доме.", Kb::None);
         return;
     }
@@ -3030,7 +3184,7 @@ fn project_dir(project: &str, dir: &str) -> String {
 
 /// Открыть Claude Code с задачей в папке проекта; ответ — что вышло.
 fn tg_launch(project: &str, dir: &str, task: &str) -> String {
-    if !with_app(|a| a.cfg.tg_reply).unwrap_or(false) {
+    if !with_app(|a| a.cfg.tg_reply()).unwrap_or(false) {
         return "Задачи для Claude из Telegram выключены — включи «Claude из Telegram» на странице «Telegram».".into();
     }
     let dir = project_dir(project, dir);
@@ -3110,7 +3264,7 @@ fn stale_key(key: &str, live: Option<crate::state::Live>) -> Option<&'static str
 /// Проект — из списка проектов котика (двойной клик → «Добавить проект»).
 /// Ответ Claude придёт сюда же, как обычное «Claude закончил».
 fn tg_claude_task(args: &str) -> String {
-    let Some((on, done, projects)) = with_app(|a| (a.cfg.tg_reply, a.cfg.tg_done, Config::load().projects)) else { return String::new() };
+    let Some((on, done, projects)) = with_app(|a| (a.cfg.tg_reply(), a.cfg.tg_done(), Config::load().projects)) else { return String::new() };
     if !on {
         return "Задачи для Claude из Telegram выключены — включи «Claude из Telegram» на странице «Telegram» в Кошкином доме.".into();
     }
@@ -3166,10 +3320,10 @@ fn tg_list() -> String {
 
 /// Для страницы: (токен есть, чат, чьё имя, писать ли, только когда нет).
 /// Для страницы: (токен есть, чат, чьё имя, переключатели — см. `tg_set`).
-pub(crate) fn tg_state() -> Option<(bool, i64, String, [bool; 10])> {
+pub(crate) fn tg_state() -> Option<(bool, i64, String, [bool; 12])> {
     with_app(|a| {
         let c = &a.cfg;
-        (!c.tg_token.is_empty(), c.tg_chat, c.tg_name.clone(), [c.tg_on, c.tg_done, c.tg_need, c.tg_pc, c.tg_reply, c.tg_away, c.tg_remote, c.tg_wx_morning, c.tg_wx_rain, c.tg_topics])
+        (!c.tg_token.is_empty(), c.tg_chat, c.tg_name.clone(), [c.tg_on, c.tg_done, c.tg_need, c.tg_pc, c.tg_reply, c.tg_away, c.tg_remote, c.tg_wx_morning, c.tg_wx_rain, c.tg_topics, c.tg_easy, c.tg_power])
     })
 }
 
@@ -3193,9 +3347,9 @@ pub(crate) fn tg_connect(token: &str) {
 pub(crate) fn tg_set(i: usize, v: bool) {
     with_app(|a| {
         let c = &mut a.cfg;
-        *[&mut c.tg_on, &mut c.tg_done, &mut c.tg_need, &mut c.tg_pc, &mut c.tg_reply, &mut c.tg_away, &mut c.tg_remote, &mut c.tg_wx_morning, &mut c.tg_wx_rain, &mut c.tg_topics][i.min(9)] = v;
+        *[&mut c.tg_on, &mut c.tg_done, &mut c.tg_need, &mut c.tg_pc, &mut c.tg_reply, &mut c.tg_away, &mut c.tg_remote, &mut c.tg_wx_morning, &mut c.tg_wx_rain, &mut c.tg_topics, &mut c.tg_easy, &mut c.tg_power][i.min(11)] = v;
         a.cfg.save();
-        crate::telegram::want_topics(a.cfg.tg_topics);
+        crate::telegram::want_topics(a.cfg.tg_topics());
     });
 }
 
@@ -3582,8 +3736,11 @@ pub fn run_with(demo: bool, open_home: bool) {
             bubble_week: false,
             drop_label: String::new(),
             bubble_city: false,
+            bubble_act: BubbleAct::None,
             hello: if fresh || std::env::var_os("CLAUDECAT_HELLO").is_some() { 1 } else { 0 },
             hello_at: now + Duration::from_secs(4),
+            upd_next: now + Duration::from_secs(120),
+            upd_asked: false,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| {
@@ -3594,10 +3751,11 @@ pub fn run_with(demo: bool, open_home: bool) {
             a.set_interval(125);
             a.on_frame();
             // перезапустился после падения — сказать честно, а не исчезнуть молча
-            if let Some(what) = crate::crash::take_last() {
+            if let Some(last) = crate::crash::take_last() {
                 a.bubble_claude = false;
-                let sub = if what.is_empty() { "Уже всё хорошо".to_string() } else { format!("Не справился с {what} — попробуй другой файл") };
-                a.show_bubble("Ой, я споткнулся", &sub, Face::Sad, 10);
+                let sub = if last.what.is_empty() { "Уже всё хорошо".to_string() } else { format!("Не справился с {} — попробуй другой файл", last.what) };
+                a.show_bubble_btn("Ой, я споткнулся", &sub, Face::Sad, 60, Some("Сообщить"));
+                a.bubble_act = BubbleAct::Report(last);
             }
         });
         SetTimer(hwnd, T_SENSORS, 1000, None);
@@ -3612,7 +3770,7 @@ pub fn run_with(demo: bool, open_home: bool) {
             crate::toys::publish(&a.cfg.toys);
             a.mood.holidays = a.cfg.toys.has(Toy::Holidays);
             let token = if a.cfg.toys.has(Toy::Telegram) { a.cfg.tg_token.clone() } else { String::new() };
-            crate::telegram::want_topics(a.cfg.tg_topics);
+            crate::telegram::want_topics(a.cfg.tg_topics());
             crate::telegram::start(hwnd as usize, WM_APP_TG, &token, a.cfg.tg_chat);
             crate::remote::init(hwnd as usize, WM_APP_BUBBLE);
             crate::awake::listen(hwnd, WM_APP_AWAKE, a.cfg.toys.has(Toy::Keyboard));

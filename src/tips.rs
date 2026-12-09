@@ -1317,7 +1317,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn reg_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
+pub(crate) fn reg_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
     let (k, n) = (wide(key), wide(name));
     let mut v = 0u32;
     let mut sz = 4u32;
@@ -1325,7 +1325,7 @@ fn reg_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
     (r == 0).then_some(v)
 }
 
-fn reg_str(root: HKEY, key: &str, name: &str) -> Option<String> {
+pub(crate) fn reg_str(root: HKEY, key: &str, name: &str) -> Option<String> {
     let (k, n) = (wide(key), wide(name));
     let mut sz = 0u32;
     unsafe {

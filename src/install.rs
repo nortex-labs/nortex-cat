@@ -141,7 +141,8 @@ pub fn remove_old_copies() {
     let Ok(rd) = std::fs::read_dir(install_dir()) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with("claudecat.old-") && name.ends_with(".exe") {
+        // claudecat.new.exe — скачанное самообновлением, уже поставлено
+        if (name.starts_with("claudecat.old-") && name.ends_with(".exe")) || name == "claudecat.new.exe" {
             let _ = std::fs::remove_file(e.path());
         }
     }

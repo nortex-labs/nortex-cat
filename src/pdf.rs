@@ -1,6 +1,5 @@
 //! Документы для «Перетащи на котика»: фото → PDF (свой простой PDF),
-//! PDF → картинки (встроенный в Windows `Windows.Data.Pdf`), Word ↔ PDF —
-//! самим Word, если он стоит.
+//! PDF → картинки (встроенный в Windows `Windows.Data.Pdf`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -89,6 +88,10 @@ pub fn render(pdf: &Path, dir: &Path, progress: &dyn Fn(u8)) -> Result<u32, Stri
     std::fs::create_dir_all(dir).map_err(|e| crate::drop::io_why(&e))?;
     let digits = n.to_string().len().max(2);
     for i in 0..n {
+        if crate::drop::stopped() {
+            let _ = std::fs::remove_dir_all(dir);
+            return Err(crate::drop::STOPPED.into());
+        }
         let run = || -> windows::core::Result<Vec<u8>> {
             let page = doc.GetPage(i)?;
             let size = page.Size()?;
@@ -110,131 +113,6 @@ pub fn render(pdf: &Path, dir: &Path, progress: &dyn Fn(u8)) -> Result<u32, Stri
         progress(((i + 1) * 100 / n) as u8);
     }
     Ok(n)
-}
-
-// ---------------------------------------------------------------- Word
-
-/// Стоит ли Word (для «Word ↔ PDF»).
-pub fn has_word() -> bool {
-    use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ};
-    let k: Vec<u16> = "Word.Application\\CLSID".encode_utf16().chain([0]).collect();
-    let mut h: HKEY = std::ptr::null_mut();
-    let ok = unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, k.as_ptr(), 0, KEY_READ, &mut h) } == 0;
-    if ok {
-        unsafe { RegCloseKey(h) };
-    }
-    ok
-}
-
-/// Word открывает и сохраняет: `fmt` 17 — PDF, 16 — DOCX. Свой Word человека
-/// (открытый, с документами) не закрываем.
-const WORD_PS: &str = r#"
-$ErrorActionPreference = 'Stop'
-# PDF Word открывает с вопросом «Сейчас превращу PDF…» — на время глушим его
-$opt = 'HKCU:\Software\Microsoft\Office\16.0\Word\Options'
-$quiet = $false
-if ($env:NC_FMT -eq '16' -and (Test-Path $opt) -and $null -eq (Get-ItemProperty $opt -Name DisableConvertPdfWarning -ErrorAction SilentlyContinue)) {
-  New-ItemProperty $opt -Name DisableConvertPdfWarning -Value 1 -PropertyType DWord | Out-Null; $quiet = $true
-}
-$w = New-Object -ComObject Word.Application
-$mine = -not $w.Visible
-try {
-  if ($mine) { $w.Visible = $false }
-  $w.DisplayAlerts = 0
-  # пароль-заглушка: документ под паролем выдаст ошибку, а не окно с вопросом
-  $d = $w.Documents.Open($env:NC_IN, $false, $true, $false, 'nortex-no-password')
-  try { $d.SaveAs2($env:NC_OUT, [int]$env:NC_FMT) } finally { $d.Close(0) }
-} catch {
-  [Console]::Error.WriteLine($_.Exception.Message); $code = 1
-} finally {
-  try { if ($mine -and $w.Documents.Count -eq 0) { $w.Quit([ref]0) } } catch {}
-  [void][Runtime.InteropServices.Marshal]::ReleaseComObject($w)
-  if ($quiet) { Remove-ItemProperty $opt -Name DisableConvertPdfWarning -ErrorAction SilentlyContinue }
-}
-exit $code
-"#;
-
-/// Word → PDF (`to_pdf`) или PDF → DOCX.
-pub fn word(src: &Path, out: &Path, to_pdf: bool) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let full = std::path::absolute(src).map_err(|e| e.to_string())?;
-    let out_full = std::path::absolute(out).map_err(|e| e.to_string())?;
-    let before = word_pids();
-    let mut child = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", WORD_PS])
-        .env("NC_IN", &full)
-        .env("NC_OUT", &out_full)
-        .env("NC_FMT", if to_pdf { "17" } else { "16" })
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .creation_flags(0x0800_0000) // без окна
-        .spawn()
-        .map_err(|e| format!("не запустить PowerShell: {e}"))?;
-    // большой документ Word переводит долго; дольше 5 минут — что-то не так
-    let start = std::time::Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-            break s;
-        }
-        if start.elapsed() > std::time::Duration::from_secs(300) {
-            let _ = child.kill();
-            // Word, запущенный нами, завис с окном, которого не видно, — закрываем его
-            for pid in word_pids().into_iter().filter(|p| !before.contains(p)) {
-                kill(pid);
-            }
-            return Err("Word не ответил за 5 минут".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    };
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        use std::io::Read;
-        let mut b = Vec::new();
-        let _ = e.read_to_end(&mut b);
-        err = String::from_utf8_lossy(&b).trim().to_string();
-    }
-    if !status.success() || !out_full.exists() {
-        let _ = std::fs::remove_file(&out_full);
-        crate::mood::note(&format!("word: {err}"));
-        let why = if err.to_lowercase().contains("password") || err.contains("парол") { "Документ под паролем".to_string() } else { "Word не смог сохранить".to_string() };
-        return Err(why);
-    }
-    Ok(())
-}
-
-fn word_pids() -> Vec<u32> {
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    let mut out = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap.is_null() || snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            return out;
-        }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
-            let n = String::from_utf16_lossy(&e.szExeFile[..e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
-            if n.eq_ignore_ascii_case("WINWORD.EXE") {
-                out.push(e.th32ProcessID);
-            }
-            ok = Process32NextW(snap, &mut e) != 0;
-        }
-        windows_sys::Win32::Foundation::CloseHandle(snap);
-    }
-    out
-}
-
-fn kill(pid: u32) {
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !h.is_null() {
-            TerminateProcess(h, 1);
-            windows_sys::Win32::Foundation::CloseHandle(h);
-        }
-    }
 }
 
 /// Папка для страниц PDF рядом с ним: «отчёт — страницы».
@@ -279,22 +157,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// Word есть не везде: проверка вручную (`cargo test word_live -- --ignored`).
-    #[test]
-    #[ignore]
-    fn word_live() {
-        assert!(has_word());
-        let d = std::env::temp_dir().join(format!("claudecat-word-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let rtf = d.join("письмо.rtf");
-        std::fs::write(&rtf, r"{\rtf1\ansi Hello from Nortex Cat\par}").unwrap();
-        let pdf = d.join("письмо.pdf");
-        word(&rtf, &pdf, true).unwrap();
-        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
-        let docx = d.join("назад.docx");
-        word(&pdf, &docx, false).unwrap();
-        assert!(std::fs::read(&docx).unwrap().starts_with(b"PK"));
-        let _ = std::fs::remove_dir_all(&d);
-    }
 }

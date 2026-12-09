@@ -46,6 +46,7 @@ BEGIN
   BEGIN
     BLOCK "041904B0"
     BEGIN
+      VALUE "CompanyName", "Nortex Labs"
       VALUE "FileDescription", "Nortex Cat"
       VALUE "ProductName", "Nortex Cat"
       VALUE "FileVersion", "{ver}"

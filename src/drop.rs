@@ -8,7 +8,7 @@
 //!   ICO; WebP и HEIC открываются, если стоят кодеки из Microsoft Store),
 //!   «Сжать» (до 2560 px по длинной стороне, JPEG 82%), «Прочитать текст».
 //!
-//! - Документы: фото → PDF, PDF → картинки, Word ↔ PDF (если стоит Word).
+//! - Документы: фото → PDF, PDF → картинки.
 //! - Аудио и видео (Media Foundation, `media.rs`): MP4, M4A, MP3, WAV, сжать
 //!   видео, вытащить звук; большое видео — «Сжать и в Telegram».
 //!
@@ -68,10 +68,6 @@ pub enum Act {
     PhotosPdf,
     /// PDF → картинки.
     PdfImages,
-    /// Word → PDF.
-    WordPdf,
-    /// PDF → Word.
-    PdfWord,
     /// Аудио или видео → другой формат.
     Media(Media),
     /// Сжать видео так, чтобы влезло в 50 МБ, и отправить.
@@ -206,7 +202,6 @@ pub fn is_photo(p: &Path) -> bool {
 /// Видео, которое Windows обычно открывает сама (WebM — если стоят расширения).
 const VIDEO: [&str; 12] = ["mp4", "m4v", "mov", "avi", "wmv", "mkv", "3gp", "ts", "mts", "m2ts", "webm", "asf"];
 const AUDIO: [&str; 7] = ["mp3", "wav", "m4a", "aac", "wma", "flac", "amr"];
-const WORD: [&str; 6] = ["doc", "docx", "docm", "rtf", "odt", "dot"];
 
 pub fn is_video(p: &Path) -> bool {
     p.is_file() && VIDEO.contains(&ext(p).as_str())
@@ -218,10 +213,6 @@ pub fn is_audio(p: &Path) -> bool {
 
 fn is_pdf(p: &Path) -> bool {
     p.is_file() && ext(p) == "pdf"
-}
-
-fn is_word(p: &Path) -> bool {
-    p.is_file() && WORD.contains(&ext(p).as_str())
 }
 
 /// Размер файла или папки (со всем внутри; по ссылкам не ходим).
@@ -259,18 +250,8 @@ pub fn actions(paths: &[PathBuf], tg: bool) -> Vec<(Act, String, String)> {
         let n = paths.len() as u64;
         out.push((Act::PhotosPdf, "В PDF".into(), if n > 1 { format!("одним файлом, {}", count_ru(n, "страница", "страницы", "страниц")) } else { "страница A4".into() }));
     }
-    let word = || {
-        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *HAS.get_or_init(crate::pdf::has_word)
-    };
     if paths.iter().all(|p| is_pdf(p)) {
         out.push((Act::PdfImages, "В картинки".into(), "каждая страница — PNG".into()));
-        if word() {
-            out.push((Act::PdfWord, "В Word".into(), "через Word, DOCX".into()));
-        }
-    }
-    if paths.iter().all(|p| is_word(p)) && word() {
-        out.push((Act::WordPdf, "В PDF".into(), "через Word".into()));
     }
     let all_ext = |e: &str| paths.iter().all(|p| ext(p) == e);
     if paths.iter().all(|p| is_video(p)) {
@@ -312,6 +293,30 @@ static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 
 pub fn busy() -> bool {
     BUSY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Нажали «Отмена»: долгая работа бросает дело при первой возможности.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Так отвечает работа, которую отменили (недоделанное уже убрано).
+pub const STOPPED: &str = "Отменено";
+
+pub fn cancel() {
+    if busy() {
+        STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn stopped() -> bool {
+    STOP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Отменили — ошибка `STOPPED`.
+pub fn check() -> Result<(), String> {
+    if stopped() {
+        Err(STOPPED.into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Ход долгой работы: 0..100, 255 — нет.
@@ -359,11 +364,16 @@ pub fn start(act: Act, paths: Vec<PathBuf>) {
     }
     PROG.store(255, std::sync::atomic::Ordering::Relaxed);
     PROG_SHOWN.store(255, std::sync::atomic::Ordering::Relaxed);
+    STOP.store(false, std::sync::atomic::Ordering::Relaxed);
     set_stage("");
     std::thread::spawn(move || {
         crate::crash::doing(&format!("«{}»", paths.first().map(|p| name_of(p)).unwrap_or_default()));
         let mut d = run(act, &paths);
         crate::crash::doing("");
+        if stopped() {
+            let sub = if d.reveal.is_some() { "Готовое оставил, недоделанное убрал" } else { "Недоделанное убрал" };
+            d = Done { ok: false, text: "Отменил".into(), sub: sub.into(), ..Done::default() };
+        }
         // готовое не рядом с исходным (туда нельзя) — сказать, где искать
         if let (Some(r), Some(src)) = (&d.reveal, paths.first()) {
             let near = r.parent().zip(src.parent()).is_some_and(|(a, b)| a == b);
@@ -395,6 +405,9 @@ pub fn run(act: Act, paths: &[PathBuf]) -> Done {
             let mut last = None;
             let mut errs = Vec::new();
             for p in paths {
+                if stopped() {
+                    break;
+                }
                 match convert(p, f, None, 0.92) {
                     Ok(out) => last = Some(out),
                     Err(e) => errs.push(e),
@@ -411,6 +424,9 @@ pub fn run(act: Act, paths: &[PathBuf]) -> Done {
             let mut last = None;
             let mut err = None;
             for p in paths {
+                if stopped() {
+                    break;
+                }
                 match convert(p, Fmt::Jpg, Some(2560), 0.82) {
                     Ok(out) => {
                         before += size_of(p);
@@ -462,12 +478,6 @@ pub fn run(act: Act, paths: &[PathBuf]) -> Done {
             let n = crate::pdf::render(p, &dir, &|pc| k(pc))?;
             Ok((dir, count_ru(n as u64, "страница", "страницы", "страниц")))
         }),
-        Act::WordPdf | Act::PdfWord => each(paths, |p, _| {
-            let to_pdf = act == Act::WordPdf;
-            let out = free_name(&out_dir(p), &stem_of(p), if to_pdf { "pdf" } else { "docx" });
-            crate::pdf::word(p, &out, to_pdf)?;
-            Ok((out.clone(), name_of(&out)))
-        }),
         Act::Media(m) => each(paths, |p, k| {
             let out = media(p, m, k)?;
             let sub = if m == Media::ShrinkVideo { format!("{} → {}", crate::sensors::fmt_bytes(size_of(p)), crate::sensors::fmt_bytes(size_of(&out))) } else { name_of(&out) };
@@ -485,6 +495,9 @@ fn each(paths: &[PathBuf], f: impl Fn(&Path, &dyn Fn(u8)) -> Result<(PathBuf, St
     let n = paths.len().max(1);
     let (mut last, mut errs) = (None, Vec::new());
     for (i, p) in paths.iter().enumerate() {
+        if stopped() {
+            break;
+        }
         let k = |pc: u8| set_progress(((i * 100 + pc as usize) / n) as u8);
         match f(p, &k) {
             Ok(r) => last = Some(r),
@@ -513,6 +526,7 @@ fn photos_pdf(paths: &[PathBuf]) -> Result<PathBuf, String> {
     let mut pages = Vec::new();
     let mut bad = Vec::new();
     for (i, p) in paths.iter().enumerate() {
+        check()?;
         match load(&f, p, Some(3000)).and_then(|(px, w, h)| Ok(crate::pdf::Page { jpg: jpg_bytes(&px, w, h, 0.88)?, w, h })) {
             Ok(page) => pages.push(page),
             Err(e) => bad.push(format!("{}: {e}", name_of(p))),
@@ -673,6 +687,7 @@ fn to_telegram(paths: &[PathBuf]) -> Result<(usize, u64), String> {
     let _ = std::fs::create_dir_all(&tmp);
     let mut sent = 0;
     for p in paths {
+        check()?;
         let (file, name, temp) = if p.is_dir() {
             let name = format!("{}.zip", name_of(p));
             let z = tmp.join(&name);
@@ -707,6 +722,7 @@ fn send_parts(file: &Path, name: &str) -> Result<u64, String> {
     }
     let n = len.div_ceil(PART);
     for i in 0..n {
+        check()?;
         set_progress((50 + i * 50 / n) as u8);
         let mut b = vec![0u8; PART.min(len - i * PART) as usize];
         f.read_exact(&mut b).map_err(|e| crate::drop::io_why(&e))?;
@@ -732,6 +748,9 @@ pub fn zip_dir(dir: &Path, out: &Path, k: &dyn Fn(u8)) -> std::io::Result<()> {
     let mut central = Vec::new();
     let mut count = 0u16;
     for (path, rel) in files {
+        if stopped() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, STOPPED));
+        }
         let name = format!("{root}/{rel}");
         let off = z.stream_position()? as u32;
         let md = std::fs::metadata(&path)?;

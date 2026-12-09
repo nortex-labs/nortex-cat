@@ -47,7 +47,7 @@ impl Home {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let mut y = self.header(c, x0, "Котик", "Звук, голос, болтливость и запуск вместе с Windows.");
+        let mut y = self.header(c, x0, "Котик", "Звук, голос, болтливость, запуск вместе с Windows и обновления.");
         let gap = p(14);
         let pad = p(16);
         let st = self.kitty.clone().unwrap_or_default();
@@ -114,6 +114,8 @@ impl Home {
             self.pal.sub,
         );
         y += h0;
+        y += gap;
+        y = self.cat_version(c, x0, y, cw);
 
         if weather_on {
             y += gap;
@@ -137,6 +139,51 @@ impl Home {
             y += h;
         }
         y
+    }
+
+    /// Версия котика и самообновление.
+    fn cat_version(&mut self, c: &mut Canvas, x0: i32, y: i32, cw: i32) -> i32 {
+        use crate::upgrade::Stage;
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let pad = p(16);
+        let rh = p(54);
+        let h = pad + p(52) + rh + p(6);
+        card(c, &self.pal, x0, y, cw, h, self.dpi);
+        let cur = crate::upgrade::current();
+        let installed = crate::upgrade::installed();
+        let st = crate::upgrade::stage();
+        let (line, col) = match &st {
+            Stage::Idle => ("Новые версии котик проверяет сам раз в день".to_string(), self.pal.sub),
+            Stage::Checking => ("Спрашиваю GitHub…".to_string(), self.pal.sub),
+            Stage::Latest => ("Это последняя версия".to_string(), self.pal.sub),
+            Stage::Avail(r) => (format!("Вышла {} — обновление займёт минуту, настройки останутся", r.version), self.pal.accent),
+            Stage::Downloading(pc) => (format!("Скачиваю… {pc}%"), self.pal.sub),
+            Stage::Installing => ("Ставлю, котик перезапустится…".to_string(), self.pal.sub),
+            Stage::Failed(e) => (e.clone(), self.pal.accent),
+        };
+        text(c, &format!("Nortex Cat {cur}"), self.fonts.bold, x0 + pad, y + pad, self.pal.text);
+        let bw = p(170);
+        text_w(c, &line, self.fonts.small, x0 + pad, y + pad + p(22), cw - 2 * pad - bw - p(12), col);
+        let by = y + pad + p(2);
+        let bx = x0 + cw - pad - bw;
+        match (&st, installed) {
+            (Stage::Avail(_), true) => self.button(c, bx, by, bw, p(34), "Обновить", true, Hit::Upgrade(1)),
+            (Stage::Avail(_), false) => self.button(c, bx, by, bw, p(34), "Скачать", true, Hit::Upgrade(3)),
+            (Stage::Checking | Stage::Downloading(_) | Stage::Installing, _) => {}
+            _ => self.button(c, bx, by, bw, p(34), "Проверить сейчас", false, Hit::Upgrade(0)),
+        }
+        let ry = y + pad + p(52);
+        c.fill_rect(x0 + pad, ry, cw - 2 * pad, 1, self.pal.border);
+        let on = crate::app::upgrade_auto();
+        if self.hit(x0, ry + p(2), cw, rh, Hit::Upgrade(2)) {
+            c.round_rect(x0 + p(4), ry + p(2), cw - p(8), rh - p(4), p(9) as f32, self.pal.hover);
+        }
+        text(c, "Проверять обновления", self.fonts.bold, x0 + pad, ry + p(9), self.pal.text);
+        let sub = if installed { "раз в день спрашивает GitHub и предлагает поставить — без твоего «да» ничего не ставит" } else { "котик запущен не из своей папки — новую версию предложит скачать" };
+        text_w(c, sub, self.fonts.small, x0 + pad, ry + p(30), cw - 2 * pad - p(56), self.pal.sub);
+        self.switch(c, x0 + cw - pad - p(44), ry + (rh - p(24)) / 2, on);
+        y + h
     }
 
     fn cat_weather(&mut self, c: &mut Canvas, st: &crate::app::CatState, x0: i32, y: i32, cw: i32) -> i32 {
