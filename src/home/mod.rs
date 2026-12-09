@@ -91,6 +91,7 @@ pub enum Page {
     Ai,
     Health,
     Week,
+    Prefs,
 }
 
 /// Разделы боковой панели. Без страницы — «скоро».
@@ -111,7 +112,26 @@ const SECTIONS: &[(Option<Page>, &str, &str, Option<crate::toys::Toy>)] = &[
     (Some(Page::Updates), "Обновления", "upd", Some(crate::toys::Toy::Updates)),
     (Some(Page::Tg), "Telegram", "tg", Some(crate::toys::Toy::Telegram)),
     (Some(Page::Shop), "Магазин игрушек", "shop", None),
+    (Some(Page::Prefs), "Настройки", "gear", None),
 ];
+
+/// Цвета акцента: название, для светлой темы, для тёмной.
+const ACCENTS: [(&str, u32, u32); 5] = [
+    ("Рыжий", 0xFFE07434, 0xFFEE8C52),
+    ("Мятный", 0xFF239B78, 0xFF4CC4A0),
+    ("Сиреневый", 0xFF8457D0, 0xFFA98AF0),
+    ("Голубой", 0xFF2B7BCB, 0xFF5AA2EE),
+    ("Розовый", 0xFFD23F76, 0xFFF07AA4),
+];
+
+/// Светлая ли тема: из настройки (0 — как в Windows).
+fn theme_light(theme: u8) -> bool {
+    match theme {
+        1 => true,
+        2 => false,
+        _ => light_apps(),
+    }
+}
 
 /// Страница доступна: основная или её игрушка включена.
 fn page_open(p: Page) -> bool {
@@ -123,6 +143,16 @@ enum Hit {
     Nav(Page),
     /// Закрепить в меню котика (номер в `pins::ALL`) или открепить.
     Pin(u8),
+    /// Подсказка «?»: открыть, дальше, назад, закрыть; подложка ловит клики мимо.
+    Help,
+    TourNext,
+    TourBack,
+    TourClose,
+    TourBlock,
+    /// Настройки: тема, цвет, сдвинуть раздел (номер в `SECTIONS`, вверх ли).
+    Theme(u8),
+    Accent(u8),
+    SecMove(u8, bool),
     CatPref(u8),
     Toy(u8),
     ToyOff(u8),
@@ -246,7 +276,15 @@ struct Pal {
     screen: u32,
 }
 
-fn palette(light: bool) -> Pal {
+fn palette(light: bool, accent: u8) -> Pal {
+    let mut p = base_palette(light);
+    let a = ACCENTS[(accent as usize).min(ACCENTS.len() - 1)];
+    p.accent = if light { a.1 } else { a.2 };
+    p.accent_soft = (p.accent & 0x00FF_FFFF) | if light { 0x2E00_0000 } else { 0x3A00_0000 };
+    p
+}
+
+fn base_palette(light: bool) -> Pal {
     if light {
         Pal {
             bg: 0xFFFFF6EC,
@@ -410,6 +448,18 @@ fn bulb_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
 }
 
 /// Значок «Магазин игрушек»: клубок.
+/// Значок «Настройки»: шестерёнка.
+fn gear_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32, col: u32, hole: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32, cy as f32);
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+        c.ellipse(x + p(7.2) * a.cos(), y + p(7.2) * a.sin(), p(2.4), p(2.4), col);
+    }
+    c.ellipse(x, y, p(6.8), p(6.8), col);
+    c.ellipse(x, y, p(2.8), p(2.8), hole);
+}
+
 fn shop_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32, accent: u32) {
     let p = |v: f32| v * dpi as f32 / 96.0;
     let (x, y) = (cx as f32, cy as f32);
@@ -607,6 +657,12 @@ struct Home {
     tg_step: u8,
     /// Подсказка при наведении: правый край, верх, текст (рисуется поверх всего).
     tip: Option<(i32, i32, String)>,
+    /// Вид дома из настроек: тема, цвет, порядок разделов.
+    look: (u8, u8, Vec<String>),
+    /// Подсказка «?»: номер шага.
+    tour: Option<usize>,
+    /// Области без кнопок, которые подсказка умеет подсветить (карточки Мурометра).
+    marks: Vec<(&'static str, i32, i32, i32, i32)>,
     tg_confirm: Option<Instant>,
     /// Мяу-свитчер: (включён, исключения, сочетание), где была лапка, что сказать про сочетание,
     /// какие программы в списке (для кнопок), ждём ли сочетание для него (а не для голоса).
@@ -734,8 +790,8 @@ impl Home {
     }
 
     fn apply_theme(&mut self) {
-        self.light = light_apps();
-        self.pal = palette(self.light);
+        self.light = theme_light(self.look.0);
+        self.pal = palette(self.light, self.look.1);
         let (fg, bg) = (self.pal.text, self.pal.track);
         let cref = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
         let brush = unsafe { CreateSolidBrush(cref(bg)) } as isize;
@@ -772,6 +828,7 @@ impl Home {
         self.hits.clear();
         self.tracks.clear();
         self.tip = None;
+        self.marks.clear();
         let max_scroll = (self.content_h - h).max(0);
         self.scroll = self.scroll.clamp(0, max_scroll);
         let bottom = match self.page {
@@ -790,6 +847,7 @@ impl Home {
             Page::Ai => self.ai_page(&mut c),
             Page::Health => self.health_page(&mut c),
             Page::Week => self.week_page(&mut c),
+            Page::Prefs => self.prefs_page(&mut c),
         };
         self.content_h = bottom + self.scroll + self.p(28);
         if self.content_h > h {
@@ -802,6 +860,10 @@ impl Home {
         }
         self.draw_tip(&mut c);
         self.sidebar(&mut c, h);
+        if self.draw_tour(&mut c) {
+            // цель подсказки за краем — прокрутили, рисуем заново
+            self.invalidate();
+        }
         unsafe {
             let mut bi: BITMAPINFO = std::mem::zeroed();
             bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -842,7 +904,8 @@ impl Home {
         let (_, th) = text(c, "Кошкин дом", self.fonts.bold, tx, ty, self.pal.text);
         text(c, "котик следит за ПК", self.fonts.small, tx, ty + th, self.pal.sub);
         let mut y = p(104);
-        for &(page, label, icon, toy) in SECTIONS {
+        for i in pages::section_order(&self.look.2) {
+            let (page, label, icon, toy) = SECTIONS[i];
             if toy.is_some_and(|t| !crate::toys::on_any_thread(t)) {
                 continue;
             }
@@ -863,6 +926,8 @@ impl Home {
                     }
                     if icon == "shop" {
                         shop_icon(c, x + p(17), y + ih / 2, dpi, self.pal.accent);
+                    } else if icon == "gear" {
+                        gear_icon(c, x + p(17), y + ih / 2, dpi, self.pal.sub, self.pal.side);
                     } else {
                         self.toy_icon(c, icon, x + p(17), y + ih / 2);
                     }
@@ -896,11 +961,17 @@ impl Home {
         let (_, cw) = self.area(c.w);
         // булавка справа: закрепить главное действие страницы в меню котика
         let pin = crate::pins::for_page(self.page).filter(|p| p.toy.is_none_or(crate::toys::on_any_thread));
-        let room = if pin.is_some() { p(52) } else { 0 };
+        let help = !pages::help::steps(self.page).is_empty();
+        let room = (pin.is_some() as i32 + help as i32) * p(48) + p(4);
         let (_, th) = text_w(c, title, self.fonts.title, x, y, cw - room, self.pal.text);
         let (_, sh) = text_w(c, sub, self.fonts.body, x, y + th, cw - room, self.pal.sub);
+        let mut bx = x + cw - p(40);
         if let Some(pin) = pin {
-            self.pin_button(c, x + cw - p(40), y + p(4), pin);
+            self.pin_button(c, bx, y + p(4), pin);
+            bx -= p(48);
+        }
+        if help {
+            self.help_button(c, bx, y + p(4));
         }
         y + th + sh + p(18)
     }
@@ -1265,13 +1336,14 @@ pub fn open(page: Option<Page>) {
         if hwnd.is_null() {
             return;
         }
-        let light = light_apps();
+        let look = crate::app::home_look();
+        let light = theme_light(look.0);
         let mut home = Home {
             hwnd,
             dpi,
             page: page.filter(|p| page_open(*p)).unwrap_or(if page.is_some() { Page::Shop } else { Page::Meter }),
             light,
-            pal: palette(light),
+            pal: palette(light, look.1),
             fonts: Fonts::new(dpi),
             cat: None,
             icons: HashMap::new(),
@@ -1336,6 +1408,9 @@ pub fn open(page: Option<Page>) {
             tg_note: (String::new(), false),
             tg_step: 0,
             tip: None,
+            look,
+            tour: None,
+            marks: Vec::new(),
             tg_confirm: None,
             sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
             sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
@@ -1601,6 +1676,40 @@ unsafe fn pin_menu(page: Page) {
 
 fn click(hit: Hit) {
     match hit {
+        Hit::Help => {
+            with_home(|h| {
+                h.tour = Some(0);
+                h.tip = None;
+                h.invalidate();
+            });
+        }
+        Hit::TourNext | Hit::TourBack | Hit::TourClose => {
+            with_home(|h| {
+                h.tour = match (hit, h.tour) {
+                    (Hit::TourNext, Some(i)) => {
+                        let n = h.tour_len();
+                        (i + 1 < n).then_some(i + 1)
+                    }
+                    (Hit::TourBack, Some(i)) => Some(i.saturating_sub(1)),
+                    _ => None,
+                };
+                h.invalidate();
+            });
+        }
+        Hit::TourBlock => {}
+        Hit::Theme(_) | Hit::Accent(_) | Hit::SecMove(..) => {
+            with_home(|h| {
+                match hit {
+                    Hit::Theme(t) => h.look.0 = t,
+                    Hit::Accent(a) => h.look.1 = a,
+                    Hit::SecMove(i, up) => h.look.2 = pages::moved(&h.look.2, i as usize, up),
+                    _ => {}
+                }
+                crate::app::set_home_look(h.look.0, h.look.1, h.look.2.clone());
+                h.apply_theme();
+                h.invalidate();
+            });
+        }
         Hit::Pin(i) => {
             if let Some(pin) = crate::pins::ALL.get(i as usize) {
                 let _ = crate::app::toggle_pin(pin.code);
@@ -2214,7 +2323,7 @@ pub fn render_page(
         dpi,
         page,
         light,
-        pal: palette(light),
+        pal: palette(light, 0),
         fonts: Fonts::new(dpi),
         cat: None,
         icons: icons(px(22, dpi)),
@@ -2279,6 +2388,9 @@ pub fn render_page(
         tg_note: (String::new(), false),
         tg_step: 0,
         tip: None,
+        look: Default::default(),
+        tour: None,
+        marks: Vec::new(),
         tg_confirm: None,
         sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
         sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
@@ -2329,6 +2441,7 @@ pub fn render_page(
         Page::Ai => h.ai_page(&mut c),
         Page::Health => h.health_page(&mut c),
         Page::Week => h.week_page(&mut c),
+        Page::Prefs => h.prefs_page(&mut c),
     };
     let full = (bottom + px(28, dpi)).max(hh);
     let mut c = Canvas::new(w, full, h.pal.bg);
@@ -2349,8 +2462,14 @@ pub fn render_page(
         Page::Ai => h.ai_page(&mut c),
         Page::Health => h.health_page(&mut c),
         Page::Week => h.week_page(&mut c),
+        Page::Prefs => h.prefs_page(&mut c),
     };
     h.draw_tip(&mut c);
     h.sidebar(&mut c, full);
+    // предпросмотр подсказки «?»: CLAUDECAT_PREVIEW_TOUR=номер шага
+    if let Some(n) = std::env::var("CLAUDECAT_PREVIEW_TOUR").ok().and_then(|v| v.parse::<usize>().ok()) {
+        h.tour = Some(n.saturating_sub(1));
+        h.draw_tour(&mut c);
+    }
     c
 }

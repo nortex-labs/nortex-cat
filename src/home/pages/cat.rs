@@ -84,11 +84,26 @@ impl Home {
         card(c, &self.pal, x1, y, w2, h0, self.dpi);
         text(c, "Болтливость", self.fonts.head, x1 + pad, y + pad, self.pal.sub);
         let names = [("Молчун", "только важное: диск, интернет, батарея"), ("Иногда", "реагирует, но не надоедает"), ("Болтун", "говорит чаще и сам заводит разговор")];
-        let bw3 = (w2 - 2 * pad - p(16)) / 3;
-        for (i, (n, _)) in names.iter().enumerate() {
-            self.button(c, x1 + pad + i as i32 * (bw3 + p(8)), y + p(44), bw3, p(34), n, st.chatty == i as u8, Hit::Chatty(i as u8));
+        // три строки с пояснением сразу: видно, чем отличаются, без пустого места
+        let lh = p(48);
+        for (i, (n, about)) in names.iter().enumerate() {
+            let (lx, ly, lw) = (x1 + p(6), y + p(42) + i as i32 * lh, w2 - p(12));
+            let sel = st.chatty.min(2) == i as u8;
+            let hot = self.hit(lx, ly, lw, lh - p(4), Hit::Chatty(i as u8));
+            if sel {
+                c.round_rect(lx, ly, lw, lh - p(4), p(9) as f32, self.pal.accent_soft);
+            } else if hot {
+                c.round_rect(lx, ly, lw, lh - p(4), p(9) as f32, self.pal.hover);
+            }
+            let (cx, cy) = ((lx + p(20)) as f32, (ly + (lh - p(4)) / 2) as f32);
+            c.ellipse(cx, cy, p(8) as f32, p(8) as f32, if sel { self.pal.accent } else { self.pal.border });
+            c.ellipse(cx, cy, p(6) as f32, p(6) as f32, if sel { self.pal.accent } else { self.pal.card });
+            if sel {
+                c.ellipse(cx, cy, p(3) as f32, p(3) as f32, self.pal.on_accent);
+            }
+            text(c, n, self.fonts.bold, lx + p(38), ly + p(4), if sel { self.pal.accent } else { self.pal.text });
+            text_w(c, about, self.fonts.small, lx + p(38), ly + p(23), lw - p(46), self.pal.sub);
         }
-        para(c, names[st.chatty.min(2) as usize].1, self.fonts.small, x1 + pad, y + p(90), w2 - 2 * pad, self.pal.sub);
         para(
             c,
             "Пока идёт игра, видео на весь экран или звонок, котик молчит.",
@@ -189,7 +204,7 @@ impl Home {
         let pad = p(16);
         let gap = p(14);
         let w2 = cw;
-        let h2 = p(190);
+        let h2 = if st.born > 0 { p(160) } else { p(126) };
         card(c, &self.pal, x0, y, w2, h2, self.dpi);
         let hot = self.hit(x0, y, w2, p(56), Hit::BdayOn);
         if hot {
@@ -200,10 +215,13 @@ impl Home {
         let by = y + p(66);
         match st.birthday {
             Some((d, m)) => {
-                let used = self.stepper(c, x0 + pad - p(10), by, "", &d.to_string(), p(36), Hit::BdayDay(-1), Hit::BdayDay(1));
-                self.stepper(c, x0 + pad - p(10) + used + p(6), by, "", MONTHS[m as usize - 1], p(84), Hit::BdayMonth(-1), Hit::BdayMonth(1));
+                // «день [−] 14 [+]   месяц [−] марта [+]   — котик поздравит тебя 14 марта»
+                let used = self.stepper(c, x0 + pad, by, "день", &d.to_string(), p(40), Hit::BdayDay(-1), Hit::BdayDay(1));
+                let x2 = x0 + pad + used + p(24);
+                let used2 = self.stepper(c, x2, by, "месяц", MONTHS[m as usize - 1], p(96), Hit::BdayMonth(-1), Hit::BdayMonth(1));
                 let note = format!("Котик поздравит тебя {d} {}.", MONTHS[m as usize - 1]);
-                text(c, &note, self.fonts.small, x0 + pad, by + p(40), self.pal.sub);
+                let nx = x2 + used2 + p(24);
+                text_w(c, &note, self.fonts.small, nx, by + p(6), x0 + w2 - pad - nx, self.pal.sub);
             }
             None => {
                 text(c, "Включи и выбери день — котик поздравит.", self.fonts.small, x0 + pad, by + p(6), self.pal.sub);
@@ -212,7 +230,8 @@ impl Home {
         if st.born > 0 {
             let (yy, mm, dd) = (st.born / 10000, st.born / 100 % 100, st.born % 100);
             let line = format!("А его день рождения — {dd} {}: живёт у тебя с {yy} года.", MONTHS[(mm as usize).clamp(1, 12) - 1]);
-            para(c, &line, self.fonts.small, x0 + pad, y + h2 - pad - p(34), w2 - 2 * pad, self.pal.sub);
+            c.fill_rect(x0 + pad, y + h2 - pad - p(30), w2 - 2 * pad, 1, self.pal.border);
+            text_w(c, &line, self.fonts.small, x0 + pad, y + h2 - pad - p(18), w2 - 2 * pad, self.pal.sub);
         }
 
         y += h2 + gap;

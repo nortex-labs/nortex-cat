@@ -98,6 +98,10 @@ pub struct Config {
     pub dbl_term: bool,
     /// Закреплённое в меню котика (коды из `pins::ALL`).
     pub pins: Vec<String>,
+    /// Кошкин дом: тема (0 — как в Windows, 1 — светлая, 2 — тёмная), цвет, порядок разделов.
+    pub home_theme: u8,
+    pub home_accent: u8,
+    pub home_order: Vec<String>,
 }
 
 /// Город из поиска Open-Meteo.
@@ -375,6 +379,9 @@ impl Config {
             },
             dbl_term: v["dbl_term"].as_bool().unwrap_or(old_user),
             pins: crate::pins::from_value(&v["pins"]),
+            home_theme: v["home_theme"].as_u64().unwrap_or(0).min(2) as u8,
+            home_accent: v["home_accent"].as_u64().unwrap_or(0).min(4) as u8,
+            home_order: v["home_order"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).take(32).collect(),
         }
     }
 
@@ -438,6 +445,9 @@ impl Config {
             "toys_v": 2,
             "dbl_term": self.dbl_term,
             "pins": self.pins,
+            "home_theme": self.home_theme,
+            "home_accent": self.home_accent,
+            "home_order": self.home_order,
         })
     }
 

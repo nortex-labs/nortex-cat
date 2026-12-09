@@ -146,7 +146,11 @@ impl Home {
         }
         y += hh + gap;
 
-        y = self.litter_sched_card(c, x0, y, cw, &r) + gap;
+        // карточки расписания может не быть — тогда без второго отступа
+        let after = self.litter_sched_card(c, x0, y, cw, &r);
+        if after != y {
+            y = after + gap;
+        }
 
         // Корзина: без красного, подтверждение — вторым нажатием
         let hb = p(96);
@@ -206,7 +210,9 @@ impl Home {
             }
             let is = p(22);
             let exe = !o.dir && o.name.to_lowercase().ends_with(".exe");
-            match if exe { self.exe_icon(&o.path) } else { None } {
+            // у exe — его собственный значок, если файл ещё на месте; иначе — значок типа
+            let own = if exe { self.exe_icon(&o.path) } else { None };
+            match own.or_else(|| self.type_icon(&o.name, o.dir)) {
                 Some(img) => c.image(&img, rx + p(10), ry + (rh - img.h) / 2),
                 None => {
                     let (ix, iy) = (rx + p(10), ry + (rh - is) / 2);

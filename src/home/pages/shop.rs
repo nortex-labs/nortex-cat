@@ -93,13 +93,17 @@ impl Home {
                     c.mask(&m, bx + p(8), by + (bh - m.h) / 2, col);
                 }
                 para(c, t.about, self.fonts.small, x + pad + p(40), y + pad + p(30), text_w2, self.pal.sub);
-                let label = if on { "Включено" } else { "Включить" };
-                self.button(c, x + pad + p(40), y + h - pad - p(32), p(130), p(32), label, on, Hit::Toy(t.toy as u8));
-                if on {
-                    let hot = self.hit(x + pad + p(178), y + h - pad - p(32), p(110), p(32), Hit::ToyOff(t.toy as u8));
-                    let col = if hot { self.pal.text } else { self.pal.sub };
-                    text_c(c, "Выключить", self.fonts.small, x + pad + p(233), y + h - pad - p(16), col);
-                }
+                // переключатель, как на остальных страницах: нажал — включил, ещё раз — выключил
+                let (sx, sy) = (x + pad + p(40), y + h - pad - p(28));
+                let what = if on { Hit::ToyOff(t.toy as u8) } else { Hit::Toy(t.toy as u8) };
+                let hot = self.hit(sx - p(4), sy - p(6), p(170), p(36), what);
+                self.switch(c, sx, sy, on);
+                let (label, col) = match (on, hot) {
+                    (true, _) => ("Включено", self.pal.accent),
+                    (false, true) => ("Включить", self.pal.text),
+                    (false, false) => ("Выключено", self.pal.sub),
+                };
+                text(c, label, if on { self.fonts.bold } else { self.fonts.body }, sx + p(54), sy + p(2), col);
             }
             y += h + gap;
         }

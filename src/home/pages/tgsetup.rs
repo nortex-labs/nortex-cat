@@ -278,7 +278,7 @@ impl Home {
 }
 
 /// Рамка вокруг прямоугольника (толщиной `t`).
-fn ring(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: f32, t: i32, col: u32) {
+pub(in crate::home) fn ring(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, r: f32, t: i32, col: u32) {
     let (x, y, w, h) = (x - t, y - t, w + 2 * t, h + 2 * t);
     c.fill_rect(x + r as i32, y, w - 2 * r as i32, t, col);
     c.fill_rect(x + r as i32, y + h - t, w - 2 * r as i32, t, col);

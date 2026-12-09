@@ -17,5 +17,8 @@ mod ai;
 mod health;
 mod week;
 mod space;
+pub(in crate::home) mod help;
+mod prefs;
+pub(in crate::home) use prefs::{moved, section_order};
 pub(in crate::home) use space::space_path;
 pub(in crate::home) use ai::toggle_agent;

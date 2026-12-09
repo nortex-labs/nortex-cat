@@ -1724,6 +1724,20 @@ unsafe fn run_pin(hwnd: HWND, pin: &crate::pins::Pin) {
     }
 }
 
+/// Вид «Кошкина дома»: тема, цвет, порядок разделов.
+pub(crate) fn home_look() -> (u8, u8, Vec<String>) {
+    with_app(|a| (a.cfg.home_theme, a.cfg.home_accent, a.cfg.home_order.clone())).unwrap_or_default()
+}
+
+pub(crate) fn set_home_look(theme: u8, accent: u8, order: Vec<String>) {
+    with_app(|a| {
+        a.cfg.home_theme = theme.min(2);
+        a.cfg.home_accent = accent.min(4);
+        a.cfg.home_order = order;
+        a.cfg.save();
+    });
+}
+
 /// Закреплённое в меню (для «Кошкина дома»).
 pub(crate) fn pins() -> Vec<String> {
     with_app(|a| a.cfg.pins.clone()).unwrap_or_default()

@@ -138,7 +138,7 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
-    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Tips, "tips"), (Page::Updates, "updates"), (Page::Shop, "shop"), (Page::Ai, "ai"), (Page::Health, "health"), (Page::Week, "week")];
+    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Tips, "tips"), (Page::Updates, "updates"), (Page::Shop, "shop"), (Page::Ai, "ai"), (Page::Health, "health"), (Page::Week, "week"), (Page::Prefs, "prefs")];
     // витрина: часть игрушек включена
     let mut toys = claudecat::toys::Toys::default();
     for t in [claudecat::toys::Toy::Claude, claudecat::toys::Toy::Weather, claudecat::toys::Toy::Holidays, claudecat::toys::Toy::Health, claudecat::toys::Toy::Week] {

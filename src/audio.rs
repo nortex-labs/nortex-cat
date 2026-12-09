@@ -837,6 +837,70 @@ pub(crate) fn exe_icon(path: &str, size: i32) -> Option<Img> {
     }
 }
 
+/// Значок типа файла (по расширению) или папки — как в Проводнике. Файл может уже не существовать.
+pub(crate) fn file_icon(name: &str, dir: bool, size: i32) -> Option<Img> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL};
+    let ext = if dir { "folder".to_string() } else { name.rsplit_once('.').map(|(_, e)| format!("x.{e}")).unwrap_or_else(|| "x".into()) };
+    let w = wide(&ext);
+    unsafe {
+        let mut fi: SHFILEINFOW = std::mem::zeroed();
+        let attr = if dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+        let ok = SHGetFileInfoW(w.as_ptr(), attr, &mut fi, std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
+        if ok == 0 || fi.hIcon.is_null() {
+            return None;
+        }
+        // рисуем на чёрном и на белом: из разницы получается прозрачность
+        let draw = |bg: u32| -> Option<Vec<u32>> {
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = size;
+            bi.bmiHeader.biHeight = -size;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB as _;
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            ReleaseDC(null_mut(), screen);
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bmp as _);
+            let n = (size * size) as usize;
+            let px = std::slice::from_raw_parts_mut(bits as *mut u32, n);
+            px.fill(bg);
+            DrawIconEx(dc, 0, 0, fi.hIcon, size, size, 0, null_mut(), DI_NORMAL);
+            GdiFlush();
+            let out = px.to_vec();
+            SelectObject(dc, old);
+            DeleteObject(bmp as _);
+            DeleteDC(dc);
+            Some(out)
+        };
+        let black = draw(0);
+        let white = draw(0x00FF_FFFF);
+        DestroyIcon(fi.hIcon);
+        let (black, white) = (black?, white?);
+        let px = black
+            .iter()
+            .zip(&white)
+            .map(|(&b, &w)| {
+                let ch = |sh: u32| ((b >> sh) & 0xFF, (w >> sh) & 0xFF);
+                let (bg, wg) = ch(8);
+                let a = 255 - (wg.saturating_sub(bg)).min(255);
+                // на чёрном цвет уже умножен на прозрачность
+                (a << 24) | (ch(16).0 << 16) | (bg << 8) | ch(0).0
+            })
+            .collect();
+        Some(Img { w: size, h: size, px, ox: 0, oy: 0 })
+    }
+}
+
 // ---------------------------------------------------------------- кто сейчас звучит
 
 thread_local! {

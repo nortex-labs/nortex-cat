@@ -8,6 +8,13 @@ impl Home {
         self.exe_icons.entry(path.to_lowercase()).or_insert_with(|| audio::exe_icon(path, size).map(Rc::new)).clone()
     }
 
+    /// Значок типа файла по расширению (pdf, iso, папка…) — как в Проводнике.
+    pub(in crate::home) fn type_icon(&mut self, name: &str, dir: bool) -> Option<Rc<Img>> {
+        let size = self.p(22);
+        let key = if dir { "<dir>".to_string() } else { format!("<ext>{}", name.rsplit_once('.').map(|x| x.1).unwrap_or("").to_lowercase()) };
+        self.exe_icons.entry(key).or_insert_with(|| audio::file_icon(name, dir, size).map(Rc::new)).clone()
+    }
+
     /// Открыть проверку файла: подпись, описание, отпечаток — сразу, Защитник — следом.
     pub(in crate::home) fn inspect(&mut self, i: usize) {
         let Some((path, name, pids)) = self.targets.get(i).cloned() else { return };

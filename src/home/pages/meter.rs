@@ -17,10 +17,13 @@ impl Home {
         let gap = p(14);
         let w2 = (cw - gap) / 2;
         let pad = p(16);
+        // где что — для подсказки «?»
+        let mut mk: Vec<(&'static str, i32, i32, i32, i32)> = Vec::new();
 
         // процессор
         let hc = p(160);
         card(c, pal, x0, y, w2, hc, self.dpi);
+        mk.push(("cpu", x0, y, w2, hc));
         text(c, "Процессор", f.head, x0 + pad, y + pad, pal.sub);
         if let Some(m) = s.cpu_mhz {
             text_r(c, &fmt_mhz(m), f.small, x0 + w2 - pad, y + pad, pal.sub);
@@ -48,6 +51,7 @@ impl Home {
         // память
         let x1 = x0 + w2 + gap;
         card(c, pal, x1, y, w2, hc, self.dpi);
+        mk.push(("mem", x1, y, w2, hc));
         text(c, "Память", f.head, x1 + pad, y + pad, pal.sub);
         text_r(c, &format!("всего {}", fmt_bytes(s.ram_total)), f.small, x1 + w2 - pad, y + pad, pal.sub);
         let pct = s.ram_pct();
@@ -71,6 +75,7 @@ impl Home {
         let rows = s.gpus.len().max(1) as i32;
         let hg = p(48) + rows * p(52);
         card(c, pal, x0, y, cw, hg, self.dpi);
+        mk.push(("gpu", x0, y, cw, hg));
         text(c, "Видеокарты", f.head, x0 + pad, y + pad, pal.sub);
         if s.gpus.is_empty() {
             text(c, "Windows не рассказала о видеокартах", f.body, x0 + pad, y + p(48), pal.sub);
@@ -119,6 +124,7 @@ impl Home {
         let nd = s.disks.len().max(1) as i32;
         let hd = (p(48) + nd * p(48) + p(26)).max(p(168));
         card(c, pal, x0, y, w2, hd, self.dpi);
+        mk.push(("disk", x0, y, w2, hd));
         text(c, "Диски", f.head, x0 + pad, y + pad, pal.sub);
         for (i, d) in s.disks.iter().enumerate() {
             let ry = y + p(44) + i as i32 * p(48);
@@ -146,6 +152,7 @@ impl Home {
             pal.sub,
         );
         card(c, pal, x1, y, w2, hd, self.dpi);
+        mk.push(("net", x1, y, w2, hd));
         text(c, "Сеть", f.head, x1 + pad, y + pad, pal.sub);
         let (dw, dh) = text(c, &format!("↓ {}", fmt_rate(s.net_down)), f.mid, x1 + pad, y + p(38), pal.text);
         text(c, "загрузка", f.small, x1 + pad + dw + p(8), y + p(38) + dh - p(20), pal.sub);
@@ -160,6 +167,7 @@ impl Home {
         // батарея и компьютер
         let hb = p(150);
         card(c, pal, x0, y, w2, hb, self.dpi);
+        mk.push(("bat", x0, y, w2, hb));
         text(c, "Батарея", f.head, x0 + pad, y + pad, pal.sub);
         match &s.battery {
             None => {
@@ -198,6 +206,7 @@ impl Home {
             }
         }
         card(c, pal, x1, y, w2, hb, self.dpi);
+        mk.push(("pc", x1, y, w2, hb));
         text(c, "Компьютер", f.head, x1 + pad, y + pad, pal.sub);
         text(c, "температура ноутбука", f.small, x1 + pad, y + p(42), pal.sub);
         match s.temp {
@@ -211,6 +220,7 @@ impl Home {
         text(c, "без перезагрузки", f.small, x1 + pad, y + p(96), pal.sub);
         let up_col = level_color(pal, s.uptime as f32, 7.0 * 86400.0, 14.0 * 86400.0, pal.text);
         text(c, &fmt_uptime(s.uptime), f.mid, x1 + pad, y + p(112), up_col);
+        self.marks.extend(mk);
         y + hb
     }
 }
