@@ -285,6 +285,8 @@ enum Hit {
     SwOn,
     SwTypos,
     SwAuto,
+    SwLayoutAuto,
+    SwFixKey,
     SwKey,
     SwSkip(u16),
     SwLang,
@@ -731,8 +733,8 @@ struct Home {
     /// Мяу-свитчер: (включён, исключения, сочетание), где была лапка, что сказать про сочетание,
     /// какие программы в списке (для кнопок), ждём ли сочетание для него (а не для голоса).
     sw: (bool, Vec<String>, crate::keys::Combo),
-    /// (опечатки, мелочи).
-    sw_opts: (bool, bool),
+    /// (опечатки, мелочи, раскладка без Tab).
+    sw_opts: (bool, bool, bool),
     sw_seen: Vec<(String, u32)>,
     sw_note: (String, bool),
     sw_rows: Vec<String>,
@@ -1221,7 +1223,7 @@ impl Home {
         }
         let capture_page = match self.capture_for {
             0 => Page::Alarm,
-            1 => Page::Switch,
+            1 | 4 => Page::Switch,
             _ => Page::Tools,
         };
         if self.page != capture_page && self.key_capture {
@@ -1541,7 +1543,7 @@ pub fn open(page: Option<Page>) {
             marks: Vec::new(),
             tg_confirm: None,
             sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
-            sw_opts: (true, false),
+            sw_opts: (true, false, false),
             sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
             sw_note: (String::new(), false),
             sw_rows: Vec::new(),
@@ -2243,20 +2245,31 @@ fn click(hit: Hit) {
                 h.invalidate();
             });
         }
-        Hit::SwTypos | Hit::SwAuto => {
-            let auto = matches!(hit, Hit::SwAuto);
-            if let Some(on) = with_home(|h| !if auto { h.sw_opts.1 } else { h.sw_opts.0 }) {
-                crate::app::sw_set_opt(auto, on);
+        Hit::SwTypos | Hit::SwAuto | Hit::SwLayoutAuto => {
+            let which = match hit {
+                Hit::SwTypos => 0,
+                Hit::SwAuto => 1,
+                _ => 2,
+            };
+            if let Some(on) = with_home(|h| ![h.sw_opts.0, h.sw_opts.1, h.sw_opts.2][which as usize]) {
+                crate::app::sw_set_opt(which, on);
             }
             with_home(|h| {
                 h.refresh_switch();
                 h.invalidate();
             });
         }
-        Hit::SwKey => {
+        Hit::SwKey | Hit::SwFixKey => {
+            let what = if matches!(hit, Hit::SwFixKey) { 4 } else { 1 };
             with_home(|h| {
-                let on = !h.key_capture;
-                h.capture_keys(on);
+                let on = !(h.key_capture && h.capture_for == what);
+                if h.key_capture {
+                    h.capture_keys(false);
+                }
+                if on {
+                    h.capture_for = what;
+                    h.capture_keys(true);
+                }
             });
         }
         Hit::SwSkip(i) => {
@@ -2577,7 +2590,7 @@ pub fn render_page(
         marks: Vec::new(),
         tg_confirm: None,
         sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
-            sw_opts: (true, false),
+            sw_opts: (true, false, false),
         sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
         sw_note: (String::new(), false),
         sw_rows: Vec::new(),

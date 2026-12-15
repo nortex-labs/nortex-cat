@@ -1025,7 +1025,9 @@ impl App {
     /// Передать настройки Мяу-свитчера его потокам.
     fn sync_switcher(&self) {
         let combo = crate::keys::Combo::parse(&self.cfg.sw_hotkey);
-        crate::switcher::configure(self.cfg.sw_on && self.cfg.toys.has(Toy::Switch), self.cfg.sw_typos, self.cfg.sw_auto, &self.cfg.sw_skip, combo);
+        let auto = crate::switcher::Auto { typos: self.cfg.sw_typos, tidy: self.cfg.sw_auto, layout: self.cfg.sw_layout_auto };
+        let fix = crate::keys::Combo::parse(&self.cfg.sw_fix_hotkey);
+        crate::switcher::configure(self.cfg.sw_on && self.cfg.toys.has(Toy::Switch), auto, &self.cfg.sw_skip, combo, fix);
     }
 
     /// Погода в Telegram: утренняя сводка и «скоро дождь».
@@ -3374,22 +3376,50 @@ pub(crate) fn sw_state() -> Option<(bool, Vec<String>, crate::keys::Combo)> {
     })
 }
 
-/// Для страницы: (опечатки, мелочи).
-pub(crate) fn sw_opts() -> Option<(bool, bool)> {
-    with_app(|a| (a.cfg.sw_typos, a.cfg.sw_auto))
+/// Для страницы: (опечатки, мелочи, раскладка сама).
+pub(crate) fn sw_opts() -> Option<(bool, bool, bool)> {
+    with_app(|a| (a.cfg.sw_typos, a.cfg.sw_auto, a.cfg.sw_layout_auto))
 }
 
-/// Включить или выключить опечатки (`auto` = false) или мелочи (`auto` = true).
-pub(crate) fn sw_set_opt(auto: bool, on: bool) {
+/// Включить или выключить: 0 — опечатки, 1 — мелочи, 2 — раскладку без Tab.
+pub(crate) fn sw_set_opt(which: u8, on: bool) {
     with_app(|a| {
-        if auto {
-            a.cfg.sw_auto = on;
-        } else {
-            a.cfg.sw_typos = on;
+        match which {
+            0 => a.cfg.sw_typos = on,
+            1 => a.cfg.sw_auto = on,
+            _ => a.cfg.sw_layout_auto = on,
         }
         a.cfg.save();
         a.sync_switcher();
     });
+}
+
+/// Сочетание «исправить выделенное».
+pub(crate) fn sw_fix_combo() -> Option<crate::keys::Combo> {
+    with_app(|a| crate::keys::Combo::parse(&a.cfg.sw_fix_hotkey)).flatten()
+}
+
+/// Новое сочетание «исправить выделенное». Занятое другой программой не ставим.
+pub(crate) fn set_fix_hotkey(c: crate::keys::Combo) -> Result<(), String> {
+    with_app(|a| {
+        let mine = crate::keys::Combo::parse(&a.cfg.sw_fix_hotkey) == Some(c) && crate::switcher::fix_hotkey_ok() == Some(true);
+        let ok = mine || unsafe {
+            if RegisterHotKey(a.hwnd, HOTKEY_PROBE, c.mods | MOD_NOREPEAT, c.vk) != 0 {
+                UnregisterHotKey(a.hwnd, HOTKEY_PROBE);
+                true
+            } else {
+                false
+            }
+        };
+        if !ok {
+            return Err(format!("{} уже занято другой программой — выбери другое", c.text()));
+        }
+        a.cfg.sw_fix_hotkey = c.code();
+        a.cfg.save();
+        a.sync_switcher();
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("Котик не запущен".into()))
 }
 
 pub(crate) fn sw_set_on(on: bool) {

@@ -98,6 +98,9 @@ pub struct Config {
     /// Лапка с вариантом для опечаток; мелочи (пробелы, заглавные, «i» → «I») — сразу.
     pub sw_typos: bool,
     pub sw_auto: bool,
+    /// Раскладка сама, без Tab; сочетание «исправить выделенное».
+    pub sw_layout_auto: bool,
+    pub sw_fix_hotkey: String,
     pub sw_skip: Vec<String>,
     pub sw_hotkey: String,
     /// Сочетания Пипетки и «Текста с экрана».
@@ -235,6 +238,7 @@ pub const DEFAULT_VOICE_KEY: &str = "Ctrl+Alt+Space";
 pub const DEFAULT_SWITCH_KEY: &str = "Ctrl+Alt+X";
 pub const DEFAULT_PICK_KEY: &str = "Ctrl+Alt+C";
 pub const DEFAULT_OCR_KEY: &str = "Ctrl+Alt+T";
+pub const DEFAULT_FIX_KEY: &str = "Ctrl+Alt+F";
 
 /// «Ctrl+Alt+K» → (модификаторы MOD_*, код клавиши). Буквы, цифры, F1–F24, Space.
 pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
@@ -413,6 +417,8 @@ impl Config {
             sw_on: v["sw_on"].as_bool().unwrap_or(true),
             sw_typos: v["sw_typos"].as_bool().unwrap_or(true),
             sw_auto: v["sw_auto"].as_bool().unwrap_or(false),
+            sw_layout_auto: v["sw_layout_auto"].as_bool().unwrap_or(false),
+            sw_fix_hotkey: v["sw_fix_hotkey"].as_str().and_then(crate::keys::Combo::parse).map_or_else(|| DEFAULT_FIX_KEY.to_string(), |c| c.code()),
             sw_skip: v["sw_skip"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             sw_hotkey: v["sw_hotkey"]
                 .as_str()
@@ -505,6 +511,8 @@ impl Config {
             "sw_on": self.sw_on,
             "sw_typos": self.sw_typos,
             "sw_auto": self.sw_auto,
+            "sw_layout_auto": self.sw_layout_auto,
+            "sw_fix_hotkey": self.sw_fix_hotkey,
             "sw_skip": self.sw_skip,
             "sw_hotkey": self.sw_hotkey,
             "pick_hotkey": self.pick_hotkey,

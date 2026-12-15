@@ -4,10 +4,11 @@
 //! и переключает раскладку. В остальное время Tab работает как обычно.
 //! Выделенный текст переводится в другую раскладку своим сочетанием клавиш.
 //!
-//! Опечатки: слово, которого нет в словаре, — у курсора лапка «Tab → привет»
-//! (вариант берётся из того же словаря Windows). По желанию котик сам правит
-//! мелочи (пробел после запятой, заглавную после точки, «i» → «I», тире)
-//! и опечатки, где вариант один и очевиден («recieve» → «receive»).
+//! Опечатки котик исправляет сам, пока печатаешь: слова нет в словаре — ставит
+//! самый правдоподобный вариант из словаря Windows. По желанию — мелочи
+//! (пробел после запятой, заглавная после точки, «i» → «I», тире) и раскладка
+//! без Tab. Не то исправил — Backspace сразу после: вернёт как было и запомнит.
+//! Выделенный текст целиком исправляется своим сочетанием клавиш.
 //!
 //! Как узнаём: каждое законченное слово проверяем словарями проверки
 //! орфографии Windows. В своей раскладке не слово, а в другой — слово:
@@ -304,6 +305,15 @@ impl Speller {
     }
 }
 
+impl crate::typo::Dict for Speller {
+    fn ok(&mut self, lang: Lang, word: &str) -> bool {
+        Speller::ok(self, lang, word)
+    }
+    fn suggest(&mut self, lang: Lang, word: &str) -> Vec<String> {
+        Speller::suggest(self, lang, word)
+    }
+}
+
 impl Drop for Speller {
     fn drop(&mut self) {
         unsafe {
@@ -379,10 +389,15 @@ pub fn judge(typed: &str, lang: Lang, mut ok: impl FnMut(Lang, &str) -> bool) ->
 // ---------------------------------------------------------------- снаружи
 
 static ON: AtomicBool = AtomicBool::new(false);
-/// Лапка с вариантом для опечаток.
+/// Опечатки — сами, пока печатаешь.
 static TYPOS: AtomicBool = AtomicBool::new(false);
-/// Мелочи и уверенные замены — сразу, без лапки.
+/// Мелочи — сами.
 static AUTO: AtomicBool = AtomicBool::new(false);
+/// Раскладка — сама, без Tab.
+static LAYOUT_AUTO: AtomicBool = AtomicBool::new(false);
+/// Сочетание «исправить выделенное» и удалось ли его занять.
+static FIX_HOTKEY: Mutex<Option<crate::keys::Combo>> = Mutex::new(None);
+static FIX_OK: AtomicU32 = AtomicU32::new(0);
 /// «Кошачья неделя» считает нажатия, клики и путь мыши — перехват нужен и без свитчера.
 static COUNT: AtomicBool = AtomicBool::new(false);
 static KEYS_N: AtomicU64 = AtomicU64::new(0);
@@ -415,7 +430,7 @@ static HOTKEY_OK: AtomicU32 = AtomicU32::new(0);
 /// Где появлялась лапка: (exe, сколько раз).
 static SEEN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// Нажатия в текущем поле.
-static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, chain: Chain::NEW, typo: None, gen: 0 });
+static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, chain: Chain::NEW, undo: None, undo_now: None, no_layout: false, gen: 0 });
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -426,14 +441,15 @@ const M_FIX: u32 = WM_APP + 41;
 const M_CONFIG: u32 = WM_APP + 42;
 const M_HIDE: u32 = WM_APP + 43;
 const M_REHOOK: u32 = WM_APP + 44;
+/// Backspace сразу после исправления — вернуть как было.
+const M_UNDO: u32 = WM_APP + 45;
 const T_HIDE: usize = 1;
 const T_IDLE: usize = 2;
 const T_WATCH: usize = 3;
 const HOTKEY_ID: i32 = 7;
+const FIX_HOTKEY_ID: i32 = 8;
 /// Лапка висит столько, если не нажать Tab.
 const PAW_FOR: u32 = 12000;
-/// Лапка с опечаткой — короче: незнакомые слова (имена, сленг) бывают часто, а Tab пока занят.
-const TYPO_FOR: u32 = 6000;
 /// Словари выгружаются, если долго не нужны.
 const SPELLER_IDLE: Duration = Duration::from_secs(180);
 
@@ -472,10 +488,20 @@ fn later(a: u32, b: u32, ms: u32) -> bool {
 }
 
 /// Настройки: включён ли, программы-исключения, сочетание для выделенного.
-pub fn configure(on: bool, typos: bool, auto: bool, skip: &[String], hotkey: Option<crate::keys::Combo>) {
+/// Что делать самому: опечатки, мелочи, раскладка.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Auto {
+    pub typos: bool,
+    pub tidy: bool,
+    pub layout: bool,
+}
+
+pub fn configure(on: bool, auto: Auto, skip: &[String], hotkey: Option<crate::keys::Combo>, fix_hotkey: Option<crate::keys::Combo>) {
     ON.store(on, Ordering::Relaxed);
-    TYPOS.store(typos, Ordering::Relaxed);
-    AUTO.store(auto, Ordering::Relaxed);
+    TYPOS.store(auto.typos, Ordering::Relaxed);
+    AUTO.store(auto.tidy, Ordering::Relaxed);
+    LAYOUT_AUTO.store(auto.layout, Ordering::Relaxed);
+    *lock(&FIX_HOTKEY) = fix_hotkey;
     *lock(&SKIP) = skip.iter().map(|s| s.to_lowercase()).collect();
     *lock(&HOTKEY) = hotkey;
     post(&HOOK_THREAD, M_CONFIG);
@@ -507,6 +533,15 @@ pub fn set_game(on: bool) {
 /// Где появлялась лапка (для страницы).
 pub fn seen() -> Vec<(String, u32)> {
     lock(&SEEN).clone()
+}
+
+/// Удалось ли занять сочетание «исправить выделенное».
+pub fn fix_hotkey_ok() -> Option<bool> {
+    match FIX_OK.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
 }
 
 /// Удалось ли занять сочетание для выделенного: None — ещё не пробовали.
@@ -566,14 +601,14 @@ impl Run {
 /// Однобуквенное слово: в другой раскладке оно слово («b» → «и», «z» → «я»)
 /// или нет («a» → «ф»). Знаки и цифры — ни то ни другое.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ShortKind {
+pub(crate) enum ShortKind {
     Word,
     NotWord,
     Sign,
 }
 
 /// Однобуквенные слова, которые часто пишут перед словом в неправильной раскладке.
-fn short_kind(typed: &str, lang: Lang) -> ShortKind {
+pub(crate) fn short_kind(typed: &str, lang: Lang) -> ShortKind {
     let conv = convert(typed, lang);
     let conv = trim_word(&conv).to_lowercase();
     if !conv.chars().any(|c| c.is_alphabetic()) {
@@ -663,6 +698,15 @@ impl Chain {
     }
 }
 
+/// Исправленное котиком: было `was`, стало `now` (оба без пробела после),
+/// раскладку вернуть на `layout`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Undo {
+    was: String,
+    now: String,
+    layout: Option<Lang>,
+}
+
 /// Замена в поле: `len` нажатий с `start` (там набрано `was`) — на `text`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Swap {
@@ -678,8 +722,12 @@ struct Buf {
     fg: usize,
     caps: bool,
     chain: Chain,
-    /// Опечатка в последнем слове: что предложено на лапке.
-    typo: Option<Swap>,
+    /// Что котик только что исправил сам: Backspace следующим нажатием вернёт.
+    undo: Option<Undo>,
+    /// Backspace нажат — рабочий поток возвращает это.
+    undo_now: Option<Undo>,
+    /// Раскладку здесь уже возвращали — до конца поля сами не трогаем.
+    no_layout: bool,
     /// Растёт при каждом сбросе: рабочий поток так видит, что его слово устарело.
     gen: u64,
 }
@@ -688,7 +736,8 @@ impl Buf {
     fn reset(&mut self) {
         self.keys.clear();
         self.chain.clear();
-        self.typo = None;
+        self.undo = None;
+        self.no_layout = false;
         self.gen += 1;
         if PAW.load(Ordering::Relaxed) {
             post(&WORK_THREAD, M_HIDE);
@@ -716,13 +765,19 @@ impl Buf {
             return;
         }
         if vk == VK_BACK as u32 {
+            // сразу после исправления — вернуть как было (сам Backspace сотрёт пробел)
+            if self.keys.is_empty() {
+                if let Some(u) = self.undo.take() {
+                    self.undo_now = Some(u);
+                    post(&WORK_THREAD, M_UNDO);
+                }
+                return;
+            }
             self.keys.pop();
             self.chain.cut(self.keys.len());
-            if self.typo.as_ref().is_some_and(|t| t.start + t.len > self.keys.len()) {
-                self.typo = None;
-            }
             return;
         }
+        self.undo = None;
         let vk8 = vk as u8;
         if vk > 0xFF || key_char(vk8, false, Lang::En).is_none() {
             // Enter, стрелки, Home, Esc, F-клавиши… — текст закончился или курсор ушёл
@@ -738,7 +793,6 @@ impl Buf {
         if self.keys.len() >= 300 {
             self.keys.drain(..100);
             self.chain.clear();
-            self.typo = None;
         }
         self.keys.push(Key { vk: vk8, shift, lang });
         if vk8 == b' ' {
@@ -776,6 +830,9 @@ struct Work {
     rehooked: Option<Instant>,
     /// Когда последний раз писали в журнал: [пропал, завис].
     logged: [Option<Instant>; 2],
+    /// Слова, исправление которых вернули Backspace'ом: больше не трогаем.
+    ignored: std::collections::HashSet<String>,
+    fix_hotkey: Option<crate::keys::Combo>,
 }
 
 thread_local! {
@@ -810,7 +867,6 @@ impl Work {
                 return; // пока проверяли, поле сменилось
             }
             b.chain.step(v, start, letters, short);
-            b.typo = None;
             b.chain.run
         };
         let len = word.chars().count();
@@ -819,48 +875,42 @@ impl Work {
             Swap { start: start - back, len: len + back, was, text }
         };
         // опечатки и мелочи — только когда с раскладкой всё в порядке
-        let mut typo = None;
         if run.is_none() {
             let (pre, core, post) = crate::typo::split(&word);
+            let mut fix = None;
+            if AUTO.load(Ordering::Relaxed) {
+                fix = crate::typo::tidy(&prev, &word, lang, |l, w| sp.ok(l, w)).map(|(back, t)| swap(back, t));
+            }
             // не слово; «сабака» — Unknown: в другой раскладке там знаки («cf,frf»)
             let typo_like = matches!(v, Verdict::Odd | Verdict::Unknown);
-            if AUTO.load(Ordering::Relaxed) {
-                let mut fix = crate::typo::tidy(&prev, &word, lang, |l, w| sp.ok(l, w)).map(|(back, t)| swap(back, t));
-                if fix.is_none() && typo_like && crate::typo::candidate(core, lang) {
-                    let options = sp.suggest(lang, core);
-                    fix = crate::typo::sure(core, &options).map(|r| swap(0, format!("{pre}{r}{post}")));
-                }
-                if let Some(f) = fix {
-                    if may_show(fg) {
-                        self.replace(gen, f);
-                    }
-                    return;
-                }
-            }
-            if TYPOS.load(Ordering::Relaxed) && typo_like && crate::typo::candidate(core, lang) {
-                let options = sp.suggest(lang, core);
-                if let Some(r) = crate::typo::pick(core, &options) {
-                    typo = Some((swap(0, format!("{pre}{r}{post}")), r));
-                }
-            }
-        }
-        if let Some((t, r)) = typo {
+            // слово с заглавной посреди предложения — скорее имя: не трогаем
+            let name = core.chars().next().is_some_and(char::is_uppercase) && !crate::typo::sentence_start(&prev);
+            if fix.is_none()
+                && TYPOS.load(Ordering::Relaxed)
+                && typo_like
+                && !name
+                && crate::typo::candidate(core, lang)
+                && !self.ignored.contains(&core.to_lowercase())
             {
-                let mut b = lock(&BUF);
-                if b.gen != gen {
-                    return;
+                let options = sp.suggest(lang, core);
+                fix = crate::typo::auto_pick(core, &options).map(|r| swap(0, format!("{pre}{r}{post}")));
+            }
+            if let Some(f) = fix {
+                if may_show(fg) {
+                    self.replace(gen, f);
                 }
-                b.typo = Some(t);
+                return;
             }
-            if may_show(fg) {
-                self.show(fg, &format!("Tab → {r}"), TYPO_FOR);
-            }
-            return;
         }
         match run {
             Some(r) if r.ready() => {
+                let auto = LAYOUT_AUTO.load(Ordering::Relaxed) && !lock(&BUF).no_layout;
                 if may_show(fg) {
-                    self.show(fg, "Tab", PAW_FOR);
+                    if auto {
+                        self.fix_layout(true);
+                    } else {
+                        self.show(fg, "Tab", PAW_FOR);
+                    }
                 }
             }
             None if PAW.load(Ordering::Relaxed) => self.hide(),
@@ -873,6 +923,7 @@ impl Work {
     /// нажатия пользователя перехват видит раньше, чем наши.
     fn replace(&mut self, gen: u64, sw: Swap) {
         self.hide();
+        let mut g = Guard::new();
         let mut b = lock(&BUF);
         if b.gen != gen || b.keys.len() < sw.start + sw.len {
             return;
@@ -885,17 +936,18 @@ impl Work {
         let erase = b.keys.len() - sw.start;
         b.keys.clear();
         b.chain.clear();
-        b.typo = None;
         b.gen += 1;
+        // вернуть можно, пока после исправленного только пробел
+        b.undo = (rest == " ").then(|| Undo { was: sw.was.clone(), now: sw.text.clone(), layout: None });
         let mut inputs: Vec<INPUT> = Vec::new();
         for _ in 0..erase {
             inputs.push(vk_input(VK_BACK, false));
             inputs.push(vk_input(VK_BACK, true));
         }
         push_text(&mut inputs, &format!("{}{rest}", sw.text));
-        // под замком: новое нажатие не встрянет между снимком и заменой
-        send(&inputs);
+        g.send(&mut inputs);
         drop(b);
+        drop(g);
         note_main(NOTE_FIXED);
     }
 
@@ -925,37 +977,83 @@ impl Work {
 
     /// Tab при лапке: стереть неправильные слова, напечатать правильные, сменить раскладку.
     fn fix(&mut self) {
+        self.fix_layout(false);
+    }
+
+    /// Неправильная раскладка: стереть, напечатать правильно, сменить раскладку.
+    /// Сам (`auto`) — с возможностью вернуть Backspace'ом.
+    fn fix_layout(&mut self, auto: bool) {
         self.hide();
-        let (seg, to, fg) = {
-            let mut b = lock(&BUF);
-            let Some(r) = b.chain.run else {
-                let (gen, typo) = (b.gen, b.typo.take());
-                drop(b);
-                if let Some(t) = typo {
-                    self.replace(gen, t);
-                }
-                return;
-            };
-            b.chain.clear();
-            let seg: Vec<Key> = b.keys.get(r.start..).map(|s| s.to_vec()).unwrap_or_default();
-            let fg = b.fg as HWND;
-            b.keys.clear();
-            b.gen += 1;
-            (seg, r.to, fg)
-        };
+        let mut g = Guard::new();
+        let mut b = lock(&BUF);
+        let Some(r) = b.chain.run else { return };
+        b.chain.clear();
+        let seg: Vec<Key> = b.keys.get(r.start..).map(|s| s.to_vec()).unwrap_or_default();
+        let fg = b.fg as HWND;
+        b.keys.clear();
+        b.gen += 1;
         if seg.is_empty() {
             return;
         }
+        let to = r.to;
+        let was: String = seg.iter().map(|k| k.ch()).collect();
         let text = fixed_text(&seg, to);
+        b.undo = (auto && was.ends_with(' ') && text.ends_with(' ')).then(|| Undo {
+            was: was.trim_end_matches(' ').to_string(),
+            now: text.trim_end_matches(' ').to_string(),
+            layout: Some(to.other()),
+        });
         let mut inputs: Vec<INPUT> = Vec::new();
         for _ in 0..seg.len() {
             inputs.push(vk_input(VK_BACK, false));
             inputs.push(vk_input(VK_BACK, true));
         }
         push_text(&mut inputs, &text);
-        send(&inputs);
+        g.send(&mut inputs);
+        drop(b);
+        // раскладку — до того, как допечатаем придержанное: оно уже в нужной
         switch_layout(fg, to);
+        drop(g);
         note_main(NOTE_FIXED);
+    }
+
+    /// Backspace сразу после исправления: пробел он уже стёр, возвращаем слово.
+    fn undo(&mut self) {
+        let mut g = Guard::new();
+        let (u, fg) = {
+            let mut b = lock(&BUF);
+            let Some(u) = b.undo_now.take() else { return };
+            if u.layout.is_some() {
+                b.no_layout = true;
+            }
+            (u, b.fg as HWND)
+        };
+        let mut inputs: Vec<INPUT> = Vec::new();
+        for _ in 0..u.now.chars().count() {
+            inputs.push(vk_input(VK_BACK, false));
+            inputs.push(vk_input(VK_BACK, true));
+        }
+        push_text(&mut inputs, &u.was);
+        g.send(&mut inputs);
+        if let Some(l) = u.layout {
+            switch_layout(fg, l);
+            drop(g);
+        } else {
+            // слово правильное для тебя — больше не трогаем (до перезапуска котика)
+            self.ignored.insert(crate::typo::split(&u.was).1.to_lowercase());
+        }
+    }
+
+    /// Исправить выделенный текст целиком: раскладку, опечатки, мелочи.
+    fn fix_selection(&mut self) {
+        if self.speller.is_none() {
+            self.speller = Speller::new();
+        }
+        let Some(sp) = self.speller.as_mut() else { return };
+        with_selection(|text| {
+            let out = crate::typo::fix_text(text, sp);
+            (out != text).then_some((out, None))
+        });
     }
 
     fn draw_paw(&mut self, fg: HWND, label: &str) {
@@ -1044,6 +1142,23 @@ impl Work {
                 }
             }
         }
+        let want = if on { *lock(&FIX_HOTKEY) } else { None };
+        if want != self.fix_hotkey {
+            unsafe {
+                if self.fix_hotkey.is_some() {
+                    UnregisterHotKey(null_mut(), FIX_HOTKEY_ID);
+                }
+                self.fix_hotkey = None;
+                FIX_OK.store(0, Ordering::Relaxed);
+                if let Some(c) = want {
+                    let ok = RegisterHotKey(null_mut(), FIX_HOTKEY_ID, c.mods | MOD_NOREPEAT, c.vk) != 0;
+                    FIX_OK.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+                    if ok {
+                        self.fix_hotkey = Some(c);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1074,6 +1189,87 @@ fn may_show(fg: HWND) -> bool {
 
 /// Метка своих нажатий: их перехват пропускает.
 const OWN: usize = 0xC1A7_5317;
+/// Последнее из своих нажатий исправления: дошло до перехвата — исправление напечатано.
+const OWN_END: usize = 0xC1A7_5318;
+/// Придержанные нажатия пользователя, которые котик допечатывает после исправления.
+const REPLAY: usize = 0xC1A7_5319;
+
+/// Идёт исправление: новые нажатия придерживаем, иначе при быстром наборе
+/// буква вклинится в середину («апривет»).
+static INFLIGHT: AtomicBool = AtomicBool::new(false);
+static END_SEEN: AtomicBool = AtomicBool::new(false);
+/// Придержанное: (клавиша, Shift).
+static HELD: Mutex<Vec<(u16, bool)>> = Mutex::new(Vec::new());
+
+/// Пока жив — нажатия пользователя придерживаются; умирая, ждёт, пока своё
+/// напечатается, и допечатывает придержанное в том же порядке.
+struct Guard {
+    sent: bool,
+}
+
+impl Guard {
+    fn new() -> Guard {
+        lock(&HELD).clear();
+        END_SEEN.store(false, Ordering::Relaxed);
+        INFLIGHT.store(true, Ordering::Relaxed);
+        Guard { sent: false }
+    }
+
+    /// Отправить свои нажатия; последнее помечено, чтобы знать, когда они прошли.
+    fn send(&mut self, inputs: &mut [INPUT]) {
+        if let Some(last) = inputs.last_mut() {
+            last.Anonymous.ki.dwExtraInfo = OWN_END;
+            self.sent = true;
+        }
+        send(inputs);
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if self.sent {
+            let t = Instant::now();
+            while !END_SEEN.load(Ordering::Relaxed) && t.elapsed() < Duration::from_millis(400) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        // допечатать придержанное; пока допечатываем, новое тоже придерживается
+        loop {
+            let held: Vec<(u16, bool)> = std::mem::take(&mut *lock(&HELD));
+            if held.is_empty() {
+                INFLIGHT.store(false, Ordering::Relaxed);
+                // успело прийти между «пусто» и «выключили» — допечатать без очереди
+                let late: Vec<(u16, bool)> = std::mem::take(&mut *lock(&HELD));
+                replay(&late);
+                break;
+            }
+            replay(&held);
+        }
+    }
+}
+
+/// Нажать придержанные клавиши как пользователь (перехват запишет их в слово).
+fn replay(keys: &[(u16, bool)]) {
+    let shift_now = unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0;
+    let mut inputs = Vec::new();
+    for &(vk, shift) in keys {
+        let mut push = |vk: u16, up: bool| {
+            let mut i = vk_input(vk, up);
+            i.Anonymous.ki.dwExtraInfo = REPLAY;
+            inputs.push(i);
+        };
+        let wrap = shift && !shift_now;
+        if wrap {
+            push(VK_SHIFT, false);
+        }
+        push(vk, false);
+        push(vk, true);
+        if wrap {
+            push(VK_SHIFT, true);
+        }
+    }
+    send(&inputs);
+}
 
 fn vk_input(vk: u16, up: bool) -> INPUT {
     let mut i: INPUT = unsafe { std::mem::zeroed() };
@@ -1222,6 +1418,15 @@ pub(crate) fn clipboard_set(text: &str) {
 
 /// Сочетание для выделенного: копируем выделение, переводим, печатаем вместо него.
 fn convert_selection() {
+    with_selection(|text| {
+        let from = guess_lang(text);
+        Some((convert(text, from), Some(from.other())))
+    });
+}
+
+/// Взять выделенный текст (через буфер обмена), заменить тем, что вернёт `f`
+/// (и сменить раскладку, если просит), буфер обмена вернуть как был.
+fn with_selection(f: impl FnOnce(&str) -> Option<(String, Option<Lang>)>) {
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
     let fg = unsafe { GetForegroundWindow() };
     if GAME.load(Ordering::Relaxed) || focused_password(fg) {
@@ -1249,15 +1454,17 @@ fn convert_selection() {
         return; // ничего не выделено
     }
     let text = clipboard_get().unwrap_or_default();
-    if !text.trim().is_empty() && text.chars().count() <= 2000 {
-        let from = guess_lang(&text);
-        let out = convert(&text, from);
-        let mut inputs = Vec::new();
-        push_text(&mut inputs, &out);
-        send(&inputs);
-        switch_layout(fg, from.other());
-        lock(&BUF).reset();
-        note_main(NOTE_FIXED);
+    if !text.trim().is_empty() && text.chars().count() <= 5000 {
+        if let Some((out, layout)) = f(&text) {
+            let mut inputs = Vec::new();
+            push_text(&mut inputs, &out);
+            send(&inputs);
+            if let Some(l) = layout {
+                switch_layout(fg, l);
+            }
+            lock(&BUF).reset();
+            note_main(NOTE_FIXED);
+        }
     }
     // буфер обмена — как было
     std::thread::sleep(Duration::from_millis(150));
@@ -1299,8 +1506,25 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         let k = &*(lp as *const KBDLLHOOKSTRUCT);
         // искусственные нажатия (свои, программ-автонаборщиков) не считаем;
         // тестовому котику (своя папка настроек) чужие можно — так его проверяют
-        let injected = k.flags & LLKHF_INJECTED != 0 && (k.dwExtraInfo == OWN || !TEST.load(Ordering::Relaxed));
+        let extra = k.dwExtraInfo;
+        let injected = k.flags & LLKHF_INJECTED != 0 && extra != REPLAY && (extra == OWN || extra == OWN_END || !TEST.load(Ordering::Relaxed));
         let down = wp as u32 == WM_KEYDOWN || wp as u32 == WM_SYSKEYDOWN;
+        if extra == OWN_END {
+            END_SEEN.store(true, Ordering::Relaxed);
+        }
+        // котик исправляет слово — нажатие придержим и допечатаем следом
+        if !injected && extra != REPLAY && INFLIGHT.load(Ordering::Relaxed) {
+            let modifier = matches!(k.vkCode, 0x10 | 0x11 | 0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5);
+            let chord = [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|v| GetAsyncKeyState(*v as i32) < 0);
+            if !modifier && !chord {
+                if down {
+                    if let Ok(mut q) = HELD.try_lock() {
+                        q.push((k.vkCode as u16, GetAsyncKeyState(VK_SHIFT as i32) < 0));
+                    }
+                }
+                return 1;
+            }
+        }
         if !injected && COUNT.load(Ordering::Relaxed) {
             let (slot, bit) = ((k.vkCode as usize / 64) & 3, 1u64 << (k.vkCode % 64));
             let was = if down { KEY_HELD[slot].fetch_or(bit, Ordering::Relaxed) } else { KEY_HELD[slot].fetch_and(!bit, Ordering::Relaxed) };
@@ -1476,7 +1700,7 @@ fn work_main() {
         let paw = CreateWindowExW(ex, cls.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null());
         SetTimer(paw, T_IDLE, 30_000, None);
         SetTimer(paw, T_WATCH, 3000, None);
-        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None, ping: None, rehooked: None, logged: [None; 2] }));
+        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None, ping: None, rehooked: None, logged: [None; 2], ignored: Default::default(), fix_hotkey: None }));
         with_work(|w| w.sync());
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -1495,6 +1719,12 @@ fn work_main() {
                         with_work(|w| w.sync());
                     }
                     WM_HOTKEY if m.wParam as i32 == HOTKEY_ID => convert_selection(),
+                    WM_HOTKEY if m.wParam as i32 == FIX_HOTKEY_ID => {
+                        with_work(|w| w.fix_selection());
+                    }
+                    M_UNDO => {
+                        with_work(|w| w.undo());
+                    }
                     _ => {}
                 }
                 continue;

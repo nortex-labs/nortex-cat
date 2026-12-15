@@ -155,6 +155,102 @@ pub fn sure(core: &str, suggestions: &[String]) -> Option<String> {
     (core.chars().count() >= 4 && best.1 <= 10 && clear).then(|| best.0.clone())
 }
 
+/// Вариант, который котик ставит сам, пока печатаешь: слово от четырёх букв,
+/// одна правдоподобная ошибка, и лучший вариант не делит первое место с другим
+/// (или делит, но его же первым предлагает Windows: «alot» → «a lot»).
+pub fn auto_pick(core: &str, suggestions: &[String]) -> Option<String> {
+    if core.chars().count() < 4 {
+        return None;
+    }
+    let r = rank(core, suggestions);
+    let best = r.first()?;
+    if best.1 > 12 {
+        return None;
+    }
+    let first = suggestions.first().map(|s| match_case(core, s));
+    let clear = r.get(1).is_none_or(|s| s.1 > best.1) || first.as_deref() == Some(best.0.as_str());
+    clear.then(|| best.0.clone())
+}
+
+/// Начало предложения: поле только началось или перед словом «.!?».
+pub fn sentence_start(prev: &str) -> bool {
+    let t = prev.trim_end();
+    t.is_empty() || t.ends_with(['.', '!', '?'])
+}
+
+/// Словарь: есть ли слово и как его исправить.
+pub trait Dict {
+    fn ok(&mut self, lang: Lang, word: &str) -> bool;
+    fn suggest(&mut self, lang: Lang, word: &str) -> Vec<String>;
+}
+
+/// Исправить готовый текст целиком (выделенное): раскладку, опечатки, мелочи.
+/// Тут можно смелее, чем при наборе: человек сам попросил и видит результат.
+pub fn fix_text(text: &str, d: &mut dyn Dict) -> String {
+    use crate::switcher::{convert, guess_lang, judge, short_kind, ShortKind, Verdict};
+    // слова и промежутки между ними
+    let mut parts: Vec<(bool, String)> = Vec::new();
+    for ch in text.chars() {
+        let word = !ch.is_whitespace();
+        match parts.last_mut() {
+            Some((w, s)) if *w == word => s.push(ch),
+            _ => parts.push((word, ch.to_string())),
+        }
+    }
+    let verdicts: Vec<Option<(Lang, Verdict)>> = parts
+        .iter()
+        .map(|(w, s)| {
+            w.then(|| {
+                let l = guess_lang(s);
+                (l, judge(s, l, |a, b| d.ok(a, b)))
+            })
+        })
+        .collect();
+    let words: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].0).collect();
+    let wrong = |k: usize| matches!(verdicts[k], Some((_, Verdict::Wrong(_))));
+    let mut out = String::new();
+    for (i, (w, s)) in parts.iter().enumerate() {
+        if !w {
+            out.push_str(s);
+            continue;
+        }
+        let Some((lang, v)) = verdicts[i] else { continue };
+        let (mut t, mut tl) = (s.clone(), lang);
+        match v {
+            Verdict::Wrong(to) => {
+                t = convert(s, lang);
+                tl = to;
+            }
+            // «b» рядом со словами в неправильной раскладке — это «и»
+            Verdict::Short => {
+                let pos = words.iter().position(|&k| k == i).unwrap_or(0);
+                let near = [pos.checked_sub(1), Some(pos + 1)].into_iter().flatten().filter_map(|p| words.get(p)).any(|&k| wrong(k));
+                if near && short_kind(s, lang) == ShortKind::Word {
+                    t = convert(s, lang);
+                    tl = lang.other();
+                }
+            }
+            Verdict::Odd | Verdict::Unknown => {
+                let (pre, core, post) = split(s);
+                if candidate(core, lang) {
+                    if let Some(r) = pick(core, &d.suggest(lang, core)) {
+                        t = format!("{pre}{r}{post}");
+                    }
+                }
+            }
+            Verdict::Right => {}
+        }
+        if let Some((back, nt)) = tidy(&out, &t, tl, |a, b| d.ok(a, b)) {
+            for _ in 0..back {
+                out.pop();
+            }
+            t = nt;
+        }
+        out.push_str(&t);
+    }
+    out
+}
+
 /// Мелочи после законченного слова. `prev` — текст поля до слова, `token` — слово
 /// со знаками. Ответ: сколько знаков перед словом заменить вместе с ним и на что.
 pub fn tidy(prev: &str, token: &str, lang: Lang, mut ok: impl FnMut(Lang, &str) -> bool) -> Option<(usize, String)> {
@@ -259,6 +355,44 @@ mod tests {
         assert!(!candidate("НАСА", Lang::Ru));
         assert!(!candidate("ab", Lang::En));
         assert!(!candidate("abc1", Lang::En));
+    }
+
+    struct Fake;
+    impl Dict for Fake {
+        fn ok(&mut self, l: Lang, w: &str) -> bool {
+            let w = w.to_lowercase();
+            match l {
+                Lang::Ru => ["привет", "как", "дела", "и", "поиграй", "сделать", "надо", "это", "тест"].contains(&w.as_str()),
+                Lang::En => ["steam", "hello", "i", "think"].contains(&w.as_str()),
+            }
+        }
+        fn suggest(&mut self, _: Lang, w: &str) -> Vec<String> {
+            match w {
+                "зделать" => vec!["заделать".into(), "сделать".into()],
+                "приет" => vec!["преет".into(), "привет".into()],
+                _ => vec![],
+            }
+        }
+    }
+
+    #[test]
+    fn fixes_whole_text() {
+        assert_eq!(fix_text("ghbdtn? rfr ltkf", &mut Fake), "привет, как дела");
+        assert_eq!(fix_text("Steam b gjbuhfq", &mut Fake), "Steam и поиграй");
+        assert_eq!(fix_text("надо зделать это - тест", &mut Fake), "надо сделать это — тест");
+        assert_eq!(fix_text("приет\ni think", &mut Fake), "привет\nI think");
+        assert_eq!(fix_text("hello", &mut Fake), "hello");
+    }
+
+    #[test]
+    fn auto_picks_only_clear_cases() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(auto_pick("приет", &s(&["преет", "прият", "приют", "привет"])).as_deref(), Some("привет"));
+        assert_eq!(auto_pick("зделать", &s(&["заделать", "сделать"])).as_deref(), Some("сделать"));
+        assert_eq!(auto_pick("alot", &s(&["a lot", "allot", "alto"])).as_deref(), Some("a lot"));
+        assert_eq!(auto_pick("пожалуста", &s(&["пожалуйста", "пожал уста"])).as_deref(), Some("пожалуйста"));
+        assert_eq!(auto_pick("кек", &s(&["как"])), None, "три буквы — не трогаем");
+        assert!(sentence_start("") && sentence_start("конец. ") && !sentence_start("привет "));
     }
 
     #[test]

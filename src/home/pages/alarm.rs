@@ -55,10 +55,9 @@ impl Home {
         self.key_capture = on;
         if on {
             // на «Инструментах» кнопка сама сказала, для чего (2 или 3)
-            match self.page {
-                Page::Switch => self.capture_for = 1,
-                Page::Tools => {}
-                _ => self.capture_for = 0,
+            // на «Мяу-свитчере» и «Инструментах» кнопка сама сказала, для чего
+            if !matches!(self.page, Page::Switch | Page::Tools) {
+                self.capture_for = 0;
             }
         }
         if self.capture_for == 0 {
@@ -115,6 +114,9 @@ impl Home {
         if let Some((_, _, c)) = crate::app::sw_state().filter(|_| what != 1) {
             taken.push((c, "Мяу-свитчера"));
         }
+        if let Some(fx) = crate::app::sw_fix_combo().filter(|_| what != 4) {
+            taken.push((fx, "«Исправить выделенное»"));
+        }
         if let Some((pk, ok)) = crate::app::tool_keys() {
             if what != 2 {
                 taken.push((pk, "Пипетки"));
@@ -126,7 +128,7 @@ impl Home {
         let verdict = check(combo, &taken);
         let note = |h: &mut Home, n: (String, bool)| match what {
             0 => h.voice_note = n,
-            1 => h.sw_note = n,
+            1 | 4 => h.sw_note = n,
             _ => h.tool_note = n,
         };
         if let Verdict::No(m) = &verdict {
@@ -137,6 +139,7 @@ impl Home {
         let r = match what {
             0 => crate::app::set_voice_hotkey(combo),
             1 => crate::app::set_switch_hotkey(combo),
+            4 => crate::app::set_fix_hotkey(combo),
             n => crate::app::set_tool_hotkey(n == 3, combo),
         };
         match r {

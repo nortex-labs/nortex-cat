@@ -15,14 +15,18 @@ impl Home {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let mut y = self.header(c, x0, "Мяу-свитчер", "Котик замечает неправильную раскладку и опечатки и исправляет их по Tab.");
+        let mut y = self.header(c, x0, "Мяу-свитчер", "Котик исправляет опечатки и неправильную раскладку, пока ты печатаешь.");
         let (gap, pad) = (p(14), p(16));
         let tw = cw - 2 * pad;
         let (small, body) = (self.fonts.small, self.fonts.body);
         let (on, skip, combo) = self.sw.clone();
 
         // включатель, как работает, поле для пробы
-        let how = "Пишешь «ghbdtn» вместо «привет» — у курсора появляется лапка с «Tab». Нажми Tab: котик сотрёт неправильные слова, напечатает правильные и переключит раскладку. Без лапки Tab работает как обычно.";
+        let how = if self.sw_opts.2 {
+            "Пишешь «ghbdtn» вместо «привет» — котик сам сотрёт неправильные слова, напечатает правильные и переключит раскладку. Не то — нажми Backspace сразу после: вернёт как было."
+        } else {
+            "Пишешь «ghbdtn» вместо «привет» — у курсора появляется лапка с «Tab». Нажми Tab: котик сотрёт неправильные слова, напечатает правильные и переключит раскладку. Без лапки Tab работает как обычно."
+        };
         let dict = crate::switcher::dictionaries();
         let dict_msg = "В Windows нет словаря русского или английского языка — котику нечем проверять слова. Добавь язык в «Параметрах».";
         let dict_h = if dict == Some(false) { para_h(dict_msg, small, tw) + p(48) } else { 0 };
@@ -52,8 +56,9 @@ impl Home {
 
         // опечатки и мелочи
         let rows = [
-            (Hit::SwTypos, "Опечатки", "«приет» → у курсора лапка «Tab → привет». Вариант — из словаря Windows.", self.sw_opts.0),
-            (Hit::SwAuto, "Мелочи — сразу, без лапки", "Пробел после запятой, заглавная после точки, «i» → «I», тире вместо дефиса и опечатки, где вариант один («recieve» → «receive»).", self.sw_opts.1),
+            (Hit::SwTypos, "Опечатки — сами", "Пока печатаешь: «приет» → «привет», «зделать» → «сделать». Короткие слова и имена с заглавной не трогает. Не то — Backspace сразу после: вернёт и больше это слово не тронет.", self.sw_opts.0),
+            (Hit::SwAuto, "Мелочи — сами", "Пробел после запятой, заглавная после точки, «i» → «I», тире вместо дефиса.", self.sw_opts.1),
+            (Hit::SwLayoutAuto, "Раскладка — сама, без Tab (проба)", "«ghbdtn» сразу станет «привет», без лапки. Не то — Backspace сразу после вернёт как было.", self.sw_opts.2),
         ];
         let sw_w = tw - p(60);
         let hs: Vec<i32> = rows.iter().map(|r| p(44) + para_h(r.2, small, sw_w)).collect();
@@ -101,6 +106,28 @@ impl Home {
             para(c, &note.0, small, x0 + pad, yy, tw, if note.1 { self.pal.warn } else { self.pal.accent });
         }
         y += h2 + gap;
+
+        // исправить выделенное
+        let fix = crate::app::sw_fix_combo().or_else(|| crate::keys::Combo::parse(crate::config::DEFAULT_FIX_KEY));
+        let fix_text = fix.map_or_else(String::new, |c| c.text());
+        let fcap = self.key_capture && self.capture_for == 4;
+        let fbusy = crate::switcher::fix_hotkey_ok() == Some(false);
+        let fline = if fcap {
+            "Нажми новое сочетание. Esc — отмена.".to_string()
+        } else if fbusy {
+            format!("{fix_text} уже занято другой программой — выбери другое сочетание.")
+        } else {
+            "Выдели готовый текст и нажми — котик исправит в нём опечатки, раскладку и мелочи разом.".to_string()
+        };
+        let hf = p(74) + para_h(&fline, small, tw) + p(14);
+        card(c, &self.pal, x0, y, cw, hf, dpi);
+        text(c, &format!("Исправить выделенное: {fix_text}"), self.fonts.bold, x0 + pad, y + p(12), self.pal.text);
+        text_w(c, "Опечатки, раскладка и мелочи в готовом тексте", small, x0 + pad, y + p(33), tw - p(180), self.pal.sub);
+        let flabel = if fcap { "Жду сочетание…" } else { "Сменить сочетание" };
+        self.button(c, x0 + cw - pad - p(160), y + p(14), p(160), p(32), flabel, fcap, Hit::SwFixKey);
+        c.fill_rect(x0 + pad, y + p(62), tw, 1, self.pal.border);
+        para(c, &fline, small, x0 + pad, y + p(74), tw, if fcap { self.pal.accent } else if fbusy { self.pal.warn } else { self.pal.sub });
+        y += hf + gap;
 
         // где не работает
         let mut rows: Vec<(String, u32, bool)> = self.sw_seen.iter().map(|(e, n)| (e.clone(), *n, skip.contains(e))).collect();
