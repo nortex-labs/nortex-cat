@@ -38,6 +38,10 @@ function send(msg) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (msg && msg.kind === "music" && sender.tab) {
+    send({ ...msg, tab: sender.tab.id, browser: browserName() });
+    return;
+  }
   if (!msg || msg.kind !== "state" || !sender.tab) return;
   send({
     kind: "state",

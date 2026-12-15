@@ -26,6 +26,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("manifest.json", include_bytes!("../browser/manifest.json")),
     ("background.js", include_bytes!("../browser/background.js")),
     ("content.js", include_bytes!("../browser/content.js")),
+    ("music.js", include_bytes!("../browser/music.js")),
     ("icons/cat16.png", include_bytes!("../browser/icons/cat16.png")),
     ("icons/cat32.png", include_bytes!("../browser/icons/cat32.png")),
     ("icons/cat48.png", include_bytes!("../browser/icons/cat48.png")),
@@ -292,6 +293,13 @@ pub fn to_event(m: &Value) -> Option<Value> {
     let session = format!("web:{browser}:{tab}");
     match m["kind"].as_str()? {
         "hello" => Some(json!({"e": "__browser", "b": browser})),
+        // что играет на музыкальном сайте — для Плеера
+        "music" => {
+            let s = |k: &str, n: usize| m[k].as_str().unwrap_or("").chars().take(n).collect::<String>();
+            let art = s("art", 1000);
+            let art = if art.starts_with("https://") { art } else { String::new() };
+            Some(json!({"e": "__music", "t": s("t", 200), "a": s("a", 200), "al": s("al", 200), "art": art, "pl": m["pl"].as_bool().unwrap_or(false), "b": browser, "tab": tab}))
+        }
         "closed" => Some(json!({"e": "SessionEnd", "s": session})),
         "state" => {
             let site = m["site"].as_str()?;
@@ -356,6 +364,8 @@ mod tests {
         assert_eq!(to_event(&json!({"kind": "closed", "tab": 3, "browser": "chrome"})).unwrap()["e"], "SessionEnd");
         assert_eq!(to_event(&json!({"kind": "hello", "browser": "edge"})).unwrap()["b"], "edge");
         assert!(to_event(&json!({"kind": "state", "site": "evil", "generating": true})).is_none());
+        let mu = to_event(&json!({"kind": "music", "t": "Хочешь?", "a": "Земфира", "art": "http://x/1.jpg", "pl": true, "tab": 7, "browser": "chrome"})).unwrap();
+        assert_eq!((mu["e"].as_str(), mu["t"].as_str(), mu["art"].as_str(), mu["pl"].as_bool(), mu["tab"].as_i64()), (Some("__music"), Some("Хочешь?"), Some(""), Some(true), Some(7)));
     }
 
     #[test]

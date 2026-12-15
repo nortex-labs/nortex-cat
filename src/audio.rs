@@ -957,6 +957,73 @@ pub fn active_pids(capture: bool) -> Vec<u32> {
     })
 }
 
+/// Плеер: громкость программы с этими exe (в микшере Windows, не всей системы)
+/// на `delta` (−1…1). Не нашли её звук — меняем тем, кто звучит сейчас.
+/// Возвращает новую громкость.
+pub fn app_volume(exes: &[String], delta: f32) -> Option<f32> {
+    ENUM.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            unsafe {
+                CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+                let mut p: P = null_mut();
+                if CoCreateInstance(&CLSID_MM_ENUM, null_mut(), CLSCTX_ALL, &IID_MM_ENUM, &mut p) >= 0 && !p.is_null() {
+                    *cell = Some(Com(p));
+                }
+            }
+        }
+        let en = cell.as_ref()?;
+        let me = std::process::id();
+        // (громкость, звучит ли, подходит ли по имени)
+        let mut all: Vec<(Com, bool, bool)> = Vec::new();
+        let mut names: HashMap<u32, String> = HashMap::new();
+        for (_, dev) in list_devices(en, RENDER) {
+            let Ok(mgr) = dev.activate(&IID_SESSION_MANAGER2) else { continue };
+            let Some(se) = mgr.get(5) else { continue };
+            let mut n = 0i32;
+            unsafe {
+                let count: unsafe extern "system" fn(P, *mut i32) -> HRESULT = method(se.0, 3);
+                count(se.0, &mut n);
+            }
+            for i in 0..n {
+                let ctl = unsafe {
+                    let mut c: P = null_mut();
+                    let f: unsafe extern "system" fn(P, i32, *mut P) -> HRESULT = method(se.0, 4);
+                    if f(se.0, i, &mut c) < 0 || c.is_null() {
+                        continue;
+                    }
+                    Com(c)
+                };
+                let state = ctl.u32(3).unwrap_or(2);
+                let pid = ctl.qi(&IID_SESSION_CONTROL2).and_then(|c2| c2.u32(14)).unwrap_or(0);
+                if state == 2 || pid == 0 || pid == me {
+                    continue;
+                }
+                let name = names
+                    .entry(pid)
+                    .or_insert_with(|| process_path(pid).and_then(|p| p.rsplit('\\').next().map(|s| s.to_lowercase())).unwrap_or_default())
+                    .clone();
+                let Some(vol) = ctl.qi(&IID_SIMPLE_VOLUME) else { continue };
+                all.push((vol, state == 1, exes.iter().any(|e| e.eq_ignore_ascii_case(&name))));
+            }
+        }
+        let mine: Vec<&Com> = if all.iter().any(|a| a.2) {
+            all.iter().filter(|a| a.2).map(|a| &a.0).collect()
+        } else {
+            all.iter().filter(|a| a.1).map(|a| &a.0).collect()
+        };
+        let base = mine.first()?.f32(4).unwrap_or(1.0);
+        let v = (base + delta).clamp(0.0, 1.0);
+        for s in mine {
+            s.set_f32(3, v);
+            if s.u32(6).unwrap_or(0) != 0 {
+                s.set_bool(5, false);
+            }
+        }
+        Some(v)
+    })
+}
+
 fn list_devices(en: &Com, flow: i32) -> Vec<(String, Com)> {
     let mut out = Vec::new();
     unsafe {

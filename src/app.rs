@@ -673,6 +673,7 @@ impl App {
         unsafe {
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
             SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            crate::plate::raise();
             if self.bubble.is_some() {
                 SetWindowPos(self.bubble_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
             }
@@ -699,6 +700,16 @@ impl App {
             self.last_hash = 0;
         }
         self.layout = layout;
+        // плашка плеера стоит на панели рядом с котиком и прячется вместе с ним
+        if self.cfg.toys.has(Toy::Player) {
+            let spot = self.layout.filter(|_| show).map(|l| crate::plate::Spot {
+                tb: RECT { left: l.tb_left, top: l.tb_top, right: l.tb_right, bottom: l.tb_bottom },
+                dpi: l.dpi,
+                cat: (l.x, l.w),
+                light: self.light,
+            });
+            crate::plate::frame(spot);
+        }
         if show != self.visible {
             self.visible = show;
             self.last_hash = 0;
@@ -1200,6 +1211,12 @@ impl App {
                 self.show_bubble("Расширение работает ✓", &format!("{name}: вижу ChatGPT, Claude и Gemini"), Face::Happy, 8);
             }
             home::browser_changed();
+        } else if v["e"] == "__music" {
+            // музыка со страницы: расширение подсказывает плееру
+            if self.cfg.toys.has(Toy::Player) {
+                crate::player::web_music(&v);
+            }
+            return;
         } else if v["e"] == "__home" {
             let page = page_code(v["p"].as_str().unwrap_or(""));
             unsafe { PostMessageW(self.hwnd, WM_APP_HOME, page, 0) };
@@ -1220,6 +1237,9 @@ impl App {
             let s: Vec<f32> = b.get(44..).unwrap_or(&[]).chunks(2).filter(|c| c.len() == 2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
             self.voice_recognize(s);
         } else {
+            if v["e"] == "SessionEnd" {
+                crate::player::web_closed(v["s"].as_str().unwrap_or(""));
+            }
             // без игрушки «Нейросети за работой» котик на Claude не смотрит
             if !self.cfg.toys.has(Toy::Claude) {
                 return;
@@ -3585,6 +3605,11 @@ impl App {
             Toy::Fleas | Toy::Week if on => crate::fleas::start(),
             Toy::Litter if on => crate::litter::start(),
             Toy::Drop => accept_drops(a.hwnd, on),
+            Toy::Player if on => crate::player::start(),
+            Toy::Player => {
+                crate::plate::close();
+                crate::player::stop();
+            }
             Toy::Keyboard => {
                 crate::awake::listen(a.hwnd, WM_APP_AWAKE, on);
                 if !on && crate::awake::is_on() {
@@ -3881,6 +3906,9 @@ pub fn run_with(demo: bool, open_home: bool) {
                 crate::litter::start();
             }
             crate::toys::publish(&a.cfg.toys);
+            if a.cfg.toys.has(Toy::Player) {
+                crate::player::start();
+            }
             a.mood.holidays = a.cfg.toys.has(Toy::Holidays);
             let token = if a.cfg.toys.has(Toy::Telegram) { a.cfg.tg_token.clone() } else { String::new() };
             crate::telegram::want_topics(a.cfg.tg_topics());

@@ -36,6 +36,8 @@ pub mod ocr;
 pub mod overlay;
 pub mod pdf;
 pub mod pick;
+pub mod plate;
+pub mod player;
 pub mod pins;
 pub mod remote;
 pub mod ring;
