@@ -896,7 +896,7 @@ impl App {
     /// до 6 раз). Звонок кончился без ответа (убрали, перебил другой) — убираем кнопки.
     /// Писать в Telegram сейчас: подключён, и (если просили) тебя нет за компьютером.
     fn tg_can(&self) -> bool {
-        crate::telegram::ready() && (!self.cfg.tg_away || mood::idle_secs() >= 60)
+        crate::telegram::ready() && (!self.cfg.tg_away || mood::idle_secs() >= TG_AWAY_SECS)
     }
 
     /// Claude закончил или ждёт тебя — в Telegram, с последним ответом и кнопкой «Ответить».
@@ -1075,8 +1075,8 @@ impl App {
         if st.1 >= crate::telegram::REPEATS || st.2.is_some_and(|t| t.elapsed() < crate::telegram::REPEAT_EVERY) {
             return;
         }
-        // «только когда меня нет»: минута без мыши и клавиатуры
-        if self.cfg.tg_away && mood::idle_secs() < 60 {
+        // «только когда меня нет»: 15 минут без мыши и клавиатуры
+        if self.cfg.tg_away && mood::idle_secs() < TG_AWAY_SECS {
             return;
         }
         let Some(item) = self.cfg.alarms.iter().find(|x| x.id == id) else { return };
@@ -2847,7 +2847,7 @@ pub(crate) fn test_ring(kind: crate::alarm::Kind) {
 
 // ---------------------------------------------------------------- Telegram
 
-const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\nНапиши «погода» — расскажу, что на улице сегодня; утром пришлю сам (время: «погода в 7:30»).\n\n🐾 Пульт (кнопка внизу или /menu) — скриншот, звук, буфер обмена, ссылка на компьютере, «Почему тормозит?», выключить.\nПришлёшь ссылку — открою её на компьютере.\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.\n\nУ каждого проекта Claude — своя ветка в этом чате: пиши в ветку, и текст уйдёт в его терминал.";
+const TG_HELLO: &str = "Мяу! Я котик с твоего компьютера.\n\nКогда зазвонит таймер, будильник или напоминание, напишу сюда и буду повторять, пока не нажмёшь «Сделал».\n\nМожно написать мне фразу — поставлю на компьютере:\n• через 20 мин чай\n• в 18:00 созвон\n• каждый час вода\n• завтра в 9 позвонить\n\nНапиши «погода» — расскажу, что на улице сегодня; утром пришлю сам (время: «погода в 7:30»).\n\n🐾 Пульт (кнопка внизу или /menu) — скриншот, звук, буфер обмена, ссылка на компьютере, «Почему тормозит?», выключить.\nПришлёшь ссылку — открою её на компьютере.\n\n/list — что стоит.\n/claude <проект> <задача> — Claude Code возьмётся за задачу на компьютере.\n\nНапишешь задачу обычными словами — спрошу «Отправить Claude?» и открою его на компьютере.\nВопросы Claude приходят с кнопками: ответить можно прямо отсюда.";
 
 /// Кнопки под сообщением Claude: «Да / Нет» на разрешение, «Одобрить» план,
 /// варианты вопроса — цифрой; «Ответить» — в общем чате. `no` — номер вопроса:
@@ -3023,8 +3023,15 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
                         home::alarms_changed();
                         format!("✅ {} «{}» — {}", it.kind.title(), it.label, it.when(crate::alarm::local_now()))
                     }
-                    Some(Err(e)) if e.to_lowercase().contains("например") => format!("🤔 {e}"),
-                    Some(Err(e)) => format!("🤔 {e}\n\nНапример: {}", crate::alarm::EXAMPLES),
+                    // не напоминание — похоже на задачу: спросить, отдать ли Claude
+                    Some(Err(e)) => match tg_task_kb(&text) {
+                        Some(kb) => {
+                            tg::send(&format!("Отправить Claude?\n\n«{text}»\n\nВыбери проект:"), kb);
+                            return;
+                        }
+                        None if e.to_lowercase().contains("например") => format!("🤔 {e}"),
+                        None => format!("🤔 {e}\n\nНапример: {}", crate::alarm::EXAMPLES),
+                    },
                     None => return,
                 },
             };
@@ -3051,11 +3058,17 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
             });
         }
         Incoming::Other { chat } if chat == mine => {
-            tg::send("Голосовые и стикеры не разбираю — напиши фразой, например «через 20 мин чай».", Kb::None);
+            tg::send("Голосовые и стикеры не разбираю. Нажми микрофон на клавиатуре телефона и надиктуй — придёт текстом, и я пойму: «через 20 мин чай» или задачу для Claude.", Kb::None);
         }
         Incoming::Button { chat, query, data, msg, .. } if chat == mine => {
             if let Some(key) = data.strip_prefix("c:") {
                 tg_claude_key(&query, key, msg);
+                return;
+            }
+            if let Some(key) = data.strip_prefix("t:") {
+                tg::answer(&query, "");
+                let text = tg_task_pick(key);
+                tg::edit_kb(msg, &text, Kb::None);
                 return;
             }
             if data == "cn" {
@@ -3236,6 +3249,46 @@ fn project_dir(project: &str, dir: &str) -> String {
         return dir.to_string();
     }
     Config::load().projects.into_iter().find(|p| p.name.eq_ignore_ascii_case(project) && std::path::Path::new(&p.path).is_dir()).map(|p| p.path).unwrap_or_default()
+}
+
+/// «Только когда тебя нет»: столько секунд без мыши и клавиатуры — значит, ушёл.
+const TG_AWAY_SECS: u64 = 15 * 60;
+
+/// Задача из чата ждёт, в какой проект её отдать.
+static TG_TASK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Кнопки «в какой проект отдать задачу» (None — Claude из Telegram выключен).
+fn tg_task_kb(text: &str) -> Option<crate::telegram::Kb> {
+    if !with_app(|a| a.cfg.tg_reply() && a.cfg.toys.has(Toy::Claude)).unwrap_or(false) {
+        return None;
+    }
+    *TG_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.trim().to_string());
+    let projects = Config::load().projects;
+    let mut rows: Vec<Vec<(String, String)>> = Vec::new();
+    for (i, p) in projects.iter().enumerate().filter(|(_, p)| std::path::Path::new(&p.path).is_dir()).take(8) {
+        rows.push(vec![(format!("📁 {}", p.name), format!("t:{i}"))]);
+    }
+    rows.push(vec![("🏠 Обычная папка".into(), "t:h".into()), ("✖️ Не надо".into(), "t:n".into())]);
+    Some(crate::telegram::Kb::Rows(rows))
+}
+
+/// Нажали проект под «Отправить Claude?»: открыть Claude с задачей.
+fn tg_task_pick(key: &str) -> String {
+    let Some(task) = TG_TASK.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return "Эта задача уже ушла или устарела — напиши её ещё раз.".into();
+    };
+    match key {
+        "n" => format!("Ладно, не отправляю: «{task}»"),
+        "h" => {
+            let dir = with_app(|a| a.cfg.start_dir.clone()).unwrap_or_default();
+            let dir = if dir.is_empty() { std::env::var("USERPROFILE").unwrap_or_default() } else { dir };
+            tg_launch("обычной папке", &dir, &task)
+        }
+        i => match i.parse::<usize>().ok().and_then(|i| Config::load().projects.get(i).cloned()) {
+            Some(p) => tg_launch(&p.name, &p.path, &task),
+            None => "Такого проекта больше нет.".into(),
+        },
+    }
 }
 
 /// Открыть Claude Code с задачей в папке проекта; ответ — что вышло.

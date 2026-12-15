@@ -208,7 +208,7 @@ pub fn send_project(project: &str, dir: &str, text: &str, kb: Kb, tag: Option<&s
 // ---------------------------------------------------------------- ветки
 
 /// Хочет ли человек ветки (переключатель на странице).
-static TOPICS_WANT: AtomicBool = AtomicBool::new(true);
+static TOPICS_WANT: AtomicBool = AtomicBool::new(false);
 /// Включены ли ветки у бота: 0 — не знаем, 1 — да, 2 — не вышло.
 static TOPICS_MODE: AtomicU32 = AtomicU32::new(0);
 static BOT_ID: AtomicI64 = AtomicI64::new(0);
@@ -500,6 +500,13 @@ fn poller() {
                     bot_id = me["id"].as_i64().unwrap_or(0);
                     BOT_ID.store(bot_id, Ordering::Relaxed);
                     TOPICS_MODE.store(if me["has_topics_enabled"].as_bool() == Some(true) { 1 } else { 0 }, Ordering::Relaxed);
+                    // веток больше нет: если бот остался с ними — выключаем, чтобы всё шло в один чат
+                    if me["has_topics_enabled"].as_bool() == Some(true) && !TOPICS_WANT.load(Ordering::Relaxed) {
+                        if api(&token, "setMySettings", &json!({"has_topics_enabled": false}), 15_000).is_ok() {
+                            TOPICS_MODE.store(0, Ordering::Relaxed);
+                            crate::mood::note("telegram: ветки выключены, всё в одном чате");
+                        }
+                    }
                     offset = load_offset(bot_id);
                     backoff = 5;
                     // список команд в меню «/» у поля ввода

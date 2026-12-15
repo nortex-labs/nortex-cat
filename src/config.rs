@@ -372,7 +372,8 @@ impl Config {
         self.tg_power && self.tg_remote
     }
     pub fn tg_topics(&self) -> bool {
-        self.tg_power && self.tg_topics
+        // ветки убраны: всё в одном чате (ответы на кнопки терялись в другой ветке)
+        false
     }
 
     pub fn load() -> Config {
