@@ -5,7 +5,7 @@ use crate::home::*;
 use crate::sensors::{Track, STEPS};
 
 /// Цвет с другой прозрачностью.
-fn alpha(c: u32, a: u32) -> u32 {
+pub(in crate::home) fn alpha(c: u32, a: u32) -> u32 {
     (c & 0x00FF_FFFF) | (a << 24)
 }
 
@@ -41,7 +41,7 @@ impl Home {
 
     /// Кольцо с неоновым свечением: дорожка, мягкий ореол и сама дуга.
     #[allow(clippy::too_many_arguments)]
-    fn ring(&self, c: &mut Canvas, cx: f32, cy: f32, r: f32, t: f32, frac: f32, col: u32) {
+    pub(in crate::home) fn ring(&self, c: &mut Canvas, cx: f32, cy: f32, r: f32, t: f32, frac: f32, col: u32) {
         c.arc(cx, cy, r, t, 1.0, self.pal.track);
         if frac > 0.0 {
             c.arc(cx, cy, r, t + self.p(7) as f32, frac, alpha(col, 0x14));
@@ -51,7 +51,7 @@ impl Home {
     }
 
     /// Карточка-кнопка: под курсором светлее, выбранная — в рамке цвета вкладки и светится.
-    fn pick_card(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, what: Hit, on: bool) {
+    pub(in crate::home) fn pick_card(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, what: Hit, on: bool) {
         let hot = self.hit(x, y, w, h, what);
         let r = self.p(16) as f32;
         if on {

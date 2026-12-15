@@ -2797,6 +2797,19 @@ pub(crate) fn remove_alarm(id: u64) {
     });
 }
 
+/// Отложить на `secs` секунд. У таймера растёт и длительность — кольцо не переполняется.
+pub(crate) fn postpone_alarm(id: u64, secs: i64) {
+    with_app(|a| {
+        if let Some(x) = a.cfg.alarms.iter_mut().find(|x| x.id == id) {
+            x.at += secs;
+            if x.kind == crate::alarm::Kind::Timer {
+                x.span += secs;
+            }
+            a.cfg.save();
+        }
+    });
+}
+
 pub(crate) fn set_alarm_sound(on: bool) {
     with_app(|a| {
         a.cfg.alarm_sound = on;

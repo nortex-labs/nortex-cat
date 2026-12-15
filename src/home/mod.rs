@@ -289,6 +289,9 @@ enum Hit {
     OpenDownloads,
     AlarmAdd,
     AlarmDel(u32),
+    /// Будильник: отложить на 5 минут; вставить пример фразы в поле.
+    AlarmPlus(u32),
+    AlarmEx(u8),
     AlarmSound,
     AlarmTry(u8),
     StartToggle(u16),
@@ -444,6 +447,7 @@ struct Fonts {
     num: HFONT,
     num_mid: HFONT,
     num_big: HFONT,
+    num_hero: HFONT,
 }
 
 impl Fonts {
@@ -463,13 +467,14 @@ impl Fonts {
             num: f("Cascadia Mono", 12, 600),
             num_mid: f("Cascadia Mono", 17, 700),
             num_big: f("Cascadia Mono", 22, 700),
+            num_hero: f("Cascadia Mono", 36, 700),
         }
     }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.icon, self.title, self.head, self.body, self.bold, self.small, self.big, self.mid, self.num, self.num_mid, self.num_big] {
+        for f in [self.icon, self.title, self.head, self.body, self.bold, self.small, self.big, self.mid, self.num, self.num_mid, self.num_big, self.num_hero] {
             unsafe { DeleteObject(f as _) };
         }
     }
@@ -2227,6 +2232,22 @@ fn click(hit: Hit) {
         Hit::AlarmDel(id) => {
             crate::app::remove_alarm(id as u64);
             alarms_changed();
+        }
+        Hit::AlarmPlus(id) => {
+            crate::app::postpone_alarm(id as u64, 300);
+            alarms_changed();
+        }
+        Hit::AlarmEx(i) => {
+            with_home(|h| {
+                if let Some(ex) = pages::ALARM_EXAMPLES.get(i as usize) {
+                    if !h.edit.is_null() {
+                        unsafe {
+                            SetWindowTextW(h.edit, wide(ex).as_ptr());
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(h.edit);
+                        }
+                    }
+                }
+            });
         }
         Hit::AlarmSound => {
             let on = with_home(|h| !h.alarm_sound).unwrap_or(true);

@@ -24,3 +24,4 @@ mod prefs;
 pub(in crate::home) use prefs::{moved, section_order};
 pub(in crate::home) use space::space_path;
 pub(in crate::home) use ai::toggle_agent;
+pub(in crate::home) use alarm::ALARM_EXAMPLES;
