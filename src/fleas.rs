@@ -160,6 +160,63 @@ pub fn boost(on: bool) {
     BOOST.store(on, Ordering::Relaxed);
 }
 
+/// Мурометр открыт: смотреть программы раз в 5 секунд, чтобы знать, кто грузил в пик.
+static WATCH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_watch(on: bool) {
+    shared();
+    WATCH.store(on, Ordering::Relaxed);
+}
+
+/// Кто больше всех ел в момент осмотра: по три программы на процессор, память, видеокарту и сеть.
+#[derive(Clone, Debug, Default)]
+pub struct Tops {
+    /// Секунды Unix.
+    pub at: u64,
+    pub cpu: Vec<(String, f32)>,
+    pub mem: Vec<(String, u64)>,
+    pub gpu: Vec<(String, f32)>,
+    /// Открытых соединений.
+    pub net: Vec<(String, u32)>,
+}
+
+/// Осмотры за последний час.
+static TOPS: Mutex<std::collections::VecDeque<Tops>> = Mutex::new(std::collections::VecDeque::new());
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn remember_tops(r: &Report) {
+    fn top3<T: Copy + PartialOrd + Default>(r: &Report, key: impl Fn(&Prog) -> T) -> Vec<(String, T)> {
+        let mut v: Vec<(String, T)> = r.progs.iter().map(|p| (p.name.clone(), key(p))).filter(|(_, k)| *k > T::default()).collect();
+        v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        v.truncate(3);
+        v
+    }
+    let t = Tops { at: unix_now(), cpu: top3(r, |p| p.cpu), mem: top3(r, |p| p.mem), gpu: top3(r, |p| p.gpu), net: top3(r, |p| p.net) };
+    if let Ok(mut q) = TOPS.lock() {
+        while q.front().is_some_and(|f| t.at.saturating_sub(f.at) > 3700) || q.len() > 2000 {
+            q.pop_front();
+        }
+        q.push_back(t);
+    }
+}
+
+/// Для снимков страницы: подложить готовый осмотр.
+#[doc(hidden)]
+pub fn preview_tops(t: Tops) {
+    if let Ok(mut q) = TOPS.lock() {
+        q.push_back(t);
+    }
+}
+
+/// Осмотр, ближайший к моменту `at` (не дальше полутора минут).
+pub fn tops_near(at: u64) -> Option<Tops> {
+    let q = TOPS.lock().ok()?;
+    q.iter().filter(|t| t.at.abs_diff(at) <= 90).min_by_key(|t| t.at.abs_diff(at)).cloned()
+}
+
 pub fn latest() -> Option<Report> {
     shared().report.lock().ok()?.clone()
 }
@@ -174,11 +231,13 @@ fn worker(s: Arc<Shared>) {
     loop {
         let t = Instant::now();
         let fast_now = || s.fast.load(Ordering::Relaxed) || BOOST.load(Ordering::Relaxed);
-        while t.elapsed() < wait && !fast_now() {
+        let watch = || WATCH.load(Ordering::Relaxed);
+        while t.elapsed() < if watch() { wait.min(Duration::from_secs(5)) } else { wait } && !fast_now() {
             std::thread::sleep(Duration::from_millis(250));
         }
         let fast = fast_now();
         let r = sc.scan(fast);
+        remember_tops(&r);
         if let Ok(mut g) = s.report.lock() {
             *g = Some(r);
         }
@@ -235,9 +294,10 @@ impl Scanner {
         let mut by_path: HashMap<String, Prog> = HashMap::new();
         let (mut seen, mut hidden) = (0, 0);
         let mut alive = Vec::new();
-        if fast && self.gpu.is_none() {
+        let gpu_on = fast || WATCH.load(Ordering::Relaxed);
+        if gpu_on && self.gpu.is_none() {
             self.gpu = crate::sensors::Pdh::new(&[("gpu", r"\GPU Engine(*)\Utilization Percentage")]);
-        } else if !fast {
+        } else if !gpu_on {
             self.gpu = None;
         }
         let gpu = self.gpu.as_ref().map_or_else(HashMap::new, |q| {

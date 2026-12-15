@@ -136,6 +136,43 @@ impl Canvas {
         }
     }
 
+    /// Дуга кольца толщиной `t` от 12 часов по часовой стрелке, `frac` — доля круга (0…1), концы круглые.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc(&mut self, cx: f32, cy: f32, r: f32, t: f32, frac: f32, c: u32) {
+        let frac = frac.clamp(0.0, 1.0);
+        if frac <= 0.0 || r <= 0.0 {
+            return;
+        }
+        let tau = std::f32::consts::TAU;
+        let sweep = frac * tau;
+        let ht = t / 2.0;
+        // концы дуги: начало сверху, конец — после поворота на sweep
+        let end = (cx + r * sweep.sin(), cy - r * sweep.cos());
+        let start = (cx, cy - r);
+        let ext = r + ht + 1.0;
+        for y in ((cy - ext).floor() as i32).max(0)..((cy + ext).ceil() as i32).min(self.h) {
+            for x in ((cx - ext).floor() as i32).max(0)..((cx + ext).ceil() as i32).min(self.w) {
+                let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                // угол от 12 часов по часовой
+                let mut a = px.atan2(-py);
+                if a < 0.0 {
+                    a += tau;
+                }
+                let d = if frac >= 1.0 || a <= sweep {
+                    ((px * px + py * py).sqrt() - r).abs()
+                } else {
+                    let ds = ((x as f32 + 0.5 - start.0).powi(2) + (y as f32 + 0.5 - start.1).powi(2)).sqrt();
+                    let de = ((x as f32 + 0.5 - end.0).powi(2) + (y as f32 + 0.5 - end.1).powi(2)).sqrt();
+                    ds.min(de)
+                };
+                let cov = (ht - d + 0.5).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(x, y, c, (cov * 255.0) as u32);
+                }
+            }
+        }
+    }
+
     /// Сглаженный эллипс с центром (cx, cy).
     pub fn ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: u32) {
         if rx <= 0.0 || ry <= 0.0 {

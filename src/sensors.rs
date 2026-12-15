@@ -100,6 +100,60 @@ pub struct History {
     pub down: VecDeque<f32>,
     pub up: VecDeque<f32>,
     pub gpu: HashMap<String, VecDeque<f32>>,
+    /// Графики Мурометра за минуту, 5 минут и час: «cpu», «ram», «down», «up», «gpu:<luid>».
+    pub tracks: HashMap<String, [Track; 3]>,
+}
+
+/// Шаг точки графика, секунды: минута по секунде, 5 минут по 5 секунд, час по минуте.
+pub const STEPS: [u64; 3] = [1, 5, 60];
+
+/// Ряд точек с шагом по времени: среднее за шаг, последняя точка — текущий, ещё не законченный шаг.
+#[derive(Clone, Debug, Default)]
+pub struct Track {
+    pub vals: VecDeque<f32>,
+    /// Номер шага последней точки (секунды Unix / шаг).
+    pub last: u64,
+    sum: f32,
+    n: u32,
+}
+
+impl Track {
+    pub fn add(&mut self, v: f32, now: u64, step: u64) {
+        let b = now / step;
+        if self.vals.is_empty() || b != self.last {
+            // пропущенные шаги (котик спал) — продолжаем последним значением, не больше графика
+            let gap = if self.vals.is_empty() { 0 } else { b.saturating_sub(self.last + 1).min(HISTORY as u64) };
+            let prev = self.vals.back().copied().unwrap_or(v);
+            for _ in 0..gap {
+                self.vals.push_back(prev);
+            }
+            self.vals.push_back(v);
+            self.last = b;
+            self.sum = v;
+            self.n = 1;
+        } else {
+            self.sum += v;
+            self.n += 1;
+            if let Some(x) = self.vals.back_mut() {
+                *x = self.sum / self.n as f32;
+            }
+        }
+        while self.vals.len() > HISTORY {
+            self.vals.pop_front();
+        }
+    }
+
+    /// Секунды Unix точки номер `i`.
+    pub fn time_of(&self, i: usize, step: u64) -> u64 {
+        (self.last - (self.vals.len() - 1 - i) as u64) * step
+    }
+}
+
+fn track(h: &mut History, key: &str, v: f32, now: u64) {
+    let t = h.tracks.entry(key.to_string()).or_default();
+    for (k, step) in STEPS.iter().enumerate() {
+        t[k].add(v, now, *step);
+    }
 }
 
 fn push(q: &mut VecDeque<f32>, v: f32) {
@@ -618,6 +672,14 @@ impl Sensors {
         for g in &s.gpus {
             push(h.gpu.entry(g.luid.clone()).or_default(), g.load);
         }
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        track(h, "cpu", s.cpu, unix);
+        track(h, "ram", s.ram_pct(), unix);
+        track(h, "down", s.net_down as f32, unix);
+        track(h, "up", s.net_up as f32, unix);
+        for g in &s.gpus {
+            track(h, &format!("gpu:{}", g.luid), g.load, unix);
+        }
         self.snap = s;
         &self.snap
     }
@@ -717,6 +779,20 @@ mod tests {
             ("0,0".to_string(), 150.0),
         ];
         assert_eq!(core_loads(&items), vec![100.0, 2.0, 10.0]);
+    }
+
+    #[test]
+    fn track_steps() {
+        let mut t = Track::default();
+        t.add(10.0, 100, 5);
+        t.add(30.0, 102, 5);
+        assert_eq!(t.vals, [20.0]);
+        t.add(50.0, 105, 5);
+        t.add(70.0, 120, 5);
+        // 110 и 115 пропущены — тянем последним значением
+        assert_eq!(t.vals, [20.0, 50.0, 50.0, 50.0, 70.0]);
+        assert_eq!(t.time_of(0, 5), 100);
+        assert_eq!(t.time_of(4, 5), 120);
     }
 
     #[test]

@@ -294,6 +294,10 @@ enum Hit {
     StartToggle(u16),
     StartDel(u16),
     StartBack(u16),
+    /// Мурометр: показать на графике, за сколько, кто грузил в пик.
+    MeterPick(u8),
+    MeterSeg(u8),
+    MeterPeak,
     /// Блохи: вкладка прожорливых (процессор, память, видеокарта, диск, сеть) и «Все программы».
     FleaTab(u8),
     FleaAll,
@@ -436,6 +440,10 @@ struct Fonts {
     small: HFONT,
     big: HFONT,
     mid: HFONT,
+    /// Цифры: моноширинный.
+    num: HFONT,
+    num_mid: HFONT,
+    num_big: HFONT,
 }
 
 impl Fonts {
@@ -452,13 +460,16 @@ impl Fonts {
             small: f("Segoe UI Variable Text", 12, 400),
             big: f("Segoe UI Variable Display", 30, 600),
             mid: f("Segoe UI Variable Display", 20, 600),
+            num: f("Cascadia Mono", 12, 600),
+            num_mid: f("Cascadia Mono", 17, 700),
+            num_big: f("Cascadia Mono", 22, 700),
         }
     }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.icon, self.title, self.head, self.body, self.bold, self.small, self.big, self.mid] {
+        for f in [self.icon, self.title, self.head, self.body, self.bold, self.small, self.big, self.mid, self.num, self.num_mid, self.num_big] {
             unsafe { DeleteObject(f as _) };
         }
     }
@@ -740,6 +751,11 @@ struct Home {
     start_confirm: Option<(String, Instant)>,
     start_note: String,
     removed: Vec<crate::autorun::Removed>,
+    /// Мурометр: что на большом графике (0 — процессор, 1 — память, 2–3 — видеокарты, 4 — сеть),
+    /// за сколько (номер в `sensors::STEPS`), открыт ли список «кто грузил» у пика.
+    meter_k: u8,
+    meter_seg: u8,
+    meter_peak: bool,
     /// Блохи: какая вкладка прожорливых, открыт ли полный список.
     flea_tab: u8,
     flea_all: bool,
@@ -1141,7 +1157,7 @@ impl Home {
         let room = (pin.is_some() as i32 + help as i32) * p(48) + p(4);
         let group = group_of(self.page);
         let title = group.map_or(title, |g| g.0);
-        let (_, th) = text_w(c, title, self.fonts.title, x, y, cw - room, self.pal.text);
+        let (_, th) = text_w(c, title, self.fonts.title, x, y, cw - room, self.pal.accent);
         let (_, mut sh) = text_w(c, sub, self.fonts.body, x, y + th, cw - room, self.pal.sub);
         // обе вкладки включены — переключатель между ними
         if let Some(g) = group.filter(|g| g.1.iter().all(|t| crate::toys::on_any_thread(t.2))) {
@@ -1263,6 +1279,7 @@ impl Home {
         self.sync_edit();
         let fleas_on = self.page == Page::Fleas && !self.hwnd.is_null() && unsafe { IsIconic(self.hwnd) } == 0;
         fleas::set_fast(fleas_on);
+        fleas::set_watch(self.page == Page::Meter && !self.hwnd.is_null() && unsafe { IsIconic(self.hwnd) } == 0);
         if fleas_on {
             self.fleas = fleas::latest();
             self.removed = crate::autorun::removed();
@@ -1598,6 +1615,9 @@ pub fn open(page: Option<Page>) {
             start_confirm: None,
             start_note: String::new(),
             removed: Vec::new(),
+            meter_k: 0,
+            meter_seg: 0,
+            meter_peak: false,
             flea_tab: 0,
             flea_all: false,
             auto_rows: Vec::new(),
@@ -1825,6 +1845,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 0;
         }
         WM_DESTROY => {
+            fleas::set_watch(false);
             if with_home(|h| h.key_capture).unwrap_or(false) {
                 crate::app::voice_capture(false);
             }
@@ -2289,6 +2310,17 @@ fn click(hit: Hit) {
                 h.invalidate();
             });
         }
+        Hit::MeterPick(_) | Hit::MeterSeg(_) | Hit::MeterPeak => {
+            with_home(|h| {
+                match hit {
+                    Hit::MeterPick(k) => h.meter_k = k,
+                    Hit::MeterSeg(i) => h.meter_seg = i,
+                    _ => {}
+                }
+                h.meter_peak = hit == Hit::MeterPeak && !h.meter_peak;
+                h.invalidate();
+            });
+        }
         Hit::FleaAll => {
             with_home(|h| {
                 h.flea_all = !h.flea_all;
@@ -2659,6 +2691,10 @@ pub fn render_page(
         start_confirm: None,
         start_note: String::new(),
         removed: Vec::new(),
+        meter_k: 0,
+        meter_seg: 0,
+        // снимок с открытым списком «кто грузил»
+        meter_peak: std::env::var_os("CLAUDECAT_PREVIEW_PEAK").is_some(),
         flea_tab: 0,
         flea_all: false,
         auto_rows: Vec::new(),
@@ -2712,7 +2748,9 @@ pub fn render_page(
     }
     let sprites = Sprites::new(px(58, dpi), px(30, dpi));
     h.cat = sprites.frame("idle", 0).map(clone_img);
-    let (w, hh) = (px(W, dpi), px(H, dpi));
+    // ширина окна для снимка: CLAUDECAT_PREVIEW_W=1280
+    let ww = std::env::var("CLAUDECAT_PREVIEW_W").ok().and_then(|v| v.parse().ok()).unwrap_or(W);
+    let (w, hh) = (px(ww, dpi), px(H, dpi));
     // первый проход меряет высоту содержимого, второй рисует во всю высоту
     let mut c = Canvas::new(w, hh, h.pal.bg);
     let bottom = match page {

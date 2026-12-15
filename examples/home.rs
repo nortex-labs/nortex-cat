@@ -8,7 +8,7 @@ use claudecat::canvas::Canvas;
 use claudecat::config::Overlay;
 use claudecat::home::{render_page, Page};
 use claudecat::litter::{OldFile, Pile, Report as Litter};
-use claudecat::sensors::{Battery, Disk, Gpu, History, Snapshot, HISTORY};
+use claudecat::sensors::{Battery, Disk, Gpu, History, Snapshot, HISTORY, STEPS};
 
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| ".".into());
@@ -58,6 +58,34 @@ fn main() {
         hist.gpu.entry("a".into()).or_default().push_back(8.0 + 4.0 * t.sin());
         hist.gpu.entry("b".into()).or_default().push_back(55.0 + 15.0 * (t * 0.8).sin());
     }
+    // графики за минуту, 5 минут и час: всплески раз в несколько минут
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for back in (0..3600u64).rev() {
+        let t = (3600 - back) as f32;
+        let bump = |c: f32, w: f32| (-(t - c).powi(2) / (2.0 * w * w)).exp();
+        let cpu = 22.0 + 6.0 * (t / 7.0).sin() + 3.0 * (t / 2.3).cos() + 48.0 * bump(3570.0, 4.0) + 30.0 * bump(3420.0, 20.0) + 40.0 * bump(1800.0, 90.0);
+        let vals = [
+            ("cpu", cpu),
+            ("ram", 64.0 + 3.0 * (t / 300.0).sin() + 4.0 * bump(3570.0, 30.0)),
+            ("gpu:a", 8.0 + 4.0 * (t / 5.0).sin()),
+            ("gpu:b", 55.0 + 15.0 * (t / 8.0).sin()),
+            ("down", ((1.5 + 1.2 * (t / 4.0).sin().max(0.0)) * 1048576.0) as f32),
+            ("up", ((0.1 + 0.08 * (t / 6.0).cos().abs()) * 1048576.0) as f32),
+        ];
+        for (k, v) in vals {
+            let tr = hist.tracks.entry(k.to_string()).or_default();
+            for (i, step) in STEPS.iter().enumerate() {
+                tr[i].add(v, now - back, *step);
+            }
+        }
+    }
+    claudecat::fleas::preview_tops(claudecat::fleas::Tops {
+        at: now - 30,
+        cpu: vec![("Браузер".into(), 41.0), ("Антивирус Windows".into(), 12.0), ("Telegram".into(), 4.0)],
+        mem: vec![("Браузер".into(), 3 << 30), ("Telegram".into(), 610 << 20), ("Проводник".into(), 280 << 20)],
+        gpu: vec![("Браузер".into(), 6.0)],
+        net: vec![("Браузер".into(), 38), ("Telegram".into(), 6)],
+    });
     let eye = Overlay { on: true, items: vec!["cpu".into(), "ram".into(), "gpu".into(), "gputemp".into(), "net".into(), "clock".into()], ..Default::default() };
     let dev = |name: &str, sub: &str, default: bool, level: f32| Dev { id: name.into(), name: name.into(), sub: sub.into(), default, calls: false, level };
     let app = |name: &str, volume: f32, muted: bool, level: f32, system: bool| App { key: name.into(), name: name.into(), icon: None, volume, muted, level, system };
