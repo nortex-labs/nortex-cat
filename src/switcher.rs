@@ -929,6 +929,8 @@ struct Work {
 /// Эффект над исправленным словом: где (как поняли по курсору) и когда начался.
 struct Fx {
     fg: HWND,
+    /// Исправленное слово: искорки — только если программа показывает ровно его.
+    text: String,
     /// Букв в исправленном и после него (до курсора).
     word: usize,
     after: usize,
@@ -1120,14 +1122,15 @@ impl Work {
         g.send(&mut inputs);
         drop(b);
         drop(g);
-        self.fx_start(fg, sw.text.chars().count(), rest.chars().count());
+        self.fx_start(fg, &sw.text, rest.chars().count());
         note_main(NOTE_TYPO);
     }
 
     /// Искорки над словом, которое котик только что исправил. Курсор ввода
     /// окно двигает не сразу — место берём на первом кадре, через 50 мс.
-    fn fx_start(&mut self, fg: HWND, word: usize, after: usize) {
-        self.fx_anim = Some(Fx { fg, word, after, place: None, caret: None, born: Instant::now(), t0: Instant::now() });
+    fn fx_start(&mut self, fg: HWND, text: &str, after: usize) {
+        let word = text.chars().count();
+        self.fx_anim = Some(Fx { fg, text: text.to_string(), word, after, place: None, caret: None, born: Instant::now(), t0: Instant::now() });
         unsafe { SetTimer(self.fx, T_FX, 40, None) };
     }
 
@@ -1160,19 +1163,14 @@ impl Work {
                 return;
             }
             a.t0 = Instant::now(); // анимация — с этого кадра
-            let (cx, top, bottom, dpi) = now;
+            let dpi = now.3;
             let pad = px(10, dpi);
-            // рамка самого слова — у программ с UI Automation (браузеры, чаты, WPF, Блокнот)
-            let (left, top, right, bottom) = match uia_box(a.fg, a.word + a.after, a.after) {
-                Some(b) if b.2 > b.0 && b.3 > b.1 => b,
-                _ => {
-                    let lh = (bottom - top).max(px(14, dpi));
-                    // ширину буквы не узнать — примерно полвысоты строки
-                    let cw = (lh as f32 * 0.46) as i32;
-                    let right = cx - cw * a.after as i32;
-                    let ww = (cw * a.word as i32).clamp(px(16, dpi), px(400, dpi));
-                    (right - ww, top, right, bottom)
-                }
+            // рамка самого слова — у программ с UI Automation (браузеры, чаты, WPF, Блокнот).
+            // Программа не показала ровно это слово — не угадываем место, искорок нет
+            let found = uia_box(a.fg, a.word + a.after, a.after, &a.text).or_else(|| edit_box(a.fg, a.word, a.after, &a.text));
+            let Some((left, top, right, bottom)) = found.filter(|b| b.2 > b.0 && b.3 > b.1) else {
+                self.fx_stop();
+                return;
             };
             let lh = (bottom - top).max(px(14, dpi));
             a.place = Some((left - pad, top - px(16, dpi), right - left + 2 * pad, lh + px(24, dpi), dpi));
@@ -1641,6 +1639,12 @@ fn star(c: &mut Canvas, x: f32, y: f32, r: f32, col: u32) {
 /// Старые программы без поддержки масштаба (Windows растягивает их сама)
 /// отдают курсор в своих точках — переводим в настоящие точки экрана.
 fn caret_rect(fg: HWND) -> Option<(i32, i32, i32, u32)> {
+    // чаты, браузеры, VS Code, терминал: системного курсора нет — спросим UI Automation
+    sys_caret(fg).or_else(|| uia_caret(fg))
+}
+
+/// Системный курсор ввода Windows (если программа его ставит): (x, верх, низ, DPI экрана).
+fn sys_caret(fg: HWND) -> Option<(i32, i32, i32, u32)> {
     use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     unsafe {
@@ -1648,13 +1652,12 @@ fn caret_rect(fg: HWND) -> Option<(i32, i32, i32, u32)> {
         info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
         let tid = GetWindowThreadProcessId(fg, null_mut());
         if GetGUIThreadInfo(tid, &mut info) == 0 || info.hwndCaret.is_null() {
-            // чаты, браузеры, VS Code, терминал: системного курсора нет — спросим UI Automation
-            return uia_caret(fg);
+            return None;
         }
         let hw = info.hwndCaret;
         let r = info.rcCaret;
         if r.left == 0 && r.top == 0 && r.bottom == 0 {
-            return uia_caret(fg);
+            return None;
         }
         // начало поля — в настоящих точках экрана, а сдвиг курсора у старой
         // программы — в её точках: растягиваем, как растягивает Windows
@@ -1674,7 +1677,7 @@ fn caret_rect(fg: HWND) -> Option<(i32, i32, i32, u32)> {
 /// Рамки текста рядом с курсором через UI Automation (программы без системного
 /// курсора: Chromium, Electron, VS Code, Windows Terminal, WPF): от `from` букв
 /// до курсора до `to` букв до курсора. Рамки — (x, y, ширина, высота), по строкам.
-fn uia_rects(from: usize, to: usize) -> Option<Vec<(f64, f64, f64, f64)>> {
+fn uia_rects(_fg: HWND, from: usize, to: usize) -> Option<(Vec<(f64, f64, f64, f64)>, String)> {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Accessibility::*;
     unsafe {
@@ -1702,6 +1705,7 @@ fn uia_rects(from: usize, to: usize) -> Option<Vec<(f64, f64, f64, f64)>> {
         if to > 0 {
             let _ = r.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, -(to as i32));
         }
+        let text = r.GetText(200).map(|t| t.to_string()).unwrap_or_default();
         let sa = r.GetBoundingRectangles().ok()?;
         if sa.is_null() {
             return None;
@@ -1717,7 +1721,7 @@ fn uia_rects(from: usize, to: usize) -> Option<Vec<(f64, f64, f64, f64)>> {
         }
         let _ = windows::Win32::System::Ole::SafeArrayDestroy(sa);
         out.retain(|r| r.3 >= 2.0);
-        (!out.is_empty()).then_some(out)
+        (!out.is_empty()).then_some((out, text))
     }
 }
 
@@ -1731,16 +1735,115 @@ fn monitor_dpi(fg: HWND) -> u32 {
 
 /// Курсор через UI Automation: (x, верх, низ, DPI экрана) — по букве перед курсором.
 fn uia_caret(fg: HWND) -> Option<(i32, i32, i32, u32)> {
-    let (x, y, w, h) = *uia_rects(1, 0)?.last()?;
+    let (x, y, w, h) = *uia_rects(fg, 1, 0)?.0.last()?;
     Some(((x + w).round() as i32, y.round() as i32, (y + h).round() as i32, monitor_dpi(fg)))
 }
 
 /// Рамка исправленного слова на экране: (лево, верх, право, низ). Слово на строке
 /// с курсором (перенос — берём последнюю строку).
-fn uia_box(fg: HWND, from: usize, to: usize) -> Option<(i32, i32, i32, i32)> {
-    let _ = fg;
-    let (x, y, w, h) = *uia_rects(from, to)?.last()?;
-    Some((x.round() as i32, y.round() as i32, (x + w).round() as i32, (y + h).round() as i32))
+/// `want` — какое слово там должно быть. Любое сомнение (не тот текст, рамки не похожи на
+/// буквы, далеко от курсора) — `None`: лучше без искорок, чем искорки не там.
+fn uia_box(fg: HWND, from: usize, to: usize, want: &str) -> Option<(i32, i32, i32, i32)> {
+    let (_, text) = uia_rects(fg, from, to)?;
+    if text.trim().to_lowercase() != want.trim().to_lowercase() || from <= to {
+        return None;
+    }
+    // первая и последняя буква слова и буква перед курсором — по отдельности
+    let (f, l, c) = (*uia_rects(fg, from, from - 1)?.0.first()?, *uia_rects(fg, to + 1, to)?.0.last()?, *uia_rects(fg, 1, 0)?.0.last()?);
+    let h = f.3.max(l.3);
+    let n = want.chars().count() as f64;
+    let width = l.0 + l.2 - f.0;
+    if !(6.0..=300.0).contains(&h)
+        || (f.1 - l.1).abs() > h / 2.0 // слово на двух строках
+        || (c.1 - l.1).abs() > h / 2.0 // курсор на другой строке
+        || c.0 + c.2 < l.0 + l.2 - 1.0 // курсор левее слова
+        || c.0 + c.2 - (l.0 + l.2) > h * (to as f64 + 1.0) * 1.5 // курсор далеко
+        || width < h * 0.2 * n
+        || width > h * 1.5 * n
+    // рамки не похожи на буквы (поле целиком и т.п.)
+    {
+        return None;
+    }
+    let (mut f, mut l) = (f, l);
+    // есть настоящий курсор Windows — сверяем. Курсор не там, где говорит UI Automation:
+    // программа отдаёт рамки в своих точках (WPF без поддержки масштаба на 125 %) —
+    // пересчитываем от курсора; масштаб непонятный — не рисуем
+    if let Some((cx, ctop, cbot, dpi)) = sys_caret(fg) {
+        let end = c.0 + c.2;
+        if (end - cx as f64).abs() > (h / 2.0).max(6.0) || ((cbot as f64) - (c.1 + c.3)).abs() > (h / 2.0).max(6.0) {
+            let k = (cbot - ctop) as f64 / c.3.max(1.0);
+            let s = [1.0, dpi as f64 / 96.0].into_iter().find(|v| (k - v).abs() < 0.15)?;
+            let map = |r: (f64, f64, f64, f64)| (cx as f64 - (end - r.0) * s, cbot as f64 - (c.1 + c.3 - r.1) * s, r.2 * s, r.3 * s);
+            f = map(f);
+            l = map(l);
+        }
+    }
+    let (top, bottom) = (f.1.min(l.1), (f.1 + f.3).max(l.1 + l.3));
+    Some((f.0.round() as i32, top.round() as i32, (l.0 + l.2).round() as i32, bottom.round() as i32))
+}
+
+/// Рамка слова в обычном поле Windows (Edit, поле WinForms): места букв спрашиваем у
+/// самого поля (EM_POSFROMCHAR) и сверяем текст. Не поле или текст не тот — `None`.
+fn edit_box(fg: HWND, word: usize, after: usize, want: &str) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    const EM_GETSEL: u32 = 0x00B0;
+    const EM_POSFROMCHAR: u32 = 0x00D6;
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let tid = GetWindowThreadProcessId(fg, null_mut());
+        if GetGUIThreadInfo(tid, &mut info) == 0 || info.hwndFocus.is_null() || info.hwndCaret != info.hwndFocus {
+            return None;
+        }
+        let h = info.hwndFocus;
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(h, cls.as_mut_ptr(), 64);
+        let name = String::from_utf16_lossy(&cls[..n.max(0) as usize]).to_lowercase();
+        // RichEdit отвечает на EM_POSFROMCHAR по-другому (через память программы) — не трогаем
+        if !name.contains("edit") || name.contains("rich") {
+            return None;
+        }
+        let mut res: usize = 0;
+        let t = |m: u32, w: usize, res: &mut usize| SendMessageTimeoutW(h, m, w, 0, SMTO_ABORTIFHUNG, 200, res) != 0;
+        if !t(EM_GETSEL, 0, &mut res) {
+            return None;
+        }
+        let caret = (res >> 16) & 0xFFFF;
+        let end = caret.checked_sub(after)?;
+        let start = end.checked_sub(word)?;
+        // текст поля: на месте ли слово
+        let len = SendMessageW(h, WM_GETTEXTLENGTH, 0, 0) as usize;
+        if len == 0 || len > 100_000 || end >= len {
+            return None;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let got = SendMessageW(h, WM_GETTEXT, len + 1, buf.as_mut_ptr() as isize) as usize;
+        let text: Vec<u16> = buf[..got.min(len)].to_vec();
+        if text.get(start..end).map(String::from_utf16_lossy).is_none_or(|s| s.to_lowercase() != want.to_lowercase()) {
+            return None;
+        }
+        let pos = |i: usize| -> Option<(i32, i32)> {
+            let mut r: usize = 0;
+            if !t(EM_POSFROMCHAR, i, &mut r) || r as isize == -1 {
+                return None;
+            }
+            Some(((r & 0xFFFF) as i16 as i32, ((r >> 16) & 0xFFFF) as i16 as i32))
+        };
+        let (a, b) = (pos(start)?, pos(end)?);
+        if a.1 != b.1 || b.0 <= a.0 {
+            return None; // слово на двух строках — не рисуем
+        }
+        let lh = info.rcCaret.bottom - info.rcCaret.top;
+        // в точки экрана, как курсор в caret_rect
+        let mut o = POINT { x: 0, y: 0 };
+        ClientToScreen(h, &mut o);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        GetDpiForMonitor(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let own = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(h).max(96);
+        let k = |v: i32| (v as i64 * dx.max(96) as i64 / own as i64) as i32;
+        Some((o.x + k(a.0), o.y + k(a.1), o.x + k(b.0), o.y + k(a.1 + lh.max(1))))
+    }
 }
 
 /// Где курсор ввода (экран) и DPI. Нет каретки — рядом с мышью.
