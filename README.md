@@ -160,4 +160,4 @@ target\release\claudecat.exe install
 
 [MIT](LICENSE). Claude и Claude Code — товарные знаки Anthropic; Nortex Cat — независимый проект и с Anthropic не связан.
 
-Частотные словари Мяу-свитчера (`words/`) — из [FrequencyWords](https://github.com/hermitdave/FrequencyWords) (Hermit Dave, по субтитрам OpenSubtitles 2018), лицензия [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); почищены словарями Windows.
+Частотные словари Мяу-свитчера (`words/`) — из [FrequencyWords](https://github.com/hermitdave/FrequencyWords) (Hermit Dave, по субтитрам OpenSubtitles 2018), лицензия [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); почищены словарями Windows. Частоты пар соседних слов посчитаны по корпусу [OpenSubtitles 2018 из OPUS](https://opus.nlpl.eu/OpenSubtitles/corpus/version/OpenSubtitles) (P. Lison, J. Tiedemann, 2016).

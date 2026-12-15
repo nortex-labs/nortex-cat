@@ -1022,9 +1022,33 @@ impl Work {
                 && crate::typo::candidate(core, lang)
                 && !self.ignored.contains(&core.to_lowercase())
             {
-                // свой подбор по частоте + варианты Windows: недописанное и ошибки в начале слова
+                // свой подбор по частоте и прошлому слову + варианты Windows
+                let left = prev.split_whitespace().last();
                 let options = sp.suggest(lang, core);
-                fix = crate::typo::best(core, lang, &options).map(|r| swap(0, format!("{pre}{r}{post}")));
+                let ctx = crate::typo::Ctx { prev: left, next: None };
+                fix = crate::typo::best_in(core, lang, &options, ctx).map(|r| swap(0, format!("{pre}{r}{post}")));
+            }
+            // прошлое слово было непонятным — теперь видно следующее: «как етеб» → ждём, «как етеб дела» → «тебе»
+            if fix.is_none() && TYPOS.load(Ordering::Relaxed) {
+                if let Some((ps, shown, typed)) = &before {
+                    if shown == typed {
+                        let (ppre, pcore, ppost) = crate::typo::split(shown);
+                        let head: String = prev.chars().take(*ps).collect();
+                        let pname = pcore.chars().next().is_some_and(char::is_uppercase) && !crate::typo::sentence_start(&head);
+                        if ppost.is_empty()
+                            && !pname
+                            && crate::typo::candidate(pcore, lang)
+                            && !self.ignored.contains(&pcore.to_lowercase())
+                            && !sp.ok(lang, pcore)
+                        {
+                            let options = sp.suggest(lang, pcore);
+                            let ctx = crate::typo::Ctx { prev: head.split_whitespace().last(), next: Some(core) };
+                            if let Some(r) = crate::typo::best_in(pcore, lang, &options, ctx) {
+                                fix = Some(swap(start - ps, format!("{ppre}{r} {word}")));
+                            }
+                        }
+                    }
+                }
             }
             if let Some(f) = fix {
                 if may_show(fg) {
@@ -2305,6 +2329,167 @@ mod chain_tests {
         (Lang::En, "kubectl", "kubectl"), (Lang::En, "lol", "lol"), (Lang::En, "btw", "btw"), (Lang::En, "github", "github"),
     ];
 
+    /// Фраза по словам, как при наборе: слово — с прошлым словом; непонятное — ещё раз,
+    /// когда набрано следующее. `ctx` = false — без соседних слов (для сравнения).
+    fn run_words(sp: &mut Speller, words: &[String], ctx_on: bool, log: bool) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut open: Option<usize> = None;
+        for w in words {
+            let w = w.as_str();
+            let lang = guess_lang(w);
+            let v = judge(w, lang, |l, x| sp.ok(l, x));
+            let (pre, core, post) = crate::typo::split(w);
+            let left = if ctx_on { out.last().cloned() } else { None };
+            let head = out.join(" ");
+            let name = core.chars().next().is_some_and(char::is_uppercase) && !crate::typo::sentence_start(&head);
+            let odd = matches!(v, Verdict::Odd | Verdict::Unknown) && crate::typo::candidate(core, lang) && !name;
+            let sug = if odd { sp.suggest(lang, core) } else { Vec::new() };
+            let fixed = if odd {
+                let ctx = crate::typo::Ctx { prev: left.as_deref(), next: None };
+                crate::typo::best_in(core, lang, &sug, ctx).map(|r| format!("{pre}{r}{post}"))
+            } else {
+                None
+            };
+            if odd && log {
+                println!("{w:14} {v:?} → {}", fixed.clone().unwrap_or("(пока не тронул)".into()));
+                if std::env::var("BENCH_V").is_ok() {
+                    crate::typo::debug(core, lang, &sug, crate::typo::Ctx { prev: left.as_deref(), next: None });
+                }
+            }
+            if fixed.is_none() && ctx_on {
+                if let Some(i) = open {
+                    let pw = out[i].clone();
+                    let (ppre, pcore, ppost) = crate::typo::split(&pw);
+                    if ppost.is_empty() {
+                        let pl = guess_lang(pcore);
+                        let ctx = crate::typo::Ctx { prev: i.checked_sub(1).map(|j| out[j].as_str()), next: Some(core) };
+                        if log && std::env::var("BENCH_V").is_ok() {
+                            println!("  ещё раз «{pcore}» перед «{core}»:");
+                            crate::typo::debug(pcore, pl, &sp.suggest(pl, pcore), ctx);
+                        }
+                        if let Some(r) = crate::typo::best_in(pcore, pl, &sp.suggest(pl, pcore), ctx) {
+                            if log {
+                                println!("  {pw} → {r} (по следующему «{core}»)");
+                            }
+                            out[i] = format!("{ppre}{r}{ppost}");
+                        }
+                    }
+                }
+            }
+            open = (odd && fixed.is_none()).then_some(out.len());
+            out.push(fixed.unwrap_or(w.to_string()));
+        }
+        out
+    }
+
+    /// Замер на чистом тексте (`SW_CLEAN`, строка — предложение) со случайными ошибками
+    /// пальцев: соседняя клавиша, пропуск, лишняя, перестановка, недописал.
+    #[test]
+    #[ignore]
+    fn live_noise() {
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
+        let mut sp = Speller::new().expect("словари Windows");
+        let text = std::fs::read_to_string(std::env::var("SW_CLEAN").unwrap()).unwrap();
+        const ROWS: [&str; 3] = ["йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю"];
+        let neighbor = |c: char, r: u64| -> char {
+            for (ri, row) in ROWS.iter().enumerate() {
+                let v: Vec<char> = row.chars().collect();
+                if let Some(i) = v.iter().position(|&x| x == c) {
+                    let mut opts = Vec::new();
+                    if i > 0 { opts.push(v[i - 1]); }
+                    if i + 1 < v.len() { opts.push(v[i + 1]); }
+                    for rr in [ri.wrapping_sub(1), ri + 1] {
+                        if let Some(o) = ROWS.get(rr) {
+                            let o: Vec<char> = o.chars().collect();
+                            for j in [i.saturating_sub(1), i] { if let Some(&x) = o.get(j) { opts.push(x); } }
+                        }
+                    }
+                    return opts[(r as usize) % opts.len()];
+                }
+            }
+            c
+        };
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
+        let (noise, double) = (env("SW_NOISE", 30), env("SW_DOUBLE", 0));
+        let mut seed: u64 = env("SW_SEED", 12345);
+        let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let (mut errs, mut fixed_ok) = ([0u32; 3], [0u32; 3]); // по видам: опечатка, недописал, всего
+        let mut res = [[0u32; 4]; 3]; // [как было до 15.12, без соседей, с соседями]: верно, неверно, пропустил, испортил чистое
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let clean: Vec<String> = line.split_whitespace().map(|w| w.to_string()).collect();
+            let mut noisy = clean.clone();
+            let mut kinds = vec![None; clean.len()];
+            for (i, w) in clean.iter().enumerate() {
+                let (pre, core, post) = crate::typo::split(w);
+                let c: Vec<char> = core.chars().collect();
+                if c.len() < 4 || rnd() % 100 >= noise || c.iter().any(|x| x.is_uppercase()) {
+                    continue;
+                }
+                let mut c2 = c.clone();
+                let mut kind = 0;
+                let times = if rnd() % 100 < double && c.len() >= 6 { 2 } else { 1 };
+                for t in 0..times {
+                    // ошибка где угодно, и в первой букве тоже
+                    let p = (rnd() as usize) % c2.len().max(2).min(c2.len());
+                    let p = if t == 0 && rnd() % 4 == 0 { 0 } else { p.max(1).min(c2.len() - 1) };
+                    kind = rnd() % 5;
+                    match kind {
+                        0 => { let r = rnd(); c2[p] = neighbor(c2[p], r); }
+                        1 => { c2.remove(p); }
+                        2 => { let r = rnd(); let x = neighbor(c2[p], r); c2.insert(p, x); }
+                        3 => { if p + 1 < c2.len() { c2.swap(p, p + 1); } else { c2.swap(p - 1, p); } }
+                        _ => { if c2.len() >= 6 && t == times - 1 { let cut = 1 + (rnd() as usize) % 2; c2.truncate(c2.len() - cut); } else { c2.remove(p); } }
+                    }
+                }
+                let nw: String = c2.iter().collect();
+                if nw == core || sp.ok(Lang::Ru, &nw) {
+                    continue; // ошибка дала настоящее слово — без смысла фразы не поймать
+                }
+                noisy[i] = format!("{pre}{nw}{post}");
+                kinds[i] = Some(if kind == 4 && c2.len() + 3 > c.len() && c2.iter().zip(&c).all(|(x, y)| x == y) { 1 } else { 0 });
+            }
+            for k in 0..3 {
+                let on = k == 2;
+                let got = if k == 0 {
+                    // как было до 15.12: только варианты Windows
+                    noisy
+                        .iter()
+                        .map(|w| {
+                            let lang = guess_lang(w);
+                            let (pre, core, post) = crate::typo::split(w);
+                            let v = judge(w, lang, |l, x| sp.ok(l, x));
+                            if matches!(v, Verdict::Odd | Verdict::Unknown) && crate::typo::candidate(core, lang) {
+                                if let Some(r) = crate::typo::auto_pick(core, &sp.suggest(lang, core)) {
+                                    return format!("{pre}{r}{post}");
+                                }
+                            }
+                            w.clone()
+                        })
+                        .collect()
+                } else {
+                    run_words(&mut sp, &noisy, on, false)
+                };
+                for i in 0..clean.len() {
+                    let ok = got[i].to_lowercase() == clean[i].to_lowercase();
+                    match kinds[i] {
+                        Some(kd) => {
+                            if on { errs[kd] += 1; errs[2] += 1; }
+                            if ok { res[k][0] += 1; if on { fixed_ok[kd] += 1; fixed_ok[2] += 1; } }
+                            else if got[i] != noisy[i] { res[k][1] += 1; if on { println!("НЕВЕРНО: {} → {} (надо {})", noisy[i], got[i], clean[i]); } }
+                            else { res[k][2] += 1; if on && std::env::var("BENCH_V").is_ok() { println!("пропустил: {} (надо {})", noisy[i], clean[i]); } }
+                        }
+                        None => if !ok { res[k][3] += 1; if on { println!("ИСПОРТИЛ: {} → {}", clean[i], got[i]); } },
+                    }
+                }
+            }
+        }
+        for (k, name) in ["как было до 15.12", "новое без соседей", "новое с соседями"].iter().enumerate() {
+            let r = res[k];
+            println!("{name}: ошибок {}, исправил верно {}, неверно {}, пропустил {}, испортил чистых {}", errs[2], r[0], r[1], r[2], r[3]);
+        }
+        println!("с контекстом по видам: опечатки {}/{}, недописанные {}/{}", fixed_ok[0], errs[0], fixed_ok[1], errs[1]);
+    }
+
     /// Фраза из файла `SW_PHRASE`: что котик сделал бы с каждым словом.
     #[test]
     #[ignore]
@@ -2312,22 +2497,8 @@ mod chain_tests {
         unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
         let mut sp = Speller::new().expect("словари Windows");
         let text = std::fs::read_to_string(std::env::var("SW_PHRASE").unwrap()).unwrap();
-        let mut out = Vec::new();
-        for w in text.split_whitespace() {
-            let lang = guess_lang(w);
-            let v = judge(w, lang, |l, x| sp.ok(l, x));
-            let (pre, core, post) = crate::typo::split(w);
-            let fixed = if matches!(v, Verdict::Odd | Verdict::Unknown) && crate::typo::candidate(core, lang) {
-                crate::typo::best(core, lang, &sp.suggest(lang, core)).map(|r| format!("{pre}{r}{post}"))
-            } else {
-                None
-            };
-            if matches!(v, Verdict::Odd | Verdict::Unknown) {
-                println!("{w:14} {v:?} → {}", fixed.clone().unwrap_or("(не тронул)".into()));
-                if std::env::var("BENCH_V").is_ok() { crate::typo::debug(core, lang, &sp.suggest(lang, core)); }
-            }
-            out.push(fixed.unwrap_or(w.to_string()));
-        }
+        let words: Vec<String> = text.split_whitespace().map(|w| w.to_string()).collect();
+        let out = run_words(&mut sp, &words, std::env::var("NO_CTX").is_err(), true);
         println!("ИТОГ: {}", out.join(" "));
     }
 
@@ -2377,7 +2548,7 @@ mod chain_tests {
                 None => { none += 1; " - " }
             };
             println!("{mark} {typed:14} → {:14} (надо {want})", got.unwrap_or_default());
-            if std::env::var("BENCH_V").is_ok() { crate::typo::debug(typed, lang, &sp.suggest(lang, typed)); }
+            if std::env::var("BENCH_V").is_ok() { crate::typo::debug(typed, lang, &sp.suggest(lang, typed), Default::default()); }
         }
         println!("итого {} слов: верно {good}, неверно {wrong}, не тронул {none}; {:?}", cases.len(), t.elapsed());
     }
