@@ -1567,24 +1567,24 @@ unsafe fn show_menu(hwnd: HWND) {
     let shop_hint = if toys == 0 { String::new() } else { format!("включено {toys}") };
     let mut items = Vec::new();
     if let Some((p, clock)) = crate::remote::pending() {
-        items.push(menu::Item::new(IDM_POWER_CANCEL, &format!("Отменить {}", p.noun())).hint(&clock));
+        items.push(menu::Item::new(IDM_POWER_CANCEL, &format!("Отменить {}", p.noun())).hint(&clock).icon("x"));
         items.push(menu::Item::sep());
     }
     if crate::drop::busy() && !crate::drop::stopped() {
         let label = with_app(|a| a.drop_label.clone()).unwrap_or_default();
-        items.push(menu::Item::new(IDM_DROP_CANCEL, "Отменить").hint(&label));
+        items.push(menu::Item::new(IDM_DROP_CANCEL, "Отменить").hint(&label).icon("x"));
         items.push(menu::Item::sep());
     }
-    items.push(menu::Item::new(IDM_HOME, "Кошкин дом").hint(if dbl { "" } else { "2× клик" }));
+    items.push(menu::Item::new(IDM_HOME, "Кошкин дом").hint(if dbl { "" } else { "2× клик" }).icon("logo"));
     if eye {
-        items.push(menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key));
+        items.push(menu::Item::new(IDM_EYE, "Котоглаз").checked(eye_on).hint(&eye_key).icon("eye"));
     }
-    items.push(menu::Item::new(IDM_SHOP, "Магазин игрушек").hint(&shop_hint));
+    items.push(menu::Item::new(IDM_SHOP, "Магазин игрушек").hint(&shop_hint).icon("shop"));
     if with_app(|a| a.cfg.toys.has(Toy::Fleas)).unwrap_or(false) {
-        items.push(menu::Item::new(IDM_SLOW, "Почему тормозит?"));
+        items.push(menu::Item::new(IDM_SLOW, "Почему тормозит?").icon("slow"));
     }
     if claude {
-        items.push(menu::Item::new(IDM_OPEN, "Открыть терминал…").hint(if dbl { "2× клик" } else { "" }));
+        items.push(menu::Item::new(IDM_OPEN, "Открыть терминал…").hint(if dbl { "2× клик" } else { "" }).icon("term"));
     }
     if !pinned.is_empty() {
         items.push(menu::Item::sep());
@@ -1592,10 +1592,10 @@ unsafe fn show_menu(hwnd: HWND) {
     }
     items.extend([
         menu::Item::sep(),
-        menu::Item::new(IDM_NOTIFY, "Без звука").checked(!notify),
-        menu::Item::new(IDM_RESET, "Вернуть на место"),
+        menu::Item::new(IDM_NOTIFY, "Без звука").checked(!notify).icon("mute"),
+        menu::Item::new(IDM_RESET, "Вернуть на место").icon("reset"),
         menu::Item::sep(),
-        menu::Item::new(IDM_EXIT, "Выход"),
+        menu::Item::new(IDM_EXIT, "Выход").icon("power"),
     ]);
     let Some(cmd) = menu::show(items, place, dpi) else { return };
     if cmd == IDM_EXIT {
@@ -1774,13 +1774,27 @@ unsafe fn slow_found(hwnd: HWND, found: Vec<crate::slow::Finding>) {
 }
 
 /// Закреплённые пункты для меню котика.
+/// Значок закреплённого пункта в меню котика.
+fn pin_icon(code: &str) -> &'static str {
+    match code {
+        "fleas" => "flea",
+        "switch" => "keys",
+        "weather" => "bright",
+        "updates" => "upd",
+        "tips" => "news",
+        "week" => "cal",
+        "ears" => "sound",
+        c => ["meter", "alarm", "litter", "picker", "ocr", "keyboard", "health", "tg"].into_iter().find(|k| *k == c).unwrap_or("paw"),
+    }
+}
+
 fn pin_items(a: &App) -> Vec<menu::Item> {
     use crate::pins::Act;
     crate::pins::visible(&a.cfg.pins, |t| a.cfg.toys.has(t))
         .into_iter()
         .map(|p| {
             let i = crate::pins::ALL.iter().position(|x| x.code == p.code).unwrap_or(0);
-            let item = menu::Item::new(IDM_PIN + i, p.label);
+            let item = menu::Item::new(IDM_PIN + i, p.label).icon(pin_icon(p.code));
             match p.act {
                 Act::Picker => item.hint(&combo_text(&a.cfg.pick_hotkey)),
                 Act::Ocr => item.hint(&combo_text(&a.cfg.ocr_hotkey)),
@@ -1996,19 +2010,19 @@ unsafe fn show_terminals() {
         return;
     };
     let home = if start_dir.is_empty() { "домашняя папка".to_string() } else { short_path(&start_dir, 34) };
-    let mut items = vec![menu::Item::new(IDM_TERM_HOME, "Обычный терминал").hint(&home)];
+    let mut items = vec![menu::Item::new(IDM_TERM_HOME, "Обычный терминал").hint(&home).icon("term")];
     if !projects.is_empty() {
         items.push(menu::Item::sep());
         for (i, p) in projects.iter().enumerate() {
             let exists = std::path::Path::new(&p.path).is_dir();
             let hint = if exists { short_path(&p.path, 34) } else { "папки нет".to_string() };
-            items.push(menu::Item::new(IDM_PROJECT + i, &p.name).hint(&hint).enabled(exists));
+            items.push(menu::Item::new(IDM_PROJECT + i, &p.name).hint(&hint).enabled(exists).icon("folder"));
         }
     }
     items.push(menu::Item::sep());
-    items.push(menu::Item::new(IDM_TERM_ADD, "Добавить проект…"));
+    items.push(menu::Item::new(IDM_TERM_ADD, "Добавить проект…").icon("plus"));
     if !projects.is_empty() {
-        items.push(menu::Item::new(IDM_TERM_REMOVE, "Убрать проект…"));
+        items.push(menu::Item::new(IDM_TERM_REMOVE, "Убрать проект…").icon("minus"));
     }
     let (place, dpi) = menu_place();
     let Some(cmd) = menu::show(items, place, dpi) else { return };

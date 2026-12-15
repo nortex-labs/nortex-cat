@@ -173,6 +173,20 @@ pub enum Face {
 }
 
 impl Face {
+    /// Неон события: радость — зелёный, тревога — жёлтый, беда — красный.
+    pub fn color(self, light: bool) -> u32 {
+        let c: u32 = match self {
+            Face::Happy => 0xFF3D_D68C,
+            Face::Alert => 0xFFFF_B547,
+            Face::Sad => 0xFFFF_5C5C,
+        };
+        if !light {
+            return c;
+        }
+        let k = |v: u32| (v as f32 * 0.68).round() as u32;
+        0xFF00_0000 | (k((c >> 16) & 0xFF) << 16) | (k((c >> 8) & 0xFF) << 8) | k(c & 0xFF)
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Face::Happy => "face_happy",
@@ -204,21 +218,32 @@ pub fn bubble(
     let th = theme(light);
     let dpi = fonts.dpi;
     let mut c = Canvas::new(w, h, 0);
-    let r = px(8, dpi) as f32;
-    c.round_rect(0, 0, w, h, r, th.bubble_border);
-    c.round_rect(1, 1, w - 2, h - 2, r - 1.0, th.bubble_bg);
-    c.round_rect(px(6, dpi), px(8, dpi), px(3, dpi), h - px(16, dpi), 1.5, th.fill);
-    // кнопка справа («Отмена»): рамка цвета акцента, нажимается вся правая часть
+    // как карточки «Кошкина дома»: тёмная, тонкая рамка, неоновая черта цвета события
+    let (bg, border, text_col, sub_col) = if light {
+        (0xFAFF_FFFF, 0xFFD9_DDE3, 0xFF0D_0E11, 0xFF55_5A64)
+    } else {
+        (0xF512_1418, 0xFF26_2A31, 0xFFE9_EAEE, 0xFF8A_8E98)
+    };
+    let tone = face.color(light);
+    let rgb = tone & 0x00FF_FFFF;
+    let r = px(12, dpi) as f32;
+    c.round_rect(0, 0, w, h, r, border);
+    c.round_rect(1, 1, w - 2, h - 2, r - 1.0, bg);
+    let (lx, ly, lw, lh) = (px(7, dpi), px(12, dpi), px(3, dpi), h - px(24, dpi));
+    c.glow(lx, ly, lw, lh, 1.5, px(4, dpi), rgb | 0x6600_0000);
+    c.round_rect(lx, ly, lw, lh, 1.5, tone);
+    // кнопка справа («Отмена»): неоновая рамка, нажимается вся правая часть
     let w = if let Some(label) = button {
         let bw = bubble_button_w(label, fonts);
         let bh = px(28, dpi);
-        let bx = w - bw - px(10, dpi);
+        let bx = w - bw - px(12, dpi);
         let by = (h - bh) / 2;
-        c.round_rect(bx, by, bw, bh, bh as f32 / 2.0, th.fill);
-        c.round_rect(bx + 1, by + 1, bw - 2, bh - 2, bh as f32 / 2.0 - 1.0, th.bubble_bg);
+        let br = bh as f32 / 2.0;
+        c.round_rect(bx, by, bw, bh, br, rgb | 0x1F00_0000);
+        c.round_stroke(bx, by, bw, bh, br, 1.0, rgb | 0x9900_0000);
         let m = cache.get(fonts, label, true, bw);
         let (mw, mh) = (m.w, m.h);
-        c.mask(cache.get(fonts, label, true, bw), bx + (bw - mw) / 2, by + (bh - mh) / 2, th.accent);
+        c.mask(cache.get(fonts, label, true, bw), bx + (bw - mw) / 2, by + (bh - mh) / 2, tone);
         bx
     } else {
         w
@@ -235,12 +260,13 @@ pub fn bubble(
     let h2 = if sub.is_empty() { 0 } else { cache.get(fonts, sub, false, max_w).h };
     let mut y = (h - h1 - h2) / 2;
     let m1 = cache.get(fonts, title, true, max_w);
-    c.mask(m1, tx, y, if face == Face::Happy { th.text } else { th.accent });
+    c.mask(m1, tx, y, if face == Face::Happy { text_col } else { tone });
     y += h1;
     if h2 > 0 {
         let m2 = cache.get(fonts, sub, false, max_w);
-        c.mask(m2, tx, y, th.sub);
+        c.mask(m2, tx, y, sub_col);
     }
+    let _ = th;
     c
 }
 

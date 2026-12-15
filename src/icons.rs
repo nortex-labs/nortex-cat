@@ -4,6 +4,28 @@
 use crate::canvas::Canvas;
 
 /// Значок по ключу раздела (как в `tab_color`).
+/// Неоновый цвет значка (цвет вкладки); у служебных значков — цвет котика.
+pub fn color(key: &str) -> u32 {
+    match key {
+        "meter" => 0xFFFF5C8A,
+        "alarm" => 0xFFFFB547,
+        "paw" | "logo" => 0xFFFF8A3D,
+        "eye" | "picker" | "ocr" => 0xFF4DD8FF,
+        "litter" => 0xFF8BEA5B,
+        "ears" | "sound" | "mute" => 0xFFC08CFF,
+        "music" => 0xFFFF6BD5,
+        "keys" | "keyboard" => 0xFFFFE14D,
+        "tools" | "bright" => 0xFF7FA6FF,
+        "ai" | "term" => 0xFFA78BFA,
+        "news" | "cal" => 0xFF5CF2D6,
+        "health" | "flea" | "inuse" | "slow" => 0xFFFF5C5C,
+        "upd" => 0xFF3DD68C,
+        "tg" => 0xFF4DA3FF,
+        "shop" => 0xFFFF9F6B,
+        _ => 0xFFFF8A3D,
+    }
+}
+
 pub fn path(key: &str) -> &'static str {
     match key {
         "meter" => "M4 16a8 8 0 1 1 16 0 M12 16l4-5",
@@ -31,6 +53,19 @@ pub fn path(key: &str) -> &'static str {
         "inuse" | "flea" => "M6 11h12v9H6z M9 11V8a3 3 0 0 1 6 0v3",
         // логотип: голова кота
         "logo" => "M5 20V8l3-4 3 4h2l3-4 3 4v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2z M9.5 13v1 M14.5 13v1 M11 17h2",
+        // меню котика
+        "term" => "M4 17l6-6-6-6 M12 19h8",
+        "sound" => "M11 5L6 9H2v6h4l5 4z M15.5 8.5a5 5 0 0 1 0 7 M19 5a10 10 0 0 1 0 14",
+        "mute" => "M11 5L6 9H2v6h4l5 4z M22 9l-6 6 M16 9l6 6",
+        "power" => "M18.4 6.6a9 9 0 1 1-12.8 0 M12 2v10",
+        "reset" => "M3 12a9 9 0 1 0 3-6.7 M3 3v6h6",
+        "x" => "M18 6L6 18 M6 6l12 12",
+        "plus" => "M12 5v14 M5 12h14",
+        "minus" => "M5 12h14",
+        "check" => "M5 12l5 5 9-10",
+        "folder" => "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+        "cal" => "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z M3 10h18 M8 3v4 M16 3v4",
+        "slow" => "M12 14l4-4 M3.3 19a10 10 0 1 1 17.4 0",
         _ => "",
     }
 }

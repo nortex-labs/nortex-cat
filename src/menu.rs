@@ -2,7 +2,7 @@
 //!
 //! Два вида:
 //! - у курсора — скруглённая карточка;
-//! - облачко-мысль над котиком — тёмное облако с «пузырьками» к его голове
+//! - облачко-мысль над котиком — тёмная карточка с «мыслями» к его голове
 //!   (меню котика и терминалов). Облако всегда выше панели задач, поэтому
 //!   не перекрывает котика и клик по пункту не уходит коту.
 //!
@@ -24,51 +24,36 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// Цвета меню.
+/// Цвета меню: те же, что в «Кошкином доме».
 pub struct Palette {
     pub bg: u32,
-    pub card: u32,
     pub border: u32,
     pub text: u32,
     pub sub: u32,
-    pub accent: u32,
-    pub accent_hi: u32,
-    pub on_accent: u32,
-    pub hover: u32,
-    pub hover_strong: u32,
-    pub deco: u32,
+    pub track: u32,
+    pub light: bool,
 }
 
 pub fn palette(light: bool) -> Palette {
     if light {
-        Palette {
-            bg: 0xFFFFF6EC,
-            card: 0xFFFFFFFF,
-            border: 0xFFF0D9C4,
-            text: 0xFF2E1C12,
-            sub: 0xFF7D6252,
-            accent: 0xFFE07434,
-            accent_hi: 0xFFEC874A,
-            on_accent: 0xFFFFFFFF,
-            hover: 0x14000000,
-            hover_strong: 0x26E07434,
-            deco: 0x18B9603A,
-        }
+        Palette { bg: 0xFFFFFFFF, border: 0xFFD9DDE3, text: 0xFF0D0E11, sub: 0xFF555A64, track: 0xFFE6E9EE, light }
     } else {
-        Palette {
-            bg: 0xFF2A2220,
-            card: 0xFF372E2A,
-            border: 0xFF4D4039,
-            text: 0xFFFAF1EA,
-            sub: 0xFFC9B6A8,
-            accent: 0xFFEE8C52,
-            accent_hi: 0xFFF7A06C,
-            on_accent: 0xFF2A1A12,
-            hover: 0x1EFFFFFF,
-            hover_strong: 0x3AEE8C52,
-            deco: 0x14FFFFFF,
-        }
+        Palette { bg: 0xFF121418, border: 0xFF262A31, text: 0xFFE9EAEE, sub: 0xFF8A8E98, track: 0xFF1D2026, light }
     }
+}
+
+/// Неон значка: в светлой теме темнее на треть, чтобы читался на белом.
+fn neon(c: u32, light: bool) -> u32 {
+    if !light {
+        return c;
+    }
+    let k = |v: u32| (v as f32 * 0.68).round() as u32;
+    0xFF00_0000 | (k((c >> 16) & 0xFF) << 16) | (k((c >> 8) & 0xFF) << 8) | k(c & 0xFF)
+}
+
+/// Подсказка-клавиша («Ctrl+Shift+E», «2× клик») — в рамке моноширинным.
+fn keylike(h: &str) -> bool {
+    h.chars().count() <= 18 && (h.contains('+') || h.contains('×'))
 }
 
 const CLASS: &str = "ClaudeCatMenu";
@@ -86,15 +71,19 @@ pub struct Item {
     pub enabled: bool,
     /// Строка-сообщение: обычным цветом, не нажимается.
     pub info: bool,
+    /// Контурный значок (ключ из `icons`), пустой — без значка.
+    pub icon: &'static str,
+    /// Пункт — выключатель: справа маленький переключатель, `checked` — включён.
+    pub toggle: bool,
 }
 
 impl Item {
     pub fn new(id: usize, label: &str) -> Item {
-        Item { id, label: label.into(), hint: String::new(), checked: false, enabled: true, info: false }
+        Item { id, label: label.into(), hint: String::new(), checked: false, enabled: true, info: false, icon: "", toggle: false }
     }
     /// Строка-сообщение: читается как текст, не нажимается.
     pub fn info(label: &str) -> Item {
-        Item { id: 1, label: label.into(), hint: String::new(), checked: false, enabled: false, info: true }
+        Item { id: 1, label: label.into(), hint: String::new(), checked: false, enabled: false, info: true, icon: "", toggle: false }
     }
     pub fn hint(mut self, h: &str) -> Item {
         self.hint = h.into();
@@ -102,6 +91,11 @@ impl Item {
     }
     pub fn checked(mut self, c: bool) -> Item {
         self.checked = c;
+        self.toggle = true;
+        self
+    }
+    pub fn icon(mut self, key: &'static str) -> Item {
+        self.icon = key;
         self
     }
     pub fn enabled(mut self, e: bool) -> Item {
@@ -198,9 +192,7 @@ struct Menu {
     geo: Geo,
     dpi: u32,
     pal: Palette,
-    font: HFONT,
-    small: HFONT,
-    bold: HFONT,
+    fonts: Fonts,
     hover: Option<usize>,
     done: Option<Option<usize>>,
     /// Силуэт с тенью — рисуется один раз, пункты поверх него.
@@ -232,27 +224,38 @@ fn monitor_rect(x: i32, y: i32) -> RECT {
     }
 }
 
+/// Высота строки пункта и разделителя.
+fn row_h(it: &Item, dpi: u32) -> i32 {
+    px(if it.id == 0 { 11 } else { 34 }, dpi)
+}
+
 /// Раскладка: размеры пунктов, силуэт и место на экране.
-fn layout(items: &[Item], place: Place, dpi: u32, font: HFONT, small: HFONT) -> Geo {
+fn layout(items: &[Item], place: Place, dpi: u32, font: HFONT, small: HFONT, mono: HFONT) -> Geo {
     let p = |v: i32| px(v, dpi);
     let pf = |v: f32| v * dpi as f32 / 96.0;
-    let thought = matches!(place, Place::Thought { .. });
-    let checks = items.iter().any(|i| i.checked);
-    let lead = if checks { p(28) } else { p(14) };
+    let icons = items.iter().any(|i| !i.icon.is_empty());
+    let lead = if icons { p(42) } else { p(16) };
+    let sw = if items.iter().any(|i| i.toggle) { p(26) + p(12) } else { 0 };
     // ширина тела меню
     let mut content = 0;
     for it in items.iter().filter(|i| i.id != 0) {
         let lw = render(&it.label, font, 2000).w;
-        let hw = if it.hint.is_empty() { 0 } else { render(&it.hint, small, 2000).w + p(22) };
-        content = content.max(lw + hw);
+        let hw = if it.hint.is_empty() {
+            0
+        } else if keylike(&it.hint) {
+            render(&it.hint, mono, 2000).w + p(16) + p(18)
+        } else {
+            render(&it.hint, small, 2000).w + p(22)
+        };
+        content = content.max(lw + hw + if it.toggle { sw } else { 0 });
     }
-    let bw = (lead + content + p(14)).max(p(132));
-    let pad = if thought { p(10) } else { p(6) };
-    let rows_h: i32 = items.iter().map(|i| if i.id == 0 { p(9) } else { p(28) }).sum();
+    let bw = (lead + content + p(16)).max(p(200));
+    let pad = p(7);
+    let rows_h: i32 = items.iter().map(|i| row_h(i, dpi)).sum();
     let bh = pad * 2 + rows_h;
-    // поля окна: тень и «пузыри» облака
-    let m = p(14);
-    let tail = p(30);
+    // поля окна: тень и «мысли» к голове котика
+    let m = p(16);
+    let tail = p(26);
     let (w, h, bx, by, x, y, rise);
     match place {
         Place::At(cx, cy) => {
@@ -282,49 +285,20 @@ fn layout(items: &[Item], place: Place, dpi: u32, font: HFONT, small: HFONT) -> 
     let mut rows = Vec::with_capacity(items.len());
     let mut ry = by + pad;
     for it in items {
-        let rh = if it.id == 0 { p(9) } else { p(28) };
+        let rh = row_h(it, dpi);
         rows.push((ry, rh));
         ry += rh;
     }
-    // силуэт
+    // силуэт: карточка, у облачка — две «мысли» к голове котика
     let (fx, fy, fw, fh) = (bx as f32, by as f32, bw as f32, bh as f32);
-    let mut prims = Vec::new();
+    let mut prims = vec![Prim::Rect(fx, fy, fw, fh, pf(14.0))];
     if let Place::Thought { cat_x, top_edge, .. } = place {
-        prims.push(Prim::Rect(fx, fy, fw, fh, pf(22.0)));
-        // «пузыри» по краям — силуэт облака
-        // крупные редкие «пузыри» выступают за край на ~7 px
-        let (r, out) = (pf(22.0), pf(7.0));
-        let edge_x = pf(30.0);
-        let n = ((bw - p(60)) / p(70)).max(1) + 1;
-        let xs: Vec<f32> = (0..n).map(|i| fx + edge_x + (fw - 2.0 * edge_x) * i as f32 / (n - 1) as f32).collect();
-        for (i, &cx) in xs.iter().enumerate() {
-            let k = if i % 2 == 0 { 1.0 } else { 0.8 };
-            prims.push(Prim::Circle(cx, fy - out + r * k, r * k));
-        }
-        for (i, pair) in xs.windows(2).enumerate() {
-            let k = if i % 2 == 0 { 0.85 } else { 1.0 };
-            prims.push(Prim::Circle((pair[0] + pair[1]) / 2.0, fy + fh + out - r * k, r * k));
-        }
-        let ny = ((bh - p(70)) / p(64)).max(0) + 1;
-        for i in 0..ny {
-            let cy = if ny == 1 { fy + fh / 2.0 } else { fy + pf(35.0) + (fh - pf(70.0)) * i as f32 / (ny - 1) as f32 };
-            let k = if i % 2 == 0 { 0.9 } else { 0.75 };
-            prims.push(Prim::Circle(fx - out + r * k, cy, r * k));
-            prims.push(Prim::Circle(fx + fw + out - r * k, cy + pf(10.0), r * k));
-        }
-        // «мысли» от головы котика к облаку
         let cx1 = ((cat_x - x) as f32).clamp(fx + pf(20.0), fx + fw - pf(20.0));
         let centre = fx + fw / 2.0;
         let cx2 = cx1 + (centre - cx1).signum() * ((centre - cx1).abs() * 0.3).min(pf(8.0));
-        let (y1, y2) = if top_edge {
-            (fy - pf(27.0), fy - pf(16.0))
-        } else {
-            (fy + fh + pf(27.0), fy + fh + pf(16.0))
-        };
+        let (y1, y2) = if top_edge { (fy - pf(21.0), fy - pf(10.0)) } else { (fy + fh + pf(21.0), fy + fh + pf(10.0)) };
         prims.push(Prim::Circle(cx2, y2, pf(5.0)));
         prims.push(Prim::Circle(cx1, y1, pf(3.0)));
-    } else {
-        prims.push(Prim::Rect(fx, fy, fw, fh, pf(12.0)));
     }
     Geo {
         w,
@@ -332,9 +306,9 @@ fn layout(items: &[Item], place: Place, dpi: u32, font: HFONT, small: HFONT) -> 
         x,
         y,
         rows,
-        row_x: (bx + p(6), bx + bw - p(6)),
+        row_x: (bx + pad, bx + bw - pad),
         text_x: bx + lead,
-        text_r: bx + bw - p(14),
+        text_r: bx + bw - p(16),
         prims,
         rise,
     }
@@ -343,44 +317,131 @@ fn layout(items: &[Item], place: Place, dpi: u32, font: HFONT, small: HFONT) -> 
 /// Силуэт с мягкой тенью и тонкой рамкой.
 fn background(g: &Geo, pal: &Palette, dpi: u32) -> Canvas {
     let mut c = Canvas::new(g.w, g.h, 0);
-    let dy = px(2, dpi);
-    for grow in [7.0, 5.0, 3.0, 1.5] {
+    let dy = px(3, dpi);
+    let a = if pal.light { 0x0C00_0000 } else { 0x1A00_0000 };
+    for grow in [10.0, 7.0, 4.5, 2.5, 1.0] {
         let m = shape_mask(&g.prims, grow * dpi as f32 / 96.0, g.w, g.h);
-        c.mask(&m, 0, dy, 0x10000000);
+        c.mask(&m, 0, dy, a);
     }
     c.mask(&shape_mask(&g.prims, 1.0, g.w, g.h), 0, 0, pal.border);
     c.mask(&shape_mask(&g.prims, 0.0, g.w, g.h), 0, 0, pal.bg);
     c
 }
 
-impl Menu {
-    fn paint(&mut self) {
-        let p = |v| px(v, self.dpi);
-        let (pal, g) = (&self.pal, &self.geo);
-        let c = &mut self.canvas;
-        c.px.copy_from_slice(&self.bg.px);
-        let (x0, x1) = g.row_x;
-        for (i, it) in self.items.iter().enumerate() {
-            let (y, h) = g.rows[i];
-            if it.id == 0 {
-                c.fill_rect(x0 + p(8), y + h / 2, x1 - x0 - p(16), 1, pal.border);
-                continue;
-            }
-            let hot = self.hover == Some(i) && it.enabled;
+/// Шрифты меню.
+struct Fonts {
+    font: HFONT,
+    small: HFONT,
+    bold: HFONT,
+    mono: HFONT,
+}
+
+impl Fonts {
+    fn new(dpi: u32) -> Fonts {
+        Fonts {
+            font: font_face("Segoe UI Variable Text", px(13, dpi), 400, false),
+            small: font_face("Segoe UI Variable Text", px(12, dpi), 400, false),
+            bold: font_face("Segoe UI Variable Text", px(13, dpi), 600, false),
+            mono: font_face("Cascadia Mono", px(11, dpi), 400, false),
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.font as _);
+            DeleteObject(self.small as _);
+            DeleteObject(self.bold as _);
+            DeleteObject(self.mono as _);
+        }
+    }
+}
+
+/// Пункты поверх силуэта: значок в цвете раздела, под курсором — неоновая рамка.
+fn draw_items(c: &mut Canvas, items: &[Item], g: &Geo, pal: &Palette, f: &Fonts, hover: Option<usize>, dpi: u32) {
+    let p = |v| px(v, dpi);
+    let (x0, x1) = g.row_x;
+    for (i, it) in items.iter().enumerate() {
+        let (y, h) = g.rows[i];
+        if it.id == 0 {
+            c.fill_rect(x0 + p(10), y + h / 2, x1 - x0 - p(20), 1, pal.border);
+            continue;
+        }
+        let tc = neon(crate::icons::color(it.icon), pal.light);
+        let rgb = tc & 0x00FF_FFFF;
+        let hot = hover == Some(i) && it.enabled;
+        let r = p(10) as f32;
+        if hot {
+            c.glow(x0, y + p(1), x1 - x0, h - p(2), r, p(6), rgb | 0x2200_0000);
+            c.round_rect(x0, y + p(1), x1 - x0, h - p(2), r, rgb | 0x1F00_0000);
+            c.round_stroke(x0, y + p(1), x1 - x0, h - p(2), r, 1.0, rgb | 0x7300_0000);
+        }
+        if !it.icon.is_empty() {
+            let d = crate::icons::path(it.icon);
+            let isz = p(17) as f32;
+            let (ix, iy) = ((x0 + p(10)) as f32, y as f32 + (h as f32 - isz) / 2.0);
             if hot {
-                c.round_rect(x0, y + p(1), x1 - x0, h - p(2), p(9) as f32, pal.hover_strong);
+                crate::icons::draw(c, d, ix, iy, isz, 4.5, rgb | 0x3000_0000);
             }
+            let col = if !it.enabled { pal.sub } else if hot { tc } else { rgb | 0xD900_0000 };
+            crate::icons::draw(c, d, ix, iy, isz, 1.8, col);
+        }
+        let col = if it.info || it.enabled { if hot { tc } else { pal.text } } else { pal.sub };
+        let m = render(&it.label, if it.info { f.bold } else { f.font }, g.w);
+        c.mask(&m, g.text_x, y + (h - m.h) / 2, col);
+        // справа: переключатель, левее — подсказка
+        let mut right = g.text_r;
+        if it.toggle {
+            let (sw, sh) = (p(26), p(14));
+            let (sx, sy) = (right - sw, y + (h - sh) / 2);
+            let on = neon(0xFFFF8A3D, pal.light) & 0x00FF_FFFF;
             if it.checked {
-                c.paw((x0 + p(11)) as f32, (y + h / 2) as f32, p(11) as f32, pal.accent);
+                c.glow(sx, sy, sw, sh, sh as f32 / 2.0, p(4), on | 0x3300_0000);
+                c.round_rect(sx, sy, sw, sh, sh as f32 / 2.0, on | 0x3300_0000);
+                c.round_stroke(sx, sy, sw, sh, sh as f32 / 2.0, 1.0, on | 0xFF00_0000);
+                let k = (sh - p(6)) as f32 / 2.0;
+                c.ellipse((sx + sw - sh / 2) as f32, (sy + sh / 2) as f32, k, k, on | 0xFF00_0000);
+            } else {
+                c.round_rect(sx, sy, sw, sh, sh as f32 / 2.0, pal.track);
+                c.round_stroke(sx, sy, sw, sh, sh as f32 / 2.0, 1.0, pal.border);
+                let k = (sh - p(6)) as f32 / 2.0;
+                c.ellipse((sx + sh / 2) as f32, (sy + sh / 2) as f32, k, k, pal.sub);
             }
-            let col = if it.info { pal.text } else if !it.enabled { pal.sub } else if hot { pal.accent_hi } else { pal.text };
-            let m = render(&it.label, if it.info { self.bold } else { self.font }, g.w);
-            c.mask(&m, g.text_x, y + (h - m.h) / 2, col);
-            if !it.hint.is_empty() {
-                let m = render(&it.hint, self.small, g.w);
-                c.mask(&m, g.text_r - m.w, y + (h - m.h) / 2, pal.sub);
+            right = sx - p(12);
+        }
+        if !it.hint.is_empty() {
+            if keylike(&it.hint) {
+                let m = render(&it.hint, f.mono, g.w);
+                let (kw, kh) = (m.w + p(14), p(20));
+                let (kx, ky) = (right - kw, y + (h - kh) / 2);
+                c.round_rect(kx, ky, kw, kh, p(6) as f32, pal.track);
+                c.round_stroke(kx, ky, kw, kh, p(6) as f32, 1.0, pal.border);
+                c.mask(&m, kx + p(7), ky + (kh - m.h) / 2, pal.sub);
+            } else {
+                let m = render(&it.hint, f.small, g.w);
+                c.mask(&m, right - m.w, y + (h - m.h) / 2, pal.sub);
             }
         }
+    }
+}
+
+/// Картинка меню без окна — для снимков-проверок.
+pub fn preview(items: &[Item], light: bool, thought: bool, hover: Option<usize>, dpi: u32) -> Canvas {
+    let f = Fonts::new(dpi);
+    let place = if thought { Place::Thought { cat_x: 200, edge: 1000, top_edge: false } } else { Place::At(100, 100) };
+    let g = layout(items, place, dpi, f.font, f.small, f.mono);
+    let pal = palette(light);
+    let mut c = background(&g, &pal, dpi);
+    draw_items(&mut c, items, &g, &pal, &f, hover, dpi);
+    c
+}
+
+impl Menu {
+    fn paint(&mut self) {
+        let c = &mut self.canvas;
+        c.px.copy_from_slice(&self.bg.px);
+        draw_items(c, &self.items, &self.geo, &self.pal, &self.fonts, self.hover, self.dpi);
         self.present();
     }
 
@@ -517,14 +578,12 @@ pub fn show(items: Vec<Item>, place: Place, dpi: u32) -> Option<usize> {
     if MENU.with(|m| m.borrow().is_some()) {
         return None; // меню уже открыто
     }
-    let font = font_face("Segoe UI Variable Text", px(13, dpi), 400, false);
-    let small = font_face("Segoe UI Variable Text", px(12, dpi), 400, false);
-    let bold = font_face("Segoe UI Variable Text", px(13, dpi), 600, false);
+    let fonts = Fonts::new(dpi);
     let pal = match place {
         Place::Thought { .. } => palette(false),
         Place::At(..) => palette(light_taskbar()),
     };
-    let geo = layout(&items, place, dpi, font, small);
+    let geo = layout(&items, place, dpi, fonts.font, fonts.small, fonts.mono);
     let bg = background(&geo, &pal, dpi);
     unsafe {
         let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
@@ -557,9 +616,6 @@ pub fn show(items: Vec<Item>, place: Place, dpi: u32) -> Option<usize> {
             null(),
         );
         if hwnd.is_null() {
-            DeleteObject(font as _);
-            DeleteObject(small as _);
-            DeleteObject(bold as _);
             return None;
         }
         let canvas = Canvas::new(geo.w, geo.h, 0);
@@ -568,9 +624,7 @@ pub fn show(items: Vec<Item>, place: Place, dpi: u32) -> Option<usize> {
             geo,
             dpi,
             pal,
-            font,
-            small,
-            bold,
+            fonts,
             hover: None,
             done: None,
             bg,
@@ -611,9 +665,6 @@ pub fn show(items: Vec<Item>, place: Place, dpi: u32) -> Option<usize> {
         KillTimer(hwnd, T_FADE);
         DestroyWindow(hwnd);
         MENU.with(|s| *s.borrow_mut() = None);
-        DeleteObject(font as _);
-        DeleteObject(small as _);
-        DeleteObject(bold as _);
         result
     }
 }
