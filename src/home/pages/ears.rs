@@ -1,6 +1,7 @@
 //! Уши: динамики, микрофоны, громкость программ.
 
 use crate::home::*;
+use super::meter::alpha;
 
 impl Home {
     /// Микрофоны открыты и индикаторы живут, только пока страница «Уши» на экране.
@@ -90,179 +91,206 @@ impl Home {
         text_c(c, glyph, self.fonts.icon, x + s / 2, y + s / 2, if muted { self.pal.bad } else { self.pal.text });
     }
 
-    /// Строка устройства: кружок «основное», название, живой уровень.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::home) fn dev_row(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, d: &audio::Dev, what: Hit, mic: bool) {
+    /// Индикатор из 12 делений: зелёный цвет вкладки, верх — жёлтый и красный.
+    fn vu(&self, c: &mut Canvas, x: i32, cy: i32, w: i32, level: f32, dim: bool) {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
-        let h = p(58);
-        let hot = self.hit(x, y, w, h, what);
-        let r = p(10) as f32;
-        if d.default {
-            c.round_rect(x, y, w, h, r, self.pal.accent_soft);
-        } else if hot {
-            c.round_rect(x, y, w, h, r, self.pal.hover);
-        }
-        let (cx, cy) = ((x + p(20)) as f32, (y + p(20)) as f32);
-        let rr = p(8) as f32;
-        if d.default {
-            c.ellipse(cx, cy, rr, rr, self.pal.accent);
-            c.ellipse(cx, cy, p(3) as f32, p(3) as f32, self.pal.on_accent);
-        } else {
-            c.ellipse(cx, cy, rr, rr, self.pal.sub);
-            c.ellipse(cx, cy, rr - p(2) as f32, rr - p(2) as f32, self.pal.card);
-            if hot {
-                c.ellipse(cx, cy, rr - p(2) as f32, rr - p(2) as f32, self.pal.hover);
+        let n = 12;
+        let g = p(3);
+        let bw = ((w - g * (n - 1)) / n).max(1);
+        let h = p(14);
+        let lit = (loud(level) * n as f32).round() as i32;
+        for k in 0..n {
+            let bx = x + k * (bw + g);
+            let col = if k < lit && !dim {
+                if k >= 11 {
+                    self.pal.bad
+                } else if k >= 9 {
+                    self.pal.warn
+                } else {
+                    self.pal.accent
+                }
+            } else {
+                self.pal.track
+            };
+            if k < lit && !dim && k == lit - 1 {
+                c.glow(bx, cy - h / 2, bw, h, p(3) as f32, p(5), alpha(col, 0x55));
             }
+            c.round_rect(bx, cy - h / 2, bw, h, p(3) as f32, col);
         }
-        let tx = x + p(38);
-        let tw = w - p(38) - p(12);
-        let (_, nh) = text_w(c, &d.name, self.fonts.bold, tx, y + p(10), tw, self.pal.text);
-        let mut sub = d.sub.clone();
-        if d.calls {
-            sub = if sub.is_empty() { "для звонков".into() } else { format!("{sub} · для звонков") };
-        }
-        if !sub.is_empty() {
-            text_w(c, &sub, self.fonts.small, tx, y + p(10) + nh, tw, self.pal.sub);
-        }
-        let on = d.level > 0.003;
-        let col = if on { self.pal.accent } else { self.pal.border };
-        let track = if mic { self.pal.track } else { (self.pal.track & 0x00FF_FFFF) | 0x9900_0000 };
-        bar(c, tx, y + h - p(11), tw, p(4), loud(d.level), col, track);
     }
 
-    /// Карточка устройств. Возвращает её высоту.
+    /// Строка громкости: «без звука», название, индикатор, ползунок, число.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::home) fn dev_card(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, mic: bool, v: &audio::View) {
+    fn vol_row(&mut self, c: &mut Canvas, x: i32, cy: i32, w: i32, name: &str, icon: Option<Rc<Img>>, level: f32, v: Vol, value: f32, muted: bool, mic: bool) {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
-        let pad = p(16);
-        card(c, &self.pal, x, y, w, h, self.dpi);
-        let (title, empty) = if mic {
-            ("Тебя слышит", "Микрофонов не нашлось")
-        } else {
-            ("Звук идёт в", "Колонок и наушников не нашлось")
-        };
-        text(c, title, self.fonts.head, x + pad, y + pad, self.pal.sub);
-        let list = if mic { &v.ins } else { &v.outs };
-        if list.is_empty() {
-            text(c, empty, self.fonts.body, x + pad, y + p(48), self.pal.sub);
+        let bs = p(32);
+        self.mute_btn(c, x, cy - bs / 2, bs, v, muted, mic);
+        let mut nx = x + bs + p(12);
+        if let Some(img) = icon {
+            c.image(&img, nx, cy - img.h / 2);
+            nx += p(24) + p(8);
         }
+        let nw = x + bs + p(12) + p(170) - nx;
+        let m = mask_of(name, self.fonts.bold, nw);
+        c.mask(&m, nx, cy - m.h / 2, if muted { self.pal.sub } else { self.pal.text });
+        let vx = x + bs + p(12) + p(170) + p(12);
+        let narrow = w < p(560);
+        let vw = if narrow { 0 } else { p(120) };
+        if !narrow {
+            self.vu(c, vx, cy, vw, level, muted);
+        }
+        let right = x + w;
+        let label = if muted { "выкл".to_string() } else { format!("{:.0}", value * 100.0) };
+        text_r(c, &label, self.fonts.num, right, cy - p(8), if muted { self.pal.sub } else { self.pal.text });
+        let sx = vx + vw + if narrow { 0 } else { p(18) };
+        self.slider(c, sx, cy, right - p(46) - sx, v, value, muted);
+    }
+
+    /// Строка «Звук идёт в» / «Тебя слышит»: устройства кнопками. Возвращает высоту строки.
+    #[allow(clippy::too_many_arguments)]
+    fn dev_chips(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, label: &str, list: &[audio::Dev], mic: bool, draw: bool) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let lw = p(150);
+        let (cx0, cw) = (x + lw, w - lw);
+        let ch = p(32);
+        let mut cx = cx0;
+        let mut cy = y + p(10);
+        let mut places = Vec::new();
         for (i, d) in list.iter().enumerate() {
-            let hit = if mic { Hit::InDev(i) } else { Hit::OutDev(i) };
-            self.dev_row(c, x + p(6), y + p(40) + i as i32 * p(60), w - p(12), d, hit, mic);
+            let name = if d.calls { format!("{} · звонки", d.name) } else { d.name.clone() };
+            let tw = mask_of(&name, self.fonts.small, p(260)).w;
+            let bw = tw + p(24) + if mic { p(14) } else { 0 };
+            if cx > cx0 && cx + bw > cx0 + cw {
+                cx = cx0;
+                cy += ch + p(6);
+            }
+            places.push((i, cx, cy, bw, name));
+            cx += bw + p(6);
         }
-        let (vol, which) = if mic { (v.in_vol, Vol::In) } else { (v.out_vol, Vol::Out) };
-        if let Some((val, muted)) = vol {
-            let ry = y + h - p(52);
-            c.fill_rect(x + pad, ry, w - 2 * pad, 1, self.pal.border);
-            let bs = p(32);
-            let by = ry + p(10);
-            self.mute_btn(c, x + p(10), by, bs, which, muted, mic);
-            let sx = x + p(10) + bs + p(14);
-            let right = x + w - pad;
-            let pw = p(40);
-            self.slider(c, sx, by + bs / 2, right - pw - sx - p(10), which, val, muted);
-            let label = if muted { "выкл".to_string() } else { format!("{:.0}", val * 100.0) };
-            text_r(c, &label, self.fonts.bold, right, by + p(6), if muted { self.pal.sub } else { self.pal.text });
+        let h = (cy + ch + p(10) - y).max(p(52));
+        if !draw {
+            return h;
         }
+        text(c, label, self.fonts.body, x, y + h / 2 - p(9), self.pal.sub);
+        if list.is_empty() {
+            text(c, if mic { "микрофонов не нашлось" } else { "колонок и наушников не нашлось" }, self.fonts.small, cx0, y + h / 2 - p(8), self.pal.sub);
+        }
+        for (i, bx, by, bw, name) in places {
+            let d = &list[i];
+            let what = if mic { Hit::InDev(i) } else { Hit::OutDev(i) };
+            let hot = self.hit(bx, by, bw, ch, what);
+            let r = p(10) as f32;
+            if d.default {
+                c.glow(bx, by, bw, ch, r, p(8), alpha(self.pal.accent, 0x26));
+                c.round_rect(bx, by, bw, ch, r, alpha(self.pal.accent, 0x1A));
+                c.round_stroke(bx, by, bw, ch, r, 1.0, alpha(self.pal.accent, 0x8C));
+            } else {
+                if hot {
+                    c.round_rect(bx, by, bw, ch, r, self.pal.hover);
+                }
+                c.round_stroke(bx, by, bw, ch, r, 1.0, if hot { alpha(self.pal.accent, 0x80) } else { self.pal.border });
+            }
+            let mut tx = bx + p(12);
+            if mic {
+                // огонёк: горит, когда микрофон тебя слышит
+                let l = loud(d.level);
+                let (dx, dy) = ((bx + p(14)) as f32, (by + ch / 2) as f32);
+                c.ellipse(dx, dy, p(4) as f32, p(4) as f32, self.pal.track);
+                if l > 0.05 {
+                    c.ellipse(dx, dy, p(4) as f32, p(4) as f32, alpha(self.pal.accent, (60.0 + 195.0 * l) as u32));
+                }
+                tx += p(12);
+            }
+            let m = mask_of(&name, self.fonts.small, p(260));
+            c.mask(&m, tx, by + (ch - m.h) / 2, if d.default { self.pal.text } else { self.pal.sub });
+        }
+        h
     }
 
     pub(in crate::home) fn ears_page(&mut self, c: &mut Canvas) -> i32 {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let mut y = self.header(c, x0, "Уши", "Куда идёт звук, какой микрофон тебя слышит и кто сколько шумит.");
+        let mut y = self.header(c, x0, "Уши", "Куда идёт звук, кто тебя слышит и кто сколько шумит");
         let v = self.ev.clone();
         if !v.ok {
             let msg = if self.ears.is_none() && !self.hwnd.is_null() { "Windows не показывает звуковые устройства" } else { "Котик прислушивается…" };
             text(c, msg, self.fonts.body, x0, y, self.pal.sub);
             return y + p(20);
         }
-        let gap = p(14);
-        let pad = p(16);
-        let w2 = (cw - gap) / 2;
+        let gap = p(12);
+        let pad = p(18);
+        let inner = cw - 2 * pad;
+        let row = p(52);
 
-        // устройства: вывод слева, микрофоны справа, одной высоты
-        let rows = v.outs.len().max(v.ins.len()).max(1) as i32;
-        let has_vol = v.out_vol.is_some() || v.in_vol.is_some();
-        let hd = p(44) + rows * p(60) + if has_vol { p(56) } else { p(8) };
-        self.dev_card(c, x0, y, w2, hd, false, &v);
-        self.dev_card(c, x0 + w2 + gap, y, w2, hd, true, &v);
-        y += hd + p(10);
+        // ---- устройства и общая громкость
+        let h_out = self.dev_chips(c, 0, 0, inner, "Звук идёт в", &v.outs, false, false);
+        let h_in = self.dev_chips(c, 0, 0, inner, "Тебя слышит", &v.ins, true, false);
+        let vols = v.out_vol.is_some() as i32 + v.in_vol.is_some() as i32;
+        let h1 = h_out + h_in + vols * row + p(4);
+        card(c, &self.pal, x0, y, cw, h1, dpi);
+        let mut ry = y;
+        self.dev_chips(c, x0 + pad, ry, inner, "Звук идёт в", &v.outs, false, true);
+        ry += h_out;
+        c.fill_rect(x0 + pad, ry, inner, 1, self.pal.border);
+        self.dev_chips(c, x0 + pad, ry, inner, "Тебя слышит", &v.ins, true, true);
+        ry += h_in;
+        let out_dev = v.outs.iter().find(|d| d.default).cloned();
+        let in_dev = v.ins.iter().find(|d| d.default).cloned();
+        if let Some((val, muted)) = v.out_vol {
+            c.fill_rect(x0 + pad, ry, inner, 1, self.pal.border);
+            let (name, lv) = out_dev.map_or(("Звук".to_string(), 0.0), |d| (d.name, d.level));
+            self.vol_row(c, x0 + pad, ry + row / 2, inner, &name, None, lv, Vol::Out, val, muted, false);
+            ry += row;
+        }
+        if let Some((val, muted)) = v.in_vol {
+            c.fill_rect(x0 + pad, ry, inner, 1, self.pal.border);
+            let (name, lv) = in_dev.map_or(("Микрофон".to_string(), 0.0), |d| (d.name, d.level));
+            self.vol_row(c, x0 + pad, ry + row / 2, inner, &name, None, lv, Vol::In, val, muted, true);
+        }
+        y += h1 + gap;
+
+        // ---- микшер
+        let n = v.apps.len() as i32;
+        let hm = p(14) + p(30) + n.max(1) * row + p(4);
+        card(c, &self.pal, x0, y, cw, hm, dpi);
+        text(c, "Микшер", self.fonts.bold, x0 + pad, y + p(14), self.pal.text);
+        text_r(c, "программы со звуком", self.fonts.small, x0 + cw - pad, y + p(15), self.pal.sub);
+        if n == 0 {
+            text(c, "Сейчас тихо. Включи музыку или видео — программа появится здесь", self.fonts.small, x0 + pad, y + p(44) + row / 2 - p(8), self.pal.sub);
+        }
+        for (i, a) in v.apps.iter().enumerate() {
+            let ry = y + p(44) + i as i32 * row;
+            c.fill_rect(x0 + pad, ry, inner, 1, self.pal.border);
+            let icon = if a.system { self.icons.get("ears").map(clone_img).map(Rc::new) } else { a.icon.clone() };
+            self.vol_row(c, x0 + pad, ry + row / 2, inner, &a.name, icon, a.level, Vol::App(i), a.volume, a.muted, false);
+        }
+        y += hm + p(10);
+
+        // ---- пояснение и кнопки Windows
         if v.mic_blocked {
-            let h = para(
-                c,
-                "Windows не даёт программам слушать микрофон, поэтому полоски стоят на месте.",
-                self.fonts.small,
-                x0,
-                y,
-                cw - p(200),
-                self.pal.warn,
-            );
+            let h = para(c, "Windows не даёт программам слушать микрофон, поэтому огоньки не горят.", self.fonts.small, x0, y, cw - p(200), self.pal.warn);
             self.button(c, x0 + cw - p(190), y - p(4), p(190), p(30), "Открыть настройки", false, Hit::Settings("ms-settings:privacy-microphone"));
             y += h.max(p(26)) + p(8);
         } else {
             y += para(
                 c,
-                "Скажи что-нибудь — полоска покажет, какой микрофон тебя слышит. Пока открыта эта страница, Windows показывает значок микрофона: котик слушает, но ничего не записывает.",
+                "Скажи что-нибудь — огонёк покажет, какой микрофон тебя слышит. Пока страница открыта, Windows показывает значок микрофона: котик слушает, но ничего не записывает.",
                 self.fonts.small,
                 x0,
                 y,
                 cw,
-                self.pal.sub,
+                alpha(self.pal.sub, 0xCC),
             );
         }
-        y += gap;
-
-        // микшер
-        let n = v.apps.len() as i32;
-        let row = p(52);
-        let hm = p(48) + n.max(1) * row + p(6);
-        card(c, &self.pal, x0, y, cw, hm, self.dpi);
-        text(c, "Микшер", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
-        text_r(c, "программы, которые играют звук", self.fonts.small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
-        if n == 0 {
-            text(c, "Сейчас тихо. Включи музыку или видео — программа появится здесь.", self.fonts.body, x0 + pad, y + p(50), self.pal.sub);
-        }
-        let right = x0 + cw - pad;
-        for (i, a) in v.apps.iter().enumerate() {
-            let ry = y + p(44) + i as i32 * row;
-            if i > 0 {
-                c.fill_rect(x0 + pad, ry, cw - 2 * pad, 1, self.pal.border);
-            }
-            let cy = ry + row / 2;
-            let is = p(24);
-            let icon = if a.system { self.icons.get("ears").map(clone_img).map(Rc::new) } else { a.icon.clone() };
-            match icon {
-                Some(img) => c.image(&img, x0 + pad + (is - img.w) / 2, cy - img.h / 2),
-                None => {
-                    let r = is as f32 / 2.0;
-                    c.ellipse((x0 + pad) as f32 + r, cy as f32, r, r, self.pal.track);
-                    let first: String = a.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                    text_c(c, &first, self.fonts.bold, x0 + pad + is / 2, cy, self.pal.text);
-                }
-            }
-            let nx = x0 + pad + is + p(12);
-            let nw = p(190);
-            let m = mask_of(&a.name, self.fonts.bold, nw);
-            let col = if a.level > 0.003 && !a.muted { self.pal.text } else { self.pal.sub };
-            c.mask(&m, nx, cy - m.h / 2 - p(3), col);
-            // живой уровень под названием
-            bar(c, nx, cy + m.h / 2 + p(1), p(80), p(3), loud(a.level), self.pal.accent, self.pal.track);
-            let bs = p(32);
-            self.mute_btn(c, right - bs + p(6), cy - bs / 2, bs, Vol::App(i), a.muted, false);
-            let pr = right - bs - p(4);
-            let label = if a.muted { "выкл".to_string() } else { format!("{:.0}", a.volume * 100.0) };
-            text_r(c, &label, self.fonts.bold, pr, cy - p(9), if a.muted { self.pal.sub } else { self.pal.text });
-            let sx = nx + nw + p(18);
-            self.slider(c, sx, cy, pr - p(46) - sx, Vol::App(i), a.volume, a.muted);
-        }
-        y += hm + gap;
-
-        let bw = p(210);
-        self.button(c, x0, y, bw, p(34), "Параметры звука Windows", false, Hit::Settings("ms-settings:sound"));
-        self.button(c, x0 + bw + p(8), y, p(240), p(34), "Звук программ в Windows", false, Hit::Settings("ms-settings:apps-volume"));
+        y += p(10);
+        let b1 = mask_of("Параметры звука Windows", self.fonts.body, 4000).w + p(32);
+        let b2 = mask_of("Звук программ в Windows", self.fonts.body, 4000).w + p(32);
+        self.button(c, x0, y, b1, p(34), "Параметры звука Windows", false, Hit::Settings("ms-settings:sound"));
+        self.button(c, x0 + b1 + p(8), y, b2, p(34), "Звук программ в Windows", false, Hit::Settings("ms-settings:apps-volume"));
         y + p(34)
     }
 }
