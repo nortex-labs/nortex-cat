@@ -1211,12 +1211,6 @@ impl App {
                 self.show_bubble("Расширение работает ✓", &format!("{name}: вижу ChatGPT, Claude и Gemini"), Face::Happy, 8);
             }
             home::browser_changed();
-        } else if v["e"] == "__music" {
-            // музыка со страницы: расширение подсказывает плееру
-            if self.cfg.toys.has(Toy::Player) {
-                crate::player::web_music(&v);
-            }
-            return;
         } else if v["e"] == "__home" {
             let page = page_code(v["p"].as_str().unwrap_or(""));
             unsafe { PostMessageW(self.hwnd, WM_APP_HOME, page, 0) };
@@ -1237,9 +1231,6 @@ impl App {
             let s: Vec<f32> = b.get(44..).unwrap_or(&[]).chunks(2).filter(|c| c.len() == 2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
             self.voice_recognize(s);
         } else {
-            if v["e"] == "SessionEnd" {
-                crate::player::web_closed(v["s"].as_str().unwrap_or(""));
-            }
             // без игрушки «Нейросети за работой» котик на Claude не смотрит
             if !self.cfg.toys.has(Toy::Claude) {
                 return;

@@ -26,7 +26,6 @@ const FILES: &[(&str, &[u8])] = &[
     ("manifest.json", include_bytes!("../browser/manifest.json")),
     ("background.js", include_bytes!("../browser/background.js")),
     ("content.js", include_bytes!("../browser/content.js")),
-    ("music.js", include_bytes!("../browser/music.js")),
     ("icons/cat16.png", include_bytes!("../browser/icons/cat16.png")),
     ("icons/cat32.png", include_bytes!("../browser/icons/cat32.png")),
     ("icons/cat48.png", include_bytes!("../browser/icons/cat48.png")),
@@ -293,23 +292,6 @@ pub fn to_event(m: &Value) -> Option<Value> {
     let session = format!("web:{browser}:{tab}");
     match m["kind"].as_str()? {
         "hello" => Some(json!({"e": "__browser", "b": browser})),
-        // что играет на музыкальном сайте — для Плеера
-        "music" => {
-            let s = |k: &str, n: usize| m[k].as_str().unwrap_or("").chars().take(n).collect::<String>();
-            let art = s("art", 1000);
-            let art = if art.starts_with("https://") { art } else { String::new() };
-            let mut ev = json!({"e": "__music", "t": s("t", 200), "a": s("a", 200), "al": s("al", 200), "art": art, "pl": m["pl"].as_bool().unwrap_or(false), "b": browser, "tab": tab});
-            // время, громкость на сайте и лайк — если страница их отдала
-            for k in ["p", "d", "v"] {
-                if let Some(x) = m[k].as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
-                    ev[k] = json!(x);
-                }
-            }
-            if let Some(l) = m["lk"].as_bool() {
-                ev["lk"] = json!(l);
-            }
-            Some(ev)
-        }
         "closed" => Some(json!({"e": "SessionEnd", "s": session})),
         "state" => {
             let site = m["site"].as_str()?;
@@ -327,93 +309,8 @@ pub fn to_event(m: &Value) -> Option<Value> {
     }
 }
 
-/// Браузер этого посредника (узнаём из первых сообщений расширения).
-static MY_BROWSER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-static OUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const HOST_CLASS: &str = "NortexCatHost";
-
-/// Сообщение расширению: «длина (4 байта) + JSON» в stdout.
-fn to_extension(v: &Value) {
-    use std::io::Write;
-    let _g = OUT.lock();
-    let b = v.to_string();
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(&(b.len() as u32).to_le_bytes()).and_then(|_| out.write_all(b.as_bytes())).and_then(|_| out.flush());
-}
-
-/// Команда странице с музыкой (котик → посредник этого браузера → расширение → вкладка):
-/// `seek` (секунды), `vol` (0..1), `like`.
-pub fn command(browser: &str, tab: i64, cmd: &str, v: f64) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
-    let msg = json!({"kind": "cmd", "b": browser, "tab": tab, "cmd": cmd, "v": v}).to_string();
-    let cls = crate::win::wide(HOST_CLASS);
-    let mut prev = std::ptr::null_mut();
-    for _ in 0..16 {
-        let h = unsafe { FindWindowExW(HWND_MESSAGE, prev, cls.as_ptr(), std::ptr::null()) };
-        if h.is_null() {
-            break;
-        }
-        crate::hook::send(h, &msg);
-        prev = h;
-    }
-}
-
-unsafe extern "system" fn host_proc(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, wp: usize, lp: isize) -> isize {
-    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    if msg == WM_COPYDATA && lp != 0 {
-        let cds = &*(lp as *const COPYDATASTRUCT);
-        let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
-        if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
-            let mine = MY_BROWSER.lock().map(|b| b.clone()).unwrap_or_default();
-            if v["kind"] == "cmd" && v["b"].as_str() == Some(mine.as_str()) {
-                to_extension(&v);
-            }
-        }
-        return 1;
-    }
-    DefWindowProcW(hwnd, msg, wp, lp)
-}
-
-/// Окно для команд от котика (только сообщения, на экране его нет).
-fn host_window() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    unsafe {
-        let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
-        let cls = crate::win::wide(HOST_CLASS);
-        let wc = WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(host_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinst,
-            hIcon: std::ptr::null_mut(),
-            hCursor: std::ptr::null_mut(),
-            hbrBackground: std::ptr::null_mut(),
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: cls.as_ptr(),
-        };
-        RegisterClassW(&wc);
-        CreateWindowExW(0, cls.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), hinst, std::ptr::null());
-        let mut m: MSG = std::mem::zeroed();
-        while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
-            DispatchMessageW(&m);
-        }
-    }
-}
-
-/// Посредник: читает расширение (stdin) и ждёт команд котика (окно).
-/// Браузер закрыл связь — выходим.
-pub fn run_host() {
-    std::thread::spawn(|| {
-        read_host();
-        std::process::exit(0);
-    });
-    host_window();
-}
-
 /// Читает сообщения из stdin, пока браузер не закроет связь.
-fn read_host() {
+pub fn run_host() {
     let mut stdin = std::io::stdin().lock();
     let echo = std::env::var_os("CLAUDECAT_HOST_ECHO").is_some();
     loop {
@@ -430,13 +327,6 @@ fn read_host() {
             return;
         }
         let Ok(m) = serde_json::from_slice::<Value>(&buf) else { continue };
-        if let Some(b) = m["browser"].as_str() {
-            if let Ok(mut my) = MY_BROWSER.lock() {
-                if my.as_str() != b {
-                    *my = b.to_string();
-                }
-            }
-        }
         let Some(ev) = to_event(&m) else { continue };
         // проверка без котика: события — строками в stdout
         if echo {
@@ -466,11 +356,6 @@ mod tests {
         assert_eq!(to_event(&json!({"kind": "closed", "tab": 3, "browser": "chrome"})).unwrap()["e"], "SessionEnd");
         assert_eq!(to_event(&json!({"kind": "hello", "browser": "edge"})).unwrap()["b"], "edge");
         assert!(to_event(&json!({"kind": "state", "site": "evil", "generating": true})).is_none());
-        let mu = to_event(&json!({"kind": "music", "t": "Хочешь?", "a": "Земфира", "art": "http://x/1.jpg", "pl": true, "tab": 7, "browser": "chrome"})).unwrap();
-        assert_eq!((mu["e"].as_str(), mu["t"].as_str(), mu["art"].as_str(), mu["pl"].as_bool(), mu["tab"].as_i64()), (Some("__music"), Some("Хочешь?"), Some(""), Some(true), Some(7)));
-        assert!(mu.get("p").is_none() && mu.get("lk").is_none(), "нет времени и лайка — не придумываем");
-        let mu = to_event(&json!({"kind": "music", "t": "Хочешь?", "pl": true, "tab": 7, "browser": "chrome", "p": 61.5, "d": 200.0, "v": 0.5, "lk": false})).unwrap();
-        assert_eq!((mu["p"].as_f64(), mu["d"].as_f64(), mu["v"].as_f64(), mu["lk"].as_bool()), (Some(61.5), Some(200.0), Some(0.5), Some(false)));
     }
 
     #[test]

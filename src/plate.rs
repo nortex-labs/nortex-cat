@@ -536,34 +536,14 @@ fn fmt_time(s: f64) -> String {
 pub struct CardZones {
     /// Полоса времени: (x, y, ширина, высота) — щелчок мотает.
     pub bar: Option<(i32, i32, i32, i32)>,
-    /// Сердечко «Нравится».
-    pub heart: Option<(i32, i32, i32, i32)>,
-    /// «Поселить котика в браузер» — открыть страницу «Плеер».
-    pub hint: Option<(i32, i32, i32, i32)>,
 }
 
 fn inside((x, y, w, h): (i32, i32, i32, i32), px_: i32, py: i32) -> bool {
     px_ >= x && px_ < x + w && py >= y && py < y + h
 }
 
-/// Сердечко: две окружности и треугольник; `on` — закрашено.
-fn heart(c: &mut Canvas, x: f32, y: f32, s: f32, on: bool, col: u32, hole: u32) {
-    let r = s * 0.27;
-    let paint = |c: &mut Canvas, k: f32, col: u32| {
-        let rr = r * k;
-        c.ellipse(x - r, y - s * 0.12, rr, rr, col);
-        c.ellipse(x + r, y - s * 0.12, rr, rr, col);
-        let d = r * (1.0 - k);
-        c.poly(&[(x - 2.0 * r + d * 0.9, y - s * 0.02), (x + 2.0 * r - d * 0.9, y - s * 0.02), (x, y + s * 0.42 - d * 1.6)], col);
-    };
-    paint(c, 1.0, col);
-    if !on {
-        paint(c, 0.6, hole);
-    }
-}
-
 /// Карточка при наведении: обложка крупно, название целиком, время, громкость.
-/// Полоса времени мотает песню, сердечко — лайк на сайте.
+/// Полоса времени мотает песню (если программа разрешает).
 #[allow(clippy::too_many_arguments)]
 fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&Img>, vol: Option<f32>, masks: &mut Masks) -> (Canvas, CardZones) {
     let mut z = CardZones::default();
@@ -589,23 +569,12 @@ fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&I
     let tx = cx + cs + p(12);
     let tw = w - tx - p(14);
     let mut y = p(14);
-    // лайк — только если сайт даёт кнопку и на вкладке живёт котик
-    if let Some(on) = t.like {
-        let hs = p(18);
-        let (hx, hy) = (w - p(14) - hs, p(10));
-        heart(&mut c, (hx + hs / 2) as f32, (hy + hs / 2) as f32, hs as f32, on, if on { ORANGE } else { th.sub }, th.bubble_bg);
-        z.heart = Some((hx - p(6), hy - p(4), hs + p(12), hs + p(8)));
-    }
-    let title_w = if t.like.is_some() { tw - p(26) } else { tw };
     let title = if t.title.is_empty() { player::app_name(&t.app) } else { t.title.clone() };
-    let m = masks.get(&title, p(13), 600, title_w);
+    let m = masks.get(&title, p(13), 600, tw);
     let mh = m.h;
     c.mask(m, tx, y, th.text);
     y += mh;
-    // музыка в браузере, а котика там нет — подсказать, что он умеет больше
-    let hint = t.link.is_none() && player::in_browser(&t.app);
-    let lines = if hint { 1 } else { 2 };
-    for line in [&t.artist, &t.album].into_iter().filter(|s| !s.is_empty()).take(lines) {
+    for line in [&t.artist, &t.album].into_iter().filter(|s| !s.is_empty()).take(2) {
         let m = masks.get(line, p(12), 400, tw);
         let mh = m.h;
         c.mask(m, tx, y, th.sub);
@@ -613,22 +582,11 @@ fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&I
     }
     // где играет и громкость этой программы в микшере Windows
     let mut what = player::app_name(&t.app);
-    if let Some(v) = t.site_vol {
-        what += &format!(" · на сайте {}%", (v * 100.0).round());
-    } else if let Some(v) = vol {
+    if let Some(v) = vol {
         what += &format!(" · громкость {}%", (v * 100.0).round());
     }
     let m = masks.get(&what, p(11), 400, tw);
-    let mh = m.h;
     c.mask(m, tx, y + p(2), th.accent);
-    y += mh + p(2);
-    if hint {
-        let m = masks.get("Поселить котика в браузер ›", p(11), 600, tw);
-        let (mw, mh) = (m.w, m.h);
-        c.mask(m, tx, y + p(2), th.text);
-        c.fill_rect(tx, y + p(3) + mh, mw, 1, th.sub);
-        z.hint = Some((tx - p(4), y, mw + p(8), mh + p(6)));
-    }
     // время песни
     if let Some((pos, dur)) = t.pos_now() {
         let by = h - p(22);
@@ -1029,23 +987,13 @@ pub fn refresh() {
     with(|p| p.redraw());
 }
 
-fn media_key(vk: u16) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    let key = |up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_EXTENDEDKEY | if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 } },
-    };
-    let inputs = [key(false), key(true)];
-    unsafe { SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-}
-
 fn click(x: i32) {
     let c = cfg();
-    let Some((h, web, sources)) = with(|p| {
+    let Some((h, sources)) = with(|p| {
         p.hide_card();
         let (_, _, w, hh) = p.at?;
         let t = p.track.as_ref()?;
-        Some((hit(x, w, hh, p.spot?.dpi, &c), t.web, t.sources))
+        Some((hit(x, w, hh, p.spot?.dpi, &c), t.sources))
     })
     .flatten() else {
         return;
@@ -1057,20 +1005,10 @@ fn click(x: i32) {
         Hit::Body if sources > 1 => Cmd::Switch,
         Hit::Body => return,
     };
-    // данные только со страницы — кнопками музыки на клавиатуре
-    if web && cmd != Cmd::Switch {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK};
-        media_key(match cmd {
-            Cmd::Prev => VK_MEDIA_PREV_TRACK,
-            Cmd::Next => VK_MEDIA_NEXT_TRACK,
-            _ => VK_MEDIA_PLAY_PAUSE,
-        });
-    } else {
-        player::send(cmd);
-    }
+    player::send(cmd);
 }
 
-/// Щелчок по карточке: перемотать, лайк, подсказка про браузер.
+/// Щелчок по карточке: перемотать.
 fn card_click(x: i32, y: i32) {
     let Some((z, t, m)) = with(|p| Some((p.zones, p.track.clone()?, px(8, p.spot?.dpi)))).flatten() else { return };
     // полосу легко задеть: по краям запас
@@ -1078,14 +1016,8 @@ fn card_click(x: i32, y: i32) {
         let _ = (by, bh);
         if let Some((_, dur)) = t.pos_now() {
             let f = ((x - bx) as f64 / bw.max(1) as f64).clamp(0.0, 1.0);
-            player::seek(&t, f * dur);
+            player::seek(f * dur);
         }
-    } else if z.heart.is_some_and(|h| inside(h, x, y)) {
-        player::like(&t);
-    } else if z.hint.is_some_and(|h| inside(h, x, y)) {
-        with(|p| p.hide_card());
-        crate::home::open(Some(crate::home::Page::Player));
-        return;
     } else {
         return;
     }
@@ -1110,11 +1042,7 @@ fn wheel(delta: i32) {
         return;
     };
     let step = notches as f32 * 0.05;
-    // на вкладке живёт котик — громкость самого сайта
-    let site = if c.wheel == 0 { with(|p| p.track.clone()).flatten().and_then(|t| player::site_volume(&t, step)) } else { None };
-    let (v, msg) = if let Some(sv) = site {
-        (None, format!("Громкость на сайте {}%", (sv * 100.0).round()))
-    } else if c.wheel == 1 {
+    let (v, msg) = if c.wheel == 1 {
         let v = crate::audio::system_volume(step);
         (None, v.map_or("Звук недоступен".to_string(), |v| format!("Громкость компьютера {}%", (v * 100.0).round())))
     } else {
