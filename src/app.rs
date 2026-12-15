@@ -1786,6 +1786,7 @@ fn pin_items(a: &App) -> Vec<menu::Item> {
                 Act::Ocr => item.hint(&combo_text(&a.cfg.ocr_hotkey)),
                 Act::Awake => item.checked(crate::awake::is_on()),
                 Act::Switch => item.checked(a.cfg.sw_on),
+                Act::Mute if crate::audio::system_muted() == Some(true) => item.hint("выключен"),
                 Act::Clean => match crate::litter::latest().map(|r| r.junk()).filter(|&b| b > 0) {
                     Some(b) => item.hint(&crate::sensors::fmt_bytes(b)),
                     None => item,
@@ -1876,7 +1877,8 @@ pub(crate) fn pins() -> Vec<String> {
 /// Закрепить или открепить пункт. Ошибка — котик говорит её облачком.
 pub(crate) fn toggle_pin(code: &str) -> Result<bool, String> {
     with_app(|a| {
-        let r = crate::pins::toggle(&mut a.cfg.pins, code);
+        let toys = a.cfg.toys.clone();
+        let r = crate::pins::toggle(&mut a.cfg.pins, code, |t| toys.has(t));
         match &r {
             Ok(_) => a.cfg.save(),
             Err(e) => {
@@ -3140,6 +3142,14 @@ fn tg_to_claude(tag: &str, text: &str) {
     // процесс с этим номером должен быть всё ещё Claude: иначе текст уйдёт в обычную командную строку
     if pid == 0 || !crate::win::is_claude_exe(&crate::win::process_name(pid)) {
         tg::send(&format!("Claude в «{project}» уже закрыт — некуда отправить."), Kb::None);
+        return;
+    }
+    // Claude ждёт ответа на вопрос: текст попал бы в меню вопроса, а цифра в начале выбрала бы вариант
+    if with_app(|a| a.state.live(pid)).flatten().is_some_and(|l| l.need.is_some()) {
+        tg::send(
+            &format!("Claude в «{project}» сейчас ждёт ответа на вопрос — ответь кнопкой под вопросом, потом пиши."),
+            Kb::None,
+        );
         return;
     }
     let text = text.to_string();

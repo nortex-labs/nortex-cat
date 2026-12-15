@@ -957,6 +957,11 @@ pub fn active_pids(capture: bool) -> Vec<u32> {
     })
 }
 
+/// Выключен ли звук компьютера (для пункта «Звук компьютера» в меню котика).
+pub fn system_muted() -> Option<bool> {
+    Ears::new(16)?.view.out_vol.map(|(_, muted)| muted)
+}
+
 /// Плеер: громкость всей системы на `delta`. Возвращает новую.
 pub fn system_volume(delta: f32) -> Option<f32> {
     let mut e = Ears::new(16)?;

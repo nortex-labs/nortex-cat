@@ -87,6 +87,8 @@ pub fn render(pdf: &Path, dir: &Path, progress: &dyn Fn(u8)) -> Result<u32, Stri
     }
     std::fs::create_dir_all(dir).map_err(|e| crate::drop::io_why(&e))?;
     let digits = n.to_string().len().max(2);
+    // толстая книга — помельче, иначе сотни страниц по 4000 px займут гигабайты
+    let max_w = if n > 50 { 1600 } else { 4000 };
     for i in 0..n {
         if crate::drop::stopped() {
             let _ = std::fs::remove_dir_all(dir);
@@ -95,8 +97,8 @@ pub fn render(pdf: &Path, dir: &Path, progress: &dyn Fn(u8)) -> Result<u32, Stri
         let run = || -> windows::core::Result<Vec<u8>> {
             let page = doc.GetPage(i)?;
             let size = page.Size()?;
-            // вдвое крупнее экранного (≈190 точек на дюйм), но не больше 4000 px
-            let w = ((size.Width * 2.0) as u32).clamp(200, 4000);
+            // вдвое крупнее экранного (≈190 точек на дюйм), но не больше max_w
+            let w = ((size.Width * 2.0) as u32).clamp(200, max_w);
             let opt = PdfPageRenderOptions::new()?;
             opt.SetDestinationWidth(w)?;
             let stream = InMemoryRandomAccessStream::new()?;

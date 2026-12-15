@@ -500,6 +500,19 @@ fn do_power(p: Power) {
         let e = std::io::Error::last_os_error();
         crate::mood::note(&format!("пульт: не вышло ({e})"));
         tg::send(&format!("Windows не дала: {e}"), Kb::None);
+    } else if p != Power::Sleep {
+        // программа с несохранённым держит выключение — в телефоне должно быть видно, что оно не случилось
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(90));
+            crate::mood::note("пульт: компьютер всё ещё включён");
+            tg::send(
+                &format!(
+                    "{} Компьютер ещё включён: какая-то программа, наверное, спрашивает «Сохранить?». Ответить на неё можно только за компьютером",
+                    p.icon()
+                ),
+                Kb::None,
+            );
+        });
     }
 }
 

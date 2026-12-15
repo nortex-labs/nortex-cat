@@ -366,7 +366,10 @@ fn old_downloads(dir: &Path, now: SystemTime) -> Vec<OldFile> {
         if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || name.eq_ignore_ascii_case("desktop.ini") {
             continue;
         }
-        let a = age(&md, now);
+        // для файлов учитываем и последнее открытие (если Windows его записывает):
+        // инструкцию, которую читают каждую неделю, не убираем
+        let opened = if md.is_dir() { None } else { md.accessed().ok().and_then(|t| now.duration_since(t).ok()) };
+        let a = opened.map_or(age(&md, now), |o| o.min(age(&md, now)));
         if a < OLD_DOWNLOAD {
             continue;
         }
@@ -545,6 +548,19 @@ fn to_trash(path: &str) -> bool {
     unsafe { SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted == 0 }
 }
 
+/// Есть ли у диска с этой папкой Корзина. У флешек и сетевых дисков её нет:
+/// Windows спросила бы «Удалить навсегда?» посреди уборки по расписанию.
+fn has_bin(dir: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let s = dir.to_string_lossy();
+    if s.starts_with(r"\\") {
+        return false; // сетевая папка
+    }
+    let root: Vec<u16> = s.chars().take(3).collect::<String>().encode_utf16().chain([0]).collect();
+    // 3 — DRIVE_FIXED
+    unsafe { GetDriveTypeW(root.as_ptr()) == 3 }
+}
+
 /// Уборка по расписанию: мусор, Корзина старше 30 дней, по желанию —
 /// старое из «Загрузок» в Корзину.
 fn auto_clean(r: &Roots, stuck: &mut HashSet<PathBuf>, now: SystemTime, downloads: bool) -> Cleaned {
@@ -554,7 +570,7 @@ fn auto_clean(r: &Roots, stuck: &mut HashSet<PathBuf>, now: SystemTime, download
     res.bin_old = b;
     res.bytes += b;
     res.files += n;
-    if downloads {
+    if downloads && (r.test.is_some() || r.downloads.as_deref().is_some_and(has_bin)) {
         for o in r.downloads.as_deref().map(|d| old_downloads(d, now)).unwrap_or_default() {
             let ok = match &r.test {
                 // тест: «Корзина» — своя папка
@@ -717,7 +733,7 @@ mod tests {
     fn aged(p: &Path, days: u64) {
         let t = SystemTime::now() - Duration::from_secs(days * 86400);
         let f = File::options().write(true).open(p).unwrap();
-        f.set_times(FileTimes::new().set_modified(t).set_created(t)).unwrap();
+        f.set_times(FileTimes::new().set_modified(t).set_accessed(t).set_created(t)).unwrap();
     }
 
     fn aged_dir(p: &Path, days: u64) {
@@ -725,7 +741,7 @@ mod tests {
         let t = SystemTime::now() - Duration::from_secs(days * 86400);
         // папку открыть можно только с FILE_FLAG_BACKUP_SEMANTICS
         let f = fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(p).unwrap();
-        f.set_times(FileTimes::new().set_modified(t).set_created(t)).unwrap();
+        f.set_times(FileTimes::new().set_modified(t).set_accessed(t).set_created(t)).unwrap();
     }
 
     fn put(p: &Path, bytes: usize, days: u64) {
@@ -785,6 +801,12 @@ mod tests {
         assert!(base.join(r"Docs\diploma.docx").exists(), "по junction не ходим");
         assert!(link.exists(), "и саму ссылку не удаляем");
         assert!(base.join(r"Downloads\old.zip").exists(), "«Загрузки» не трогаем");
+        // старый, но открытый на днях — не «давно не открывал»
+        put(&base.join(r"Opened\manual.pdf"), 7000, 200);
+        let f = File::options().write(true).open(base.join(r"Opened\manual.pdf")).unwrap();
+        f.set_times(FileTimes::new().set_accessed(SystemTime::now() - Duration::from_secs(3 * 86400))).unwrap();
+        drop(f);
+        assert!(old_downloads(&base.join("Opened"), now).is_empty(), "открывали 3 дня назад");
         let again = count(&r, &stuck, now);
         assert_eq!(again[0].bytes, 0, "занятый файл больше не считается");
         let _ = fs::remove_dir(&link);

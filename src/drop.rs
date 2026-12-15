@@ -741,6 +741,13 @@ const PACKED: [&str; 18] = ["zip", "7z", "rar", "gz", "xz", "bz2", "jpg", "jpeg"
 pub fn zip_dir(dir: &Path, out: &Path, k: &dyn Fn(u8)) -> std::io::Result<()> {
     let mut files = Vec::new();
     collect(dir, dir, &mut files);
+    // без zip64 в архиве не больше 65 535 записей: иначе счётчик переполнится и zip будет битым
+    if files.len() > u16::MAX as usize {
+        return Err(std::io::Error::other(format!(
+            "в папке {} файлов, а в такой архив влезает 65 535 — выбери папку поменьше",
+            files.len()
+        )));
+    }
     let total: u64 = files.iter().map(|(p, _)| std::fs::metadata(p).map_or(0, |m| m.len())).sum::<u64>().max(1);
     let mut done = 0u64;
     let mut z = std::fs::File::create(out)?;

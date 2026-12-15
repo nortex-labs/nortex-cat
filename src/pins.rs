@@ -96,13 +96,20 @@ pub fn for_toy(t: Toy) -> Option<&'static Pin> {
 }
 
 /// Закрепить или открепить. Возвращает новое состояние или ошибку, если места нет.
-pub fn toggle(pins: &mut Vec<String>, code: &str) -> Result<bool, String> {
+/// Меню полное — сначала освобождаем место от закреплённого у выключенных игрушек
+/// (в меню его не видно, а открепить его иначе неоткуда).
+pub fn toggle(pins: &mut Vec<String>, code: &str, has: impl Fn(Toy) -> bool) -> Result<bool, String> {
     if pins.iter().any(|p| p == code) {
         pins.retain(|p| p != code);
         return Ok(false);
     }
     if by_code(code).is_none() {
         return Err("Это закрепить нельзя".into());
+    }
+    if pins.len() >= MAX {
+        if let Some(i) = pins.iter().position(|c| by_code(c).and_then(|p| p.toy).is_some_and(|t| !has(t))) {
+            pins.remove(i);
+        }
     }
     if pins.len() >= MAX {
         return Err(format!("Можно {MAX} пунктов — сначала открепи какой-нибудь"));
@@ -150,15 +157,18 @@ mod tests {
     fn toggle_limit_and_roundtrip() {
         let mut p = from_value(&json!(["litter", "nope", "litter", "picker"]));
         assert_eq!(p, vec!["litter", "picker"]);
-        assert_eq!(toggle(&mut p, "litter"), Ok(false));
-        assert_eq!(toggle(&mut p, "litter"), Ok(true));
-        assert!(toggle(&mut p, "nope").is_err());
+        assert_eq!(toggle(&mut p, "litter", |_| true), Ok(false));
+        assert_eq!(toggle(&mut p, "litter", |_| true), Ok(true));
+        assert!(toggle(&mut p, "nope", |_| true).is_err());
         for c in ["meter", "alarm", "ocr"] {
-            assert_eq!(toggle(&mut p, c), Ok(true));
+            assert_eq!(toggle(&mut p, c, |_| true), Ok(true));
         }
         assert_eq!(p.len(), MAX);
-        assert!(toggle(&mut p, "week").is_err(), "больше пяти нельзя");
+        assert!(toggle(&mut p, "week", |_| true).is_err(), "больше пяти нельзя");
         assert_eq!(from_value(&json!(p.clone())), p);
+        // игрушка «Лоток» выключена — её пункт не виден и уступает место
+        assert_eq!(toggle(&mut p, "week", |t| t != Toy::Litter), Ok(true));
+        assert!(!p.iter().any(|c| c == "litter") && p.len() == MAX);
     }
 
     #[test]
