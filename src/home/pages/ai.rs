@@ -3,122 +3,165 @@
 use crate::agents::{Agent, ALL};
 use crate::home::*;
 
+use super::meter::alpha;
+
+const HOOKS: &str = "Котик прописывает свои хуки в настройки нейросети, чужие не трогает. Прежний файл остаётся рядом с припиской «.bak-claudecat». Отключить — убрать только хуки котика.";
+
 impl Home {
+    fn dot(&self, c: &mut Canvas, cx: i32, cy: i32, col: u32, lit: bool) {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        if lit {
+            c.glow(cx - p(5), cy - p(5), p(10), p(10), p(5) as f32, p(6), alpha(col, 0x80));
+        }
+        c.round_rect(cx - p(5), cy - p(5), p(10), p(10), p(5) as f32, col);
+    }
+
     pub(in crate::home) fn ai_page(&mut self, c: &mut Canvas) -> i32 {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let mut y = self.header(c, x0, "Нейросети", "Котик показывает, что делает нейросеть: думает, пишет код, ждёт твоего ответа.");
-        let (gap, pad) = (p(14), p(16));
-        // двойной клик по котику: Кошкин дом или терминал
-        let h = p(64);
-        card(c, &self.pal, x0, y, cw, h, dpi);
-        text(c, "Двойной клик по котику", self.fonts.bold, x0 + pad, y + p(14), self.pal.text);
-        text(c, "что открыть", self.fonts.small, x0 + pad, y + p(36), self.pal.sub);
-        let term = crate::app::dbl_term();
-        let bw = p(150);
-        let bx = x0 + cw - pad - 2 * bw - p(8);
-        self.button(c, bx, y + p(15), bw, p(34), "Кошкин дом", !term, Hit::DblTerm(false));
-        self.button(c, bx + bw + p(8), y + p(15), bw, p(34), "Терминал", term, Hit::DblTerm(true));
-        y += h + gap;
-        for a in ALL {
-            let (installed, connected) = (a.installed(), a.connected());
-            let note = self.ai_note.iter().find(|(x, _)| *x == a).map(|(_, n)| n.clone());
-            let tw = cw - 2 * pad - p(190);
-            let h = p(76) + note.as_ref().map_or(0, |n| para_h(n, self.fonts.small, tw) + p(8));
-            card(c, &self.pal, x0, y, cw, h, dpi);
-            if connected {
-                c.round_rect(x0 + 1, y + 1, cw - 2, h - 2, p(11) as f32, self.pal.accent_soft);
-            }
-            text(c, a.title(), self.fonts.bold, x0 + pad, y + pad, self.pal.text);
-            let (status, col) = match (installed, connected) {
-                (_, true) => ("Подключена — котик видит её работу", self.pal.accent),
-                (true, false) => ("Есть на этом компьютере, не подключена", self.pal.sub),
-                (false, false) => ("Не найдена на этом компьютере", self.pal.sub),
-            };
-            text_w(c, status, self.fonts.small, x0 + pad, y + pad + p(24), tw, col);
-            if let Some(n) = &note {
-                para(c, n, self.fonts.small, x0 + pad, y + p(70), tw, self.pal.text);
-            }
-            let (bx, by) = (x0 + cw - pad - p(160), y + pad + p(6));
-            if connected {
-                self.button(c, bx, by, p(160), p(34), "Отключить", false, Hit::AgentOff(a as u8));
-            } else if installed {
-                self.button(c, bx, by, p(160), p(34), "Подключить", true, Hit::AgentOn(a as u8));
-            }
-            y += h + gap;
-        }
-        y = self.ai_browsers(c, x0, y, cw);
-        let h = p(72);
-        card(c, &self.pal, x0, y, cw, h, dpi);
-        para(
-            c,
-            "Котик прописывает свои хуки в настройки нейросети, чужие не трогает; прежний файл остаётся рядом с припиской «.bak-claudecat». Отключить — убрать только хуки котика.",
-            self.fonts.small,
-            x0 + pad,
-            y + pad,
-            cw - 2 * pad,
-            self.pal.sub,
-        );
-        y + h
-    }
-}
+        let y = self.header(c, x0, "Нейросети", "Котик показывает, что делает нейросеть: думает, пишет код, ждёт ответа");
+        let (gap, pad) = (p(12), p(18));
+        let small = self.fonts.small;
+        let cols = if cw >= p(720) { 3 } else { 1 };
+        let tw = (cw - gap * (cols - 1)) / cols;
+        let inner = tw - 2 * pad;
 
-impl Home {
-    /// Нейросети в браузере: расширение для каждого установленного браузера.
-    fn ai_browsers(&mut self, c: &mut Canvas, x0: i32, mut y: i32, cw: i32) -> i32 {
+        // ---- плитки нейросетей
+        struct A { a: Agent, inst: bool, conn: bool, note: Option<String> }
+        let list: Vec<A> = ALL.iter().map(|&a| A { a, inst: a.installed(), conn: a.connected(), note: self.ai_note.iter().find(|(x, _)| *x == a).map(|(_, n)| n.clone()) }).collect();
+        let base = pad + p(24) + p(10) + p(40) + p(16) + p(34) + pad;
+        let hs: Vec<i32> = list.iter().map(|x| base + x.note.as_ref().map_or(0, |n| para_h(n, small, inner) + p(10))).collect();
+        let mut yy = y;
+        for row in 0..list.len().div_ceil(cols as usize) {
+            let idx: Vec<usize> = (row * cols as usize..((row + 1) * cols as usize).min(list.len())).collect();
+            let rh = idx.iter().map(|&i| hs[i]).max().unwrap_or(0);
+            for (k, &i) in idx.iter().enumerate() {
+                let x = &list[i];
+                let tx = x0 + k as i32 * (tw + gap);
+                card(c, &self.pal, tx, yy, tw, rh, dpi);
+                let r = p(14) as f32;
+                if x.conn {
+                    c.glow(tx, yy, tw, rh, r, p(12), alpha(self.pal.accent, 0x18));
+                    c.round_stroke(tx, yy, tw, rh, r, 1.0, alpha(self.pal.accent, 0x80));
+                }
+                let (st, sub, col) = match (x.inst, x.conn) {
+                    (_, true) => ("Подключена", "котик видит её работу", self.pal.accent),
+                    (true, false) => ("Не подключена", "есть на этом компьютере", self.pal.text),
+                    (false, false) => ("Не найдена", "на этом компьютере", self.pal.sub),
+                };
+                self.dot(c, tx + pad + p(5), yy + pad + p(11), if x.conn { self.pal.accent } else if x.inst { self.pal.sub } else { self.pal.border }, x.conn);
+                text_w(c, x.a.title(), self.fonts.head, tx + pad + p(20), yy + pad, inner - p(20), self.pal.text);
+                let mut ty = yy + pad + p(34);
+                text_w(c, st, self.fonts.bold, tx + pad, ty, inner, col);
+                ty += p(20);
+                text_w(c, sub, small, tx + pad, ty, inner, self.pal.sub);
+                ty += p(30);
+                if let Some(n) = &x.note {
+                    para(c, n, small, tx + pad, ty, inner, self.pal.text);
+                }
+                let by = yy + rh - pad - p(34);
+                if x.conn {
+                    let bw = mask_of("Отключить", self.fonts.bold, 4000).w + p(36);
+                    self.button(c, tx + pad, by, bw, p(34), "Отключить", false, Hit::AgentOff(x.a as u8));
+                } else if x.inst {
+                    let bw = mask_of("Подключить", self.fonts.bold, 4000).w + p(36);
+                    self.button(c, tx + pad, by, bw, p(34), "Подключить", true, Hit::AgentOn(x.a as u8));
+                } else {
+                    text_w(c, "поставь её — котик увидит сам", small, tx + pad, by + p(9), inner, alpha(self.pal.sub, 0xB0));
+                }
+            }
+            yy += rh + gap;
+        }
+
+        // ---- браузеры слева, двойной клик и хуки справа
+        let wide = cols > 1;
+        let lw = if wide { 2 * tw + gap } else { cw };
+        let rw = if wide { tw } else { cw };
+        let hb = self.ai_browsers(c, x0, yy, lw, 0, false);
+        let hd = pad + p(28) + p(32) + pad;
+        let hh = pad + p(28) + para_h(HOOKS, small, rw - 2 * pad) + pad;
+        let (hb, hh) = if wide { let m = hb.max(hd + gap + hh); (m, m - hd - gap) } else { (hb, hh) };
+        self.ai_browsers(c, x0, yy, lw, hb, true);
+        let (rx, mut ry) = if wide { (x0 + lw + gap, yy) } else { (x0, yy + hb + gap) };
+        card(c, &self.pal, rx, ry, rw, hd, dpi);
+        text(c, "Двойной клик по котику", self.fonts.bold, rx + pad, ry + pad, self.pal.text);
+        let term = crate::app::dbl_term();
+        let bw = (rw - 2 * pad - p(6)) / 2;
+        self.button(c, rx + pad, ry + pad + p(28), bw, p(32), "Кошкин дом", !term, Hit::DblTerm(false));
+        self.button(c, rx + pad + bw + p(6), ry + pad + p(28), bw, p(32), "Терминал", term, Hit::DblTerm(true));
+        ry += hd + gap;
+        card(c, &self.pal, rx, ry, rw, hh, dpi);
+        text(c, "Как подключается", self.fonts.bold, rx + pad, ry + pad, self.pal.text);
+        para(c, HOOKS, small, rx + pad, ry + pad + p(28), rw - 2 * pad, self.pal.sub);
+        if wide { yy + hb } else { ry + hh }
+    }
+
+    /// Нейросети в браузере: карточка со строкой на каждый установленный браузер. Возвращает высоту.
+    fn ai_browsers(&mut self, c: &mut Canvas, x0: i32, y: i32, cw: i32, min_h: i32, draw: bool) -> i32 {
         use crate::browser::{self, ALL as BROWSERS};
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
-        let (gap, pad) = (p(14), p(16));
-        y += p(6);
-        text(c, "В браузере: ChatGPT, Claude, Gemini", self.fonts.head, x0, y, self.pal.sub);
-        y += p(26);
+        let pad = p(18);
+        let small = self.fonts.small;
+        let inner = cw - 2 * pad;
         let list: Vec<_> = BROWSERS.into_iter().filter(|b| b.exe().is_some()).collect();
-        if list.is_empty() {
-            let h = p(56);
-            card(c, &self.pal, x0, y, cw, h, dpi);
-            text(c, "Не нашёл ни Firefox, ни Chrome, ни Edge.", self.fonts.body, x0 + pad, y + p(18), self.pal.sub);
-            return y + h + gap;
+        let bw = p(200);
+        let rows: Vec<(crate::browser::Browser, bool, Option<(crate::browser::Browser, Vec<String>, String)>)> = list
+            .into_iter()
+            .map(|b| {
+                let seen = browser::seen(b);
+                let g = self.ext_guide.clone().filter(|g| g.0 == b && !seen);
+                (b, seen, g)
+            })
+            .collect();
+        let row_h = |g: &Option<(crate::browser::Browser, Vec<String>, String)>| {
+            p(60) + g.as_ref().map_or(0, |g| g.1.iter().map(|s| para_h(s, small, inner - p(50)) + p(8)).sum::<i32>() + p(6) + if g.2.is_empty() { 0 } else { p(42) })
+        };
+        let body: i32 = if rows.is_empty() { p(40) } else { rows.iter().map(|r| row_h(&r.2)).sum() };
+        let h = (pad + p(26) + body + p(4)).max(min_h);
+        if !draw {
+            return h;
         }
-        for b in list {
-            let seen = browser::seen(b);
-            let guide = self.ext_guide.clone().filter(|g| g.0 == b && !seen);
-            let tw = cw - 2 * pad - p(230);
-            let steps_h = guide.as_ref().map_or(0, |g| {
-                g.1.iter().map(|s| para_h(s, self.fonts.small, cw - 2 * pad - p(28)) + p(6)).sum::<i32>() + p(56)
-            });
-            let h = p(76) + steps_h;
-            card(c, &self.pal, x0, y, cw, h, dpi);
-            if seen {
-                c.round_rect(x0 + 1, y + 1, cw - 2, h - 2, p(11) as f32, self.pal.accent_soft);
-            }
-            text(c, b.title(), self.fonts.bold, x0 + pad, y + pad, self.pal.text);
+        card(c, &self.pal, x0, y, cw, h, dpi);
+        text(c, "В браузере: ChatGPT, Claude, Gemini", self.fonts.bold, x0 + pad, y + pad, self.pal.text);
+        if cw > p(520) {
+            text_r(c, "через расширение Nortex Cat", small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
+        }
+        let mut ry = y + pad + p(26);
+        if rows.is_empty() {
+            text(c, "Не нашёл ни Firefox, ни Chrome, ни Edge", small, x0 + pad, ry + p(12), self.pal.sub);
+        }
+        for (b, seen, guide) in rows {
+            let rh = row_h(&guide);
+            c.fill_rect(x0 + pad, ry, inner, 1, self.pal.border);
+            self.dot(c, x0 + pad + p(5), ry + p(30), if seen { self.pal.accent } else { self.pal.sub }, seen);
+            let tw = inner - bw - p(32);
+            text_w(c, b.title(), self.fonts.bold, x0 + pad + p(22), ry + p(11), tw, self.pal.text);
             let (status, col) = if seen {
-                ("Расширение работает — котик видит нейросети в этом браузере", self.pal.accent)
+                ("Расширение работает — котик видит нейросети", self.pal.accent)
             } else if guide.is_some() {
                 ("Жду, когда расширение отзовётся…", self.pal.text)
             } else {
-                ("Нужно расширение Nortex Cat — котик проведёт по шагам", self.pal.sub)
+                ("Нужно расширение — котик проведёт по шагам", self.pal.sub)
             };
-            text_w(c, status, self.fonts.small, x0 + pad, y + pad + p(24), tw, col);
-            let (bx, by) = (x0 + cw - pad - p(210), y + pad + p(6));
+            text_w(c, status, small, x0 + pad + p(22), ry + p(32), tw, col);
             let label = if seen { "Поставить заново" } else if guide.is_some() { "Открыть ещё раз" } else { "Установить расширение" };
-            self.button(c, bx, by, p(210), p(34), label, !seen && guide.is_none(), Hit::ExtInstall(b as u8));
+            self.button(c, x0 + cw - pad - bw, ry + p(13), bw, p(34), label, !seen && guide.is_none(), Hit::ExtInstall(b as u8));
             if let Some((_, steps, copied)) = guide {
-                let mut sy = y + p(76);
-                c.fill_rect(x0 + pad, sy - p(6), cw - 2 * pad, 1, self.pal.border);
+                let mut sy = ry + p(60);
                 for (i, s) in steps.iter().enumerate() {
-                    text(c, &format!("{}.", i + 1), self.fonts.bold, x0 + pad, sy + p(2), self.pal.accent);
-                    sy += para(c, s, self.fonts.small, x0 + pad + p(28), sy + p(4), cw - 2 * pad - p(28), self.pal.text) + p(6);
+                    text(c, &(i + 1).to_string(), self.fonts.num, x0 + pad + p(22), sy, self.pal.accent);
+                    sy += para(c, s, small, x0 + pad + p(44), sy + p(1), inner - p(50), self.pal.text) + p(8);
                 }
                 if !copied.is_empty() {
-                    self.button(c, x0 + pad, sy + p(8), p(230), p(32), "Скопировать путь ещё раз", false, Hit::ExtCopy);
+                    self.button(c, x0 + pad + p(22), sy + p(4), p(230), p(32), "Скопировать путь ещё раз", false, Hit::ExtCopy);
                 }
             }
-            y += h + gap;
+            ry += rh;
         }
-        y
+        h
     }
 }
 
