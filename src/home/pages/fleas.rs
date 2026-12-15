@@ -195,7 +195,7 @@ impl Home {
         let rows = if self.flea_all { all.len().max(1) as i32 + 1 } else { top.max(1) };
         let h = p(96) + rows * p(48) + p(10);
         card(c, &self.pal, x0, y, cw, h, self.dpi);
-        text(c, "Прожорливые", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        text(c, "Прожорливые", self.fonts.bold, x0 + pad, y + pad, self.pal.text);
         let note = match tab {
             Tab::Net => "сколько соединений держит · трафик Windows показывает только администратору",
             Tab::Disk => "чтение и запись файлов",
@@ -254,7 +254,7 @@ impl Home {
         let note_h = if self.auto_note.is_empty() { 0 } else { p(40) };
         let h = p(44) + n.max(1) * p(50) + note_h + p(54);
         card(c, &self.pal, x0, y, cw, h, self.dpi);
-        text(c, "Задания и службы", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        text(c, "Задания и службы", self.fonts.bold, x0 + pad, y + pad, self.pal.text);
         text_r(c, "запускаются сами: по расписанию или вместе с Windows", self.fonts.small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
         if n == 0 {
             text(c, "Ничего чужого — только Windows", self.fonts.body, x0 + pad, y + p(50), self.pal.sub);
@@ -320,7 +320,7 @@ impl Home {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let mut y = self.header(c, x0, "Блохи", "Кто ест память и процессор, кто ведёт себя подозрительно и что запускается с Windows.");
+        let mut y = self.header(c, x0, "Блохи", "Кто ест память и процессор, кто подозрителен и что запускается с Windows");
         self.targets.clear();
         let gap = p(14);
         let pad = p(16);
@@ -339,7 +339,7 @@ impl Home {
         let n = (sus.len() + sus_start.len() + sus_auto.len()) as i32;
         let hs = p(44) + n.max(1) * p(50) + if n == 0 { p(18) } else { p(6) };
         card(c, &self.pal, x0, y, cw, hs, self.dpi);
-        text(c, "Подозрительные", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        text(c, "Подозрительные", self.fonts.bold, x0 + pad, y + pad, self.pal.text);
         if n == 0 {
             let note = format!(
                 "Блох не нашлось. Котик посмотрел {} программ; системные службы Windows обычной программе не показывает.",
@@ -377,7 +377,7 @@ impl Home {
         let rem_h = if nr > 0 { p(36) + nr * p(44) } else { 0 };
         let ha = p(44) + ns.max(1) * p(50) + rem_h + note_h + p(54);
         card(c, &self.pal, x0, y, cw, ha, self.dpi);
-        text(c, "Автозагрузка", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        text(c, "Автозагрузка", self.fonts.bold, x0 + pad, y + pad, self.pal.text);
         text_r(c, "переключатель — запускать ли, × — убрать из списка", self.fonts.small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
         if ns == 0 {
             text(c, "Ничего не запускается — чисто!", self.fonts.body, x0 + pad, y + p(50), self.pal.sub);
@@ -437,7 +437,7 @@ impl Home {
         let mut by = y + p(42) + ns.max(1) * p(50);
         if nr > 0 {
             c.fill_rect(x0 + pad, by + p(4), cw - 2 * pad, 1, self.pal.border);
-            text(c, "Убрано котиком — можно вернуть", self.fonts.head, x0 + pad, by + p(12), self.pal.sub);
+            text(c, "Убрано котиком — можно вернуть", self.fonts.bold, x0 + pad, by + p(12), self.pal.text);
             by += p(36);
             for (i, rm) in removed.iter().enumerate() {
                 let ry = by + i as i32 * p(44);

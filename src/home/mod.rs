@@ -220,6 +220,8 @@ fn toys_changed() {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Nav(Page),
+    /// Только подсказка при наведении, клик ничего не делает.
+    Tip(u16),
     /// Закрепить в меню котика (номер в `pins::ALL`) или открепить.
     Pin(u8),
     /// Подсказка «?»: открыть, дальше, назад, закрыть; подложка ловит клики мимо.
@@ -2028,6 +2030,7 @@ fn click(hit: Hit) {
         }
         Hit::EyeOn => crate::app::change_overlay(|o| o.on = !o.on),
         Hit::Corner(c) => crate::app::change_overlay(|o| o.corner = c),
+        Hit::Tip(_) => {}
         Hit::Dx(d) => crate::app::change_overlay(|o| o.dx = (o.dx + d).clamp(0, 600)),
         Hit::Dy(d) => crate::app::change_overlay(|o| o.dy = (o.dy + d).clamp(0, 600)),
         Hit::Row(r) => crate::app::change_overlay(|o| o.row = r),
