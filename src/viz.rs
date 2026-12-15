@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 /// Режимы (номер — `config::Player::viz`).
 pub const MODES: [&str; 4] = ["Выкл", "Полоски", "Спектр", "Волна"];
 /// Цвет (номер — `config::Player::viz_color`).
-pub const COLORS: [&str; 3] = ["Из обложки", "Оранжевый", "Как текст"];
+pub const COLORS: [&str; 3] = ["Из обложки", "Цвет плеера", "Как текст"];
 pub const BANDS: usize = 32;
 /// Точек волны.
 pub const WAVE: usize = 64;

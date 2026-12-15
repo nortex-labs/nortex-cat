@@ -43,16 +43,33 @@ const WIDTHS: [i32; 3] = [230, 300, 380];
 const SCROLL_WAIT: f32 = 2.5;
 const SCROLL_SPEED: f32 = 28.0;
 const SCROLL_GAP: i32 = 36;
-/// Оранжевый котика (полоска облачка, кнопка ⏯).
-const ORANGE: u32 = 0xFFD97757;
-const ORANGE_HOT: u32 = 0xFFE88E6E;
+/// Неон вкладки «Плеер» (полоска, кнопка ⏯, время песни).
+const PINK: u32 = 0xFFFF6BD5;
+
+/// Неон плеера: на светлой панели темнее на треть, чтобы читался.
+fn accent(light: bool) -> u32 {
+    if !light {
+        return PINK;
+    }
+    let k = |v: u32| (v as f32 * 0.68).round() as u32;
+    0xFF00_0000 | (k((PINK >> 16) & 0xFF) << 16) | (k((PINK >> 8) & 0xFF) << 8) | k(PINK & 0xFF)
+}
+
+/// Тёмная карточка как в «Кошкином доме»: фон, рамка, текст, подпись, дорожка.
+fn card_cols(light: bool) -> (u32, u32, u32, u32, u32) {
+    if light {
+        (0xFAFF_FFFF, 0xFFD9_DDE3, 0xFF0D_0E11, 0xFF55_5A64, 0xFFE6_E9EE)
+    } else {
+        (0xF512_1418, 0xFF26_2A31, 0xFFE9_EAEE, 0xFF8A_8E98, 0xFF1D_2026)
+    }
+}
 
 /// Стили плашки (номер — `Cfg::style`).
 pub const STYLES: [(&str, &str); 5] = [
-    ("Котик", "рамка, полоска и ушки, как облачко котика"),
+    ("Котик", "тёмная карточка, неоновая полоска и ушки"),
     ("Стекло", "полупрозрачная, как кнопки Windows"),
     ("Капсула", "тёмная таблетка, круглая обложка"),
-    ("Неон", "оранжевый контур и подсветка"),
+    ("Неон", "светящийся контур в цвет плеера"),
     ("Мини", "без фона: только обложка, название и кнопки"),
 ];
 
@@ -198,20 +215,18 @@ pub fn hit(x: i32, w: i32, h: i32, dpi: u32, c: &Cfg) -> Hit {
 
 struct Colors {
     panel: u32,
-    border: u32,
     hover: u32,
     text: u32,
     sub: u32,
     off: u32,
-    accent: u32,
 }
 
 fn colors(light: bool) -> Colors {
     let th = crate::scene::theme(light);
     if light {
-        Colors { panel: 0x1A000000, border: 0x30000000, hover: 0x18000000, text: th.text, sub: th.sub, off: 0x50000000, accent: th.accent }
+        Colors { panel: 0x1A000000, hover: 0x18000000, text: th.text, sub: th.sub, off: 0x50000000 }
     } else {
-        Colors { panel: 0x1EFFFFFF, border: 0x38FFFFFF, hover: 0x22FFFFFF, text: th.text, sub: th.sub, off: 0x60FFFFFF, accent: th.accent }
+        Colors { panel: 0x1EFFFFFF, hover: 0x22FFFFFF, text: th.text, sub: th.sub, off: 0x60FFFFFF }
     }
 }
 
@@ -322,12 +337,12 @@ struct Look<'a> {
 }
 
 /// Кошачьи ушки над краем: внешний треугольник и оранжевая серединка.
-fn ears(c: &mut Canvas, x: i32, base: i32, dpi: u32, outer: u32) {
+fn ears(c: &mut Canvas, x: i32, base: i32, dpi: u32, outer: u32, inner: u32) {
     let p = |v: f32| v * dpi as f32 / 96.0;
     let (x, b) = (x as f32, base as f32);
     for ex in [x, x + p(15.0)] {
         c.poly(&[(ex, b + p(1.0)), (ex + p(10.0), b + p(1.0)), (ex + p(2.0), b - p(7.5))], outer);
-        c.poly(&[(ex + p(2.4), b), (ex + p(6.4), b), (ex + p(2.8), b - p(4.2))], ORANGE);
+        c.poly(&[(ex + p(2.4), b), (ex + p(6.4), b), (ex + p(2.8), b - p(4.2))], inner);
     }
 }
 
@@ -367,46 +382,56 @@ fn paint(t: &Track, w: i32, h: i32, dpi: u32, look: &Look, masks: &mut Masks) ->
     let th = crate::scene::theme(look.light);
     let mut c = Canvas::new(w, h, 0);
     let ph = h - 2 * g.m;
+    let acc = accent(look.light);
+    let rgb = acc & 0x00FF_FFFF;
+    let (bg, border, ctext, csub, _) = card_cols(look.light);
     // фон: у каждого стиля свой; пиксели фона не бывают совсем прозрачными — иначе мышь «проваливается»
     match st {
         0 => {
-            ears(&mut c, g.cx + g.cs / 2 - p(12), g.m + 1, dpi, if look.light { 0x60000000 } else { 0x70FFFFFF });
-            let r = p(7) as f32;
-            c.round_rect(0, g.m, w, ph, r, col.border);
+            ears(&mut c, g.cx + g.cs / 2 - p(12), g.m + 1, dpi, border, acc);
+            let r = p(8) as f32;
+            c.round_rect(0, g.m, w, ph, r, border);
             clear_round(&mut c, 1, g.m + 1, w - 2, ph - 2, r - 1.0);
-            c.round_rect(1, g.m + 1, w - 2, ph - 2, r - 1.0, col.panel);
-            c.round_rect(p(4), g.m + p(7), p(3), ph - p(14), 1.5, ORANGE);
+            c.round_rect(1, g.m + 1, w - 2, ph - 2, r - 1.0, bg);
+            c.glow(p(4), g.m + p(8), p(3), ph - p(16), 1.5, p(3), rgb | 0x6600_0000);
+            c.round_rect(p(4), g.m + p(8), p(3), ph - p(16), 1.5, acc);
         }
         1 => c.round_rect(0, g.m, w, ph, p(6) as f32, col.panel),
         2 => {
-            c.round_rect(0, g.m, w, ph, ph as f32 / 2.0, th.bubble_border);
-            c.round_rect(1, g.m + 1, w - 2, ph - 2, ph as f32 / 2.0 - 1.0, th.bubble_bg | 0xFF00_0000);
+            c.round_rect(0, g.m, w, ph, ph as f32 / 2.0, border);
+            clear_round(&mut c, 1, g.m + 1, w - 2, ph - 2, ph as f32 / 2.0 - 1.0);
+            c.round_rect(1, g.m + 1, w - 2, ph - 2, ph as f32 / 2.0 - 1.0, bg);
         }
         3 => {
-            let r = p(8) as f32;
-            c.round_rect(0, g.m, w, ph, r, 0x30D97757);
-            c.round_rect(1, g.m + 1, w - 2, ph - 2, r - 1.0, ORANGE);
-            clear_round(&mut c, p(2), g.m + p(2), w - p(4), ph - p(4), r - 2.0);
-            c.round_rect(p(2), g.m + p(2), w - p(4), ph - p(4), r - 2.0, 0x22D97757);
+            // неон: ореол, контур и мягкое свечение внутрь
+            let r = p(9) as f32;
+            c.round_rect(0, g.m, w, ph, r, rgb | 0x3300_0000);
+            clear_round(&mut c, 1, g.m + 1, w - 2, ph - 2, r - 1.0);
+            c.round_rect(1, g.m + 1, w - 2, ph - 2, r - 1.0, bg);
+            c.round_stroke(1, g.m + 1, w - 2, ph - 2, r - 1.0, 1.2, acc);
+            c.round_stroke(2, g.m + 2, w - 4, ph - 4, r - 2.0, 2.0, rgb | 0x3800_0000);
+            c.round_stroke(3, g.m + 3, w - 6, ph - 6, r - 3.0, 2.0, rgb | 0x1400_0000);
         }
         _ => c.round_rect(0, g.m, w, ph, p(6) as f32, 0x02808080),
     }
-    // обложка или нота
+    // обложка или нота в цвет плеера
     match look.cover {
         Some(img) => c.image(img, g.cx, g.cy),
         None => {
-            c.round_rect(g.cx, g.cy, g.cs, g.cs, cover_r(st, g.cs, dpi), ORANGE);
-            let m = masks.get("♪", g.cs * 3 / 5, 400, g.cs);
-            let (mw, mh) = (m.w, m.h);
-            let m = masks.get("♪", g.cs * 3 / 5, 400, g.cs);
-            c.mask(m, g.cx + (g.cs - mw) / 2, g.cy + (g.cs - mh) / 2, 0xFFFFFFFF);
+            let r = cover_r(st, g.cs, dpi);
+            c.round_rect(g.cx, g.cy, g.cs, g.cs, r, rgb | 0x2600_0000);
+            c.round_stroke(g.cx, g.cy, g.cs, g.cs, r, 1.0, rgb | 0x8000_0000);
+            let is = g.cs as f32 * 0.62;
+            let o = (g.cs as f32 - is) / 2.0;
+            crate::icons::draw(&mut c, crate::icons::path("music"), g.cx as f32 + o, g.cy as f32 + o, is, 2.0, acc);
         }
     }
     // кнопки
     let (text_c, sub_c) = match st {
-        2 => (th.text, th.sub),
+        0 | 2 | 3 => (ctext, csub),
         _ => (col.text, col.sub),
     };
+    let _ = &th;
     if look.cfg.buttons {
         for (i, hb) in [Hit::Prev, Hit::Toggle, Hit::Next].into_iter().enumerate() {
             let x = g.b0 + i as i32 * g.bw;
@@ -420,16 +445,26 @@ fn paint(t: &Track, w: i32, h: i32, dpi: u32, look: &Look, masks: &mut Masks) ->
             // ⏯ в кружке — у «Котика», «Капсулы» и «Неона»
             let round = hb == Hit::Toggle && matches!(st, 0 | 2 | 3);
             let ic = if round {
-                let d = p(24) as f32;
-                c.ellipse(cx, cy, d / 2.0, d / 2.0, if !on { col.off } else if hot { ORANGE_HOT } else { ORANGE });
-                0xFFFFFFFF
+                // неоновый кружок: заливка цветом плеера, контур, под мышью — свечение
+                let r = p(12) as f32;
+                if !on {
+                    c.ellipse(cx, cy, r, r, col.off);
+                    text_c
+                } else {
+                    if hot {
+                        c.glow((cx - r) as i32, (cy - r) as i32, (2.0 * r) as i32, (2.0 * r) as i32, r, p(4), rgb | 0x5500_0000);
+                    }
+                    c.ellipse(cx, cy, r, r, rgb | if hot { 0x4D00_0000 } else { 0x2E00_0000 });
+                    c.arc(cx, cy, r - 0.6, 1.2, 1.0, acc);
+                    acc
+                }
             } else {
                 if hot {
                     c.round_rect(x + p(2), g.m + p(6), g.bw - p(4), ph - p(12), p(5) as f32, col.hover);
                 }
-                match (on, st) {
+                match (on, hot) {
                     (false, _) => col.off,
-                    (true, 3) => ORANGE_HOT,
+                    (true, true) => acc,
                     _ => text_c,
                 }
             };
@@ -466,13 +501,13 @@ fn paint(t: &Track, w: i32, h: i32, dpi: u32, look: &Look, masks: &mut Masks) ->
     if tw > p(10) {
         let title = if t.title.is_empty() { player::app_name(&t.app) } else { t.title.clone() };
         let (sub, sub_col) = match look.msg {
-            Some(m) => (m.to_string(), col.accent),
+            Some(m) => (m.to_string(), acc),
             None if !t.artist.is_empty() => (t.artist.clone(), sub_c),
             None => (t.album.clone(), sub_c),
         };
         let title_col = match (t.playing, st) {
             (false, _) => sub_c,
-            (true, 3) => ORANGE_HOT,
+            (true, 3) => acc,
             _ => text_c,
         };
         let full_w = masks.get(&title, p(12), 600, 4000).w;
@@ -512,7 +547,7 @@ pub fn preview(c: &Cfg, w: i32, h: i32, dpi: u32, light: bool, masks: &mut Masks
     };
     let demo = viz::demo();
     let data = if c.viz == 1 { viz::Data::Level(0.7, 1.3) } else { viz::Data::Frame(&demo) };
-    let col = if c.viz_color == 2 { colors(light).text } else { ORANGE };
+    let col = if c.viz_color == 2 { if matches!(c.style, 0 | 2 | 3) { card_cols(light).2 } else { colors(light).text } } else { accent(light) };
     let look = Look { light, hover: None, msg: None, cover: None, since: 0.0, cfg: c, viz: (c.viz > 0).then_some((c.viz, data, col)) };
     paint(&t, w, h, dpi, &look, masks).0
 }
@@ -548,24 +583,28 @@ fn inside((x, y, w, h): (i32, i32, i32, i32), px_: i32, py: i32) -> bool {
 fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&Img>, vol: Option<f32>, masks: &mut Masks) -> (Canvas, CardZones) {
     let mut z = CardZones::default();
     let p = |v| px(v, dpi);
-    let th = crate::scene::theme(light);
+    let (bg, border, ctext, csub, track) = card_cols(light);
+    let acc = accent(light);
+    let rgb = acc & 0x00FF_FFFF;
     let mut c = Canvas::new(w, h, 0);
-    let r = p(8) as f32;
-    c.round_rect(0, 0, w, h, r, th.bubble_border);
-    c.round_rect(1, 1, w - 2, h - 2, r - 1.0, th.bubble_bg);
-    c.round_rect(p(6), p(10), p(3), h - p(20), 1.5, th.fill);
+    let r = p(12) as f32;
+    c.round_rect(0, 0, w, h, r, border);
+    c.round_rect(1, 1, w - 2, h - 2, r - 1.0, bg);
+    c.glow(p(7), p(12), p(3), h - p(24), 1.5, p(4), rgb | 0x6600_0000);
+    c.round_rect(p(7), p(12), p(3), h - p(24), 1.5, acc);
     let cs = h - p(28);
-    let (cx, cy) = (p(16), p(14));
+    let (cx, cy) = (p(18), p(14));
     match cover {
         Some(img) => c.image(img, cx, cy),
         None => {
-            c.round_rect(cx, cy, cs, cs, p(6) as f32, ORANGE);
-            let m = masks.get("♪", cs / 2, 400, cs);
-            let (mw, mh) = (m.w, m.h);
-            let m = masks.get("♪", cs / 2, 400, cs);
-            c.mask(m, cx + (cs - mw) / 2, cy + (cs - mh) / 2, 0xFFFFFFFF);
+            c.round_rect(cx, cy, cs, cs, p(8) as f32, rgb | 0x2600_0000);
+            c.round_stroke(cx, cy, cs, cs, p(8) as f32, 1.0, rgb | 0x8000_0000);
+            let is = cs as f32 * 0.5;
+            let o = (cs as f32 - is) / 2.0;
+            crate::icons::draw(&mut c, crate::icons::path("music"), cx as f32 + o, cy as f32 + o, is, 1.8, acc);
         }
     }
+    let th = crate::scene::Theme { text: ctext, sub: csub, accent: acc, track, fill: acc, bubble_bg: bg, bubble_border: border, zzz: 0 };
     let tx = cx + cs + p(12);
     let tw = w - tx - p(14);
     let mut y = p(14);
@@ -594,11 +633,12 @@ fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&I
         c.round_rect(tx, by, bw, p(4), p(2) as f32, th.track);
         let done = ((pos / dur).clamp(0.0, 1.0) * bw as f64) as i32;
         if done > 0 {
-            c.round_rect(tx, by, done.max(p(4)), p(4), p(2) as f32, ORANGE);
+            c.round_rect(tx, by, done.max(p(4)), p(4), p(2) as f32, acc);
         }
         if t.can_seek {
             // кружок — можно схватить и перемотать
-            c.ellipse((tx + done) as f32, (by + p(2)) as f32, p(5) as f32, p(5) as f32, ORANGE);
+            c.glow(tx + done - p(5), by + p(2) - p(5), p(10), p(10), p(5) as f32, p(4), rgb | 0x6600_0000);
+            c.ellipse((tx + done) as f32, (by + p(2)) as f32, p(5) as f32, p(5) as f32, acc);
             z.bar = Some((tx, by - p(8), bw, p(20)));
         }
         let a = fmt_time(pos);
@@ -832,15 +872,15 @@ impl Plate {
                 &self.cover.as_ref().unwrap().3
             });
             let vcol = match cfg.viz_color {
-                1 => ORANGE,
-                2 if cfg.style == 2 => crate::scene::theme(s.light).text,
+                1 => accent(s.light),
+                2 if matches!(cfg.style, 0 | 2 | 3) => card_cols(s.light).2,
                 2 => colors(s.light).text,
                 _ => {
                     let id = t.cover.as_ref().map_or(0, |c| Arc::as_ptr(c) as usize);
                     if self.viz_col.is_none_or(|(i, l, _)| i != id || l != s.light) {
                         self.viz_col = Some((id, s.light, t.cover.as_ref().and_then(|c| viz::cover_color(c, s.light))));
                     }
-                    self.viz_col.and_then(|v| v.2).unwrap_or(ORANGE)
+                    self.viz_col.and_then(|v| v.2).unwrap_or(accent(s.light))
                 }
             };
             let data = match (&frame, cfg.viz) {
