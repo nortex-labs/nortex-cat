@@ -117,6 +117,28 @@ impl Home {
         y += gap;
         y = self.cat_version(c, x0, y, cw);
 
+        // погода и праздники — болтовня котика, включаются здесь, а не в Магазине
+        y += gap;
+        let rows = [
+            (crate::toys::Toy::Weather, "Погода над котиком", "Тучка, дождь, снег, солнце. Подскажет про зонтик и мороз.", weather_on),
+            (crate::toys::Toy::Holidays, "Праздники", "Поздравит с праздниками и днём рождения, вспомнит пятницу.", holidays_on),
+        ];
+        let rh = p(60);
+        card(c, &self.pal, x0, y, cw, rh * 2, self.dpi);
+        for (k, (toy, title, sub, on)) in rows.into_iter().enumerate() {
+            let ry = y + k as i32 * rh;
+            if k > 0 {
+                c.fill_rect(x0 + pad, ry, cw - 2 * pad, 1, self.pal.border);
+            }
+            let what = if on { Hit::ToyOff(toy as u8) } else { Hit::Toy(toy as u8) };
+            if self.hit(x0, ry, cw, rh, what) {
+                c.round_rect(x0 + 1, ry + 1, cw - 2, rh - 2, p(11) as f32, self.pal.hover);
+            }
+            text(c, title, self.fonts.bold, x0 + pad, ry + p(10), self.pal.text);
+            text_w(c, sub, self.fonts.small, x0 + pad, ry + p(32), cw - 2 * pad - p(60), self.pal.sub);
+            self.switch(c, x0 + cw - pad - p(44), ry + (rh - p(24)) / 2, on);
+        }
+        y += rh * 2;
         if weather_on {
             y += gap;
             y = self.cat_weather(c, &st, x0, y, cw);
@@ -124,19 +146,6 @@ impl Home {
         if holidays_on {
             y += gap;
             y = self.cat_holidays(c, &st, x0, y, cw);
-        }
-        if !weather_on || !holidays_on {
-            y += gap;
-            let h = p(64);
-            card(c, &self.pal, x0, y, cw, h, self.dpi);
-            let missing = match (weather_on, holidays_on) {
-                (false, false) => "Погода и праздники",
-                (false, true) => "Погода",
-                _ => "Праздники",
-            };
-            text_w(c, &format!("{missing} — в Магазине игрушек."), self.fonts.body, x0 + pad, y + (h - p(18)) / 2, cw - 2 * pad - p(170), self.pal.sub);
-            self.button(c, x0 + cw - pad - p(160), y + (h - p(34)) / 2, p(160), p(34), "Открыть магазин", false, Hit::Nav(Page::Shop));
-            y += h;
         }
         y
     }

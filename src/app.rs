@@ -55,9 +55,9 @@ const HOTKEY_EYE: i32 = 1;
 const HOTKEY_VOICE: i32 = 2;
 /// Проба: свободно ли сочетание (сразу отпускаем).
 const HOTKEY_PROBE: i32 = 3;
-/// Пипетка: Ctrl+Alt+C, пока игрушка включена.
+/// Пипетка (Ctrl+Alt+C, меняется в «Инструментах»), пока она включена.
 const HOTKEY_PICK: i32 = 4;
-/// Текст с экрана: Ctrl+Alt+T, пока игрушка включена.
+/// Текст с экрана (Ctrl+Alt+T), пока он включён.
 const HOTKEY_OCR: i32 = 5;
 /// Пипетка или «Текст с экрана» ответили: wParam — `pick::PICKED | цвет`,
 /// `pick::AREA` (текст в коробке в lParam) или 0.
@@ -398,10 +398,9 @@ struct App {
     /// Какая горячая клавиша Котоглаза занята нами (пусто — никакая).
     hotkey: String,
     hotkey_ok: bool,
-    /// Ctrl+Alt+C занят пипеткой.
-    pick_key: bool,
-    /// Ctrl+Alt+T занят «Текстом с экрана».
-    ocr_key: bool,
+    /// Какое сочетание занято пипеткой и «Текстом с экрана» (None — никакое).
+    pick_key: Option<String>,
+    ocr_key: Option<String>,
     /// Яркость колесом: когда крутили и недокрученный остаток (тачпады шлют мелко).
     wheel_at: Option<Instant>,
     wheel_acc: i32,
@@ -473,23 +472,27 @@ impl App {
         self.hotkey = want;
     }
 
-    /// Ctrl+Alt+C занят, только пока пипетка включена. Занят другой
-    /// программой — пробуем снова на следующем кадре.
+    /// Сочетания пипетки и «Текста с экрана» заняты, только пока они включены.
+    /// Занято другой программой — пробуем снова на следующем кадре.
     fn sync_pick_key(&mut self) {
         let hwnd = self.hwnd;
-        let sync = |held: &mut bool, want: bool, id: i32, vk: u8| unsafe {
-            if want == *held {
+        let sync = |held: &mut Option<String>, want: Option<&String>, id: i32| unsafe {
+            if held.as_ref() == want {
                 return;
             }
-            if want {
-                *held = RegisterHotKey(hwnd, id, (crate::keys::CTRL | crate::keys::ALT) as HOT_KEY_MODIFIERS | MOD_NOREPEAT, vk as u32) != 0;
-            } else {
+            if held.take().is_some() {
                 UnregisterHotKey(hwnd, id);
-                *held = false;
+            }
+            if let Some(c) = want.and_then(|w| crate::keys::Combo::parse(w)) {
+                if RegisterHotKey(hwnd, id, c.mods | MOD_NOREPEAT, c.vk) != 0 {
+                    *held = want.cloned();
+                }
             }
         };
-        sync(&mut self.pick_key, self.cfg.toys.has(Toy::Picker), HOTKEY_PICK, b'C');
-        sync(&mut self.ocr_key, self.cfg.toys.has(Toy::Ocr), HOTKEY_OCR, b'T');
+        let pick = self.cfg.toys.has(Toy::Picker).then_some(&self.cfg.pick_hotkey);
+        let ocr = self.cfg.toys.has(Toy::Ocr).then_some(&self.cfg.ocr_hotkey);
+        sync(&mut self.pick_key, pick, HOTKEY_PICK);
+        sync(&mut self.ocr_key, ocr, HOTKEY_OCR);
     }
 
     /// Колесо мыши над котиком — яркость всех экранов.
@@ -1766,8 +1769,8 @@ fn pin_items(a: &App) -> Vec<menu::Item> {
             let i = crate::pins::ALL.iter().position(|x| x.code == p.code).unwrap_or(0);
             let item = menu::Item::new(IDM_PIN + i, p.label);
             match p.act {
-                Act::Picker => item.hint("Ctrl+Alt+C"),
-                Act::Ocr => item.hint("Ctrl+Alt+T"),
+                Act::Picker => item.hint(&combo_text(&a.cfg.pick_hotkey)),
+                Act::Ocr => item.hint(&combo_text(&a.cfg.ocr_hotkey)),
                 Act::Awake => item.checked(crate::awake::is_on()),
                 Act::Switch => item.checked(a.cfg.sw_on),
                 Act::Clean => match crate::litter::latest().map(|r| r.junk()).filter(|&b| b > 0) {
@@ -2289,6 +2292,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 10 => Some(home::Page::Shop),
                 11 => Some(home::Page::Health),
                 12 => Some(home::Page::Week),
+                13 => Some(home::Page::Tools),
                 _ => None,
             });
             return 0;
@@ -3515,6 +3519,26 @@ pub(crate) fn set_toy(t: Toy, on: bool) {
         a.cfg.toys.set(t, on);
         a.cfg.save();
         crate::toys::publish(&a.cfg.toys);
+        // раздел «Инструменты» включает и выключает сразу все отмеченные в нём мелочи
+        let touched: Vec<Toy> = if t == Toy::Tools { crate::toys::TOOLS.to_vec() } else { vec![t] };
+        for x in touched {
+            let on = a.cfg.toys.has(x);
+            a.toy_changed(x, on);
+        }
+        crate::mood::note(&format!("магазин: {} {}", t.code(), if on { "включена" } else { "выключена" }));
+        a.render(Instant::now());
+    });
+    if t == Toy::Eye && !on {
+        crate::fps::ensure(false);
+        home::eye_changed();
+        sensors_now();
+    }
+}
+
+impl App {
+    /// Игрушка включилась или выключилась: запустить или остановить, что ей нужно.
+    fn toy_changed(&mut self, t: Toy, on: bool) {
+        let a = self;
         match t {
             Toy::Telegram => crate::telegram::connect(if on { &a.cfg.tg_token } else { "" }, a.cfg.tg_chat),
             Toy::Holidays => a.mood.holidays = on,
@@ -3539,14 +3563,54 @@ pub(crate) fn set_toy(t: Toy, on: bool) {
             }
             _ => {}
         }
-        crate::mood::note(&format!("магазин: {} {}", t.code(), if on { "включена" } else { "выключена" }));
-        a.render(Instant::now());
-    });
-    if t == Toy::Eye && !on {
-        crate::fps::ensure(false);
-        home::eye_changed();
-        sensors_now();
     }
+}
+
+fn combo_text(code: &str) -> String {
+    crate::keys::Combo::parse(code).map_or_else(|| code.to_string(), |c| c.text())
+}
+
+/// Отмечена ли игрушка сама по себе (выключатели на странице «Инструменты»).
+pub(crate) fn toy_picked(t: Toy) -> bool {
+    with_app(|a| a.cfg.toys.picked(t)).unwrap_or(false)
+}
+
+/// Для страницы «Инструменты»: сочетания пипетки и «Текста с экрана».
+pub(crate) fn tool_keys() -> Option<(crate::keys::Combo, crate::keys::Combo)> {
+    with_app(|a| {
+        let p = crate::keys::Combo::parse(&a.cfg.pick_hotkey).or_else(|| crate::keys::Combo::parse(crate::config::DEFAULT_PICK_KEY))?;
+        let o = crate::keys::Combo::parse(&a.cfg.ocr_hotkey).or_else(|| crate::keys::Combo::parse(crate::config::DEFAULT_OCR_KEY))?;
+        Some((p, o))
+    })
+    .flatten()
+}
+
+/// Новое сочетание пипетки (`ocr` = false) или «Текста с экрана». Занятое другой программой не ставим.
+pub(crate) fn set_tool_hotkey(ocr: bool, c: crate::keys::Combo) -> Result<(), String> {
+    with_app(|a| {
+        let held = if ocr { &a.ocr_key } else { &a.pick_key };
+        let mine = held.as_deref().and_then(crate::keys::Combo::parse) == Some(c);
+        let ok = mine || unsafe {
+            if RegisterHotKey(a.hwnd, HOTKEY_PROBE, c.mods | MOD_NOREPEAT, c.vk) != 0 {
+                UnregisterHotKey(a.hwnd, HOTKEY_PROBE);
+                true
+            } else {
+                false
+            }
+        };
+        if !ok {
+            return Err(format!("{} уже занято другой программой — выбери другое", c.text()));
+        }
+        if ocr {
+            a.cfg.ocr_hotkey = c.code();
+        } else {
+            a.cfg.pick_hotkey = c.code();
+        }
+        a.cfg.save();
+        a.sync_pick_key();
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("Котик не запущен".into()))
 }
 
 /// Двойной клик по котику открывает терминал (а не Кошкин дом).
@@ -3633,6 +3697,7 @@ fn page_code(p: &str) -> usize {
         "shop" => 10,
         "health" => 11,
         "week" => 12,
+        "tools" => 13,
         _ => 0,
     }
 }
@@ -3738,8 +3803,8 @@ pub fn run_with(demo: bool, open_home: bool) {
             weather: crate::weather::Service::default(),
             hotkey: String::new(),
             hotkey_ok: false,
-            pick_key: false,
-            ocr_key: false,
+            pick_key: None,
+            ocr_key: None,
             wheel_at: None,
             wheel_acc: 0,
             rec: None,

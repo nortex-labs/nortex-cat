@@ -4,6 +4,11 @@
 //! Новый котик включает только Погоду и Праздники; у тех, кто обновился с
 //! прошлых версий, остаётся включённым то, что раньше было основой.
 //! В config.json — список включённых: `"toys": ["claude", "weather"]`.
+//!
+//! Каждая функция включается сама по себе ([`Toy`]), а в Магазине они лежат
+//! полками ([`SHELVES`]): «Здоровье ПК» — это Здоровье и Блохи, «Инструменты» —
+//! шесть мелочей, каждая из которых включается на своей странице. Погода и
+//! Праздники — на странице «Котик», в Магазине их нет.
 
 /// Игрушка из магазина.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,7 +32,12 @@ pub enum Toy {
     Drop,
     Ears,
     Switch,
+    /// Раздел «Инструменты»: без него мелочи из [`TOOLS`] не работают.
+    Tools,
 }
+
+/// Мелочи раздела «Инструменты»: у каждой свой выключатель на его странице.
+pub const TOOLS: [Toy; 6] = [Toy::Picker, Toy::Ocr, Toy::Keyboard, Toy::Bright, Toy::Drop, Toy::InUse];
 
 /// Что раньше было основой: у обновившихся остаётся включённым.
 pub const WAS_CORE: [Toy; 5] = [Toy::Eye, Toy::Fleas, Toy::Litter, Toy::Ears, Toy::Switch];
@@ -179,22 +189,65 @@ pub const ALL: &[Card] = &[
         about: "Покрути колесо мыши над котиком — меняется яркость всех экранов сразу: ноутбука и внешних мониторов (если в их меню включён DDC/CI).",
         icon: "bright",
     },
+    Card {
+        toy: Toy::Tools,
+        code: "tools",
+        name: "Инструменты",
+        about: "Мелкие помощники на одной странице: Пипетка, Текст с экрана, Кот на клавиатуре, Яркость колесом, Перетащи на котика, Файл занят. Включи только нужные, там же меняются сочетания клавиш.",
+        icon: "tools",
+    },
+];
+
+/// Карточка Магазина: одна или несколько функций, которые включаются вместе.
+pub struct Shelf {
+    pub code: &'static str,
+    pub name: &'static str,
+    pub about: &'static str,
+    pub icon: &'static str,
+    pub toys: &'static [Toy],
+    /// Номер категории в `TAGS`.
+    pub tag: usize,
+}
+
+impl Shelf {
+    /// Включена: хоть что-то с полки включено.
+    pub fn on(&self, t: &Toys) -> bool {
+        self.toys.iter().any(|x| t.picked(*x))
+    }
+}
+
+/// Витрина по пользе: сначала нужное почти всем.
+pub const SHELVES: &[Shelf] = &[
+    Shelf { code: "litter", name: "Лоток", about: ALL[0].about, icon: "litter", toys: &[Toy::Litter], tag: 0 },
+    Shelf {
+        code: "health",
+        name: "Здоровье ПК",
+        about: "Ищет то, что реально не так: синие экраны, умирающий диск, выключенный антивирус. А Блохи покажут, кто ест память и процессор, кто ведёт себя подозрительно и что запускается с Windows.",
+        icon: "health",
+        toys: &[Toy::Health, Toy::Fleas],
+        tag: 0,
+    },
+    Shelf {
+        code: "care",
+        name: "Уход за ПК",
+        about: "Обновляет устаревшие программы одной кнопкой и советует, что поменять в Windows: убрать рекламу, заменить программы. Всё возвращается кнопкой.",
+        icon: "upd",
+        toys: &[Toy::Updates, Toy::Tips],
+        tag: 0,
+    },
+    Shelf { code: "switch", name: "Мяу-свитчер", about: ALL[4].about, icon: "keys", toys: &[Toy::Switch], tag: 1 },
+    Shelf { code: "tools", name: "Инструменты", about: ALL[ALL.len() - 1].about, icon: "tools", toys: &[Toy::Tools], tag: 1 },
+    Shelf { code: "tg", name: "Telegram", about: ALL[6].about, icon: "tg", toys: &[Toy::Telegram], tag: 2 },
+    Shelf { code: "eye", name: "Котоглаз", about: ALL[9].about, icon: "eye", toys: &[Toy::Eye], tag: 0 },
+    Shelf { code: "claude", name: "Нейросети за работой", about: ALL[10].about, icon: "ai", toys: &[Toy::Claude], tag: 2 },
+    Shelf { code: "ears", name: "Уши", about: ALL[11].about, icon: "ears", toys: &[Toy::Ears], tag: 1 },
+    Shelf { code: "week", name: "Кошачья неделя", about: ALL[15].about, icon: "news", toys: &[Toy::Week], tag: 0 },
 ];
 
 /// Категории в Магазине (кнопки над витриной).
-pub const TAGS: [&str; 4] = ["Компьютер", "Удобство", "Забавы", "Нейросети и связь"];
+pub const TAGS: [&str; 3] = ["Компьютер", "Удобство", "Нейросети и связь"];
 
 impl Toy {
-    /// Номер категории в `TAGS`.
-    pub fn tag(self) -> usize {
-        match self {
-            Toy::Fleas | Toy::Litter | Toy::Health | Toy::Updates | Toy::Tips | Toy::InUse | Toy::Eye => 0,
-            Toy::Switch | Toy::Keyboard | Toy::Picker | Toy::Ocr | Toy::Drop | Toy::Bright | Toy::Ears => 1,
-            Toy::Weather | Toy::Holidays | Toy::Week => 2,
-            Toy::Telegram | Toy::Claude => 3,
-        }
-    }
-
     pub fn card(self) -> &'static Card {
         ALL.iter().find(|c| c.toy == self).expect("каждая игрушка есть на витрине")
     }
@@ -211,7 +264,12 @@ impl Toy {
 pub struct Toys(Vec<Toy>);
 
 impl Toys {
+    /// Работает ли: включена, а мелочь из «Инструментов» — ещё и при включённом разделе.
     pub fn has(&self, t: Toy) -> bool {
+        self.picked(t) && (!TOOLS.contains(&t) || self.picked(Toy::Tools))
+    }
+    /// Отмечена ли сама по себе (выключатель на странице раздела).
+    pub fn picked(&self, t: Toy) -> bool {
         self.0.contains(&t)
     }
     pub fn set(&mut self, t: Toy, on: bool) {
@@ -248,7 +306,7 @@ pub fn on(t: Toy) -> bool {
 /// Котик сообщает модулям, что включено. Вызывается при запуске и после переключения.
 pub fn publish(t: &Toys) {
     LIVE.with(|l| *l.borrow_mut() = t.clone());
-    SHARED.store(t.0.iter().fold(0u32, |m, x| m | 1 << (*x as u32)), std::sync::atomic::Ordering::Relaxed);
+    SHARED.store(t.0.iter().filter(|x| t.has(**x)).fold(0u32, |m, x| m | 1 << (*x as u32)), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Что включено сейчас (как сообщил котик).
@@ -284,9 +342,30 @@ mod tests {
     }
 
     #[test]
+    fn tools_need_their_section() {
+        let mut t = Toys::from_value(&json!(["picker", "eye"]));
+        assert!(t.picked(Toy::Picker) && !t.has(Toy::Picker), "без раздела пипетка не работает");
+        t.set(Toy::Tools, true);
+        assert!(t.has(Toy::Picker) && !t.has(Toy::Ocr));
+        assert!(SHELVES.iter().find(|s| s.code == "tools").unwrap().on(&t));
+        // каждая функция, кроме Погоды и Праздников, лежит на полке или в Инструментах
+        for c in ALL {
+            let shelved = SHELVES.iter().any(|s| s.toys.contains(&c.toy)) || TOOLS.contains(&c.toy);
+            assert!(shelved || matches!(c.toy, Toy::Weather | Toy::Holidays), "{}", c.code);
+        }
+        // описания полок взяты из нужных карточек
+        for s in SHELVES.iter().filter(|s| s.toys.len() == 1) {
+            assert_eq!(s.about, s.toys[0].card().about, "{}", s.code);
+        }
+    }
+
+    #[test]
     fn shared_flags() {
         let mut t = Toys::default();
         t.set(Toy::InUse, true);
+        publish(&t);
+        assert!(!on_any_thread(Toy::InUse), "без раздела «Инструменты» не работает");
+        t.set(Toy::Tools, true);
         publish(&t);
         assert!(on(Toy::InUse) && on_any_thread(Toy::InUse) && !on_any_thread(Toy::Telegram));
     }

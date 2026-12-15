@@ -76,7 +76,7 @@ impl Home {
         y += h_t + gap;
 
         // выделенный текст
-        let capture = self.key_capture && self.capture_sw;
+        let capture = self.key_capture && self.capture_for == 1;
         let busy = crate::switcher::hotkey_ok() == Some(false);
         let line = if capture {
             "Нажми новое сочетание, например Ctrl+Alt+X или Pause. Esc — отмена.".to_string()

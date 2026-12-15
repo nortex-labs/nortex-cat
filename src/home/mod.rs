@@ -92,28 +92,65 @@ pub enum Page {
     Health,
     Week,
     Prefs,
+    Tools,
 }
 
 /// Разделы боковой панели. Без страницы — «скоро».
-/// Страницы игрушек (третье поле) видны, только когда игрушка включена.
-const SECTIONS: &[(Option<Page>, &str, &str, Option<crate::toys::Toy>)] = &[
-    (Some(Page::Meter), "Мурометр", "meter", None),
-    (Some(Page::Alarm), "Будильник", "alarm", None),
-    (Some(Page::Cat), "Котик", "paw", None),
-    (Some(Page::Eye), "Котоглаз", "eye", Some(crate::toys::Toy::Eye)),
-    (Some(Page::Fleas), "Блохи", "flea", Some(crate::toys::Toy::Fleas)),
-    (Some(Page::Litter), "Лоток", "litter", Some(crate::toys::Toy::Litter)),
-    (Some(Page::Ears), "Уши", "ears", Some(crate::toys::Toy::Ears)),
-    (Some(Page::Switch), "Мяу-свитчер", "keys", Some(crate::toys::Toy::Switch)),
-    (Some(Page::Ai), "Нейросети", "ai", Some(crate::toys::Toy::Claude)),
-    (Some(Page::Tips), "Советы кота", "tips", Some(crate::toys::Toy::Tips)),
-    (Some(Page::Week), "Кошачья неделя", "news", Some(crate::toys::Toy::Week)),
-    (Some(Page::Health), "Здоровье ПК", "health", Some(crate::toys::Toy::Health)),
-    (Some(Page::Updates), "Обновления", "upd", Some(crate::toys::Toy::Updates)),
-    (Some(Page::Tg), "Telegram", "tg", Some(crate::toys::Toy::Telegram)),
-    (Some(Page::Shop), "Магазин игрушек", "shop", None),
-    (Some(Page::Prefs), "Настройки", "gear", None),
+/// Раздел виден, когда включено хоть что-то из его игрушек (пусто — всегда).
+/// «Здоровье ПК» — это Здоровье и Блохи, «Уход за ПК» — Обновления и Советы:
+/// внутри вкладки ([`GROUPS`]).
+const SECTIONS: &[(Option<Page>, &str, &str, &[crate::toys::Toy])] = &[
+    (Some(Page::Meter), "Мурометр", "meter", &[]),
+    (Some(Page::Alarm), "Будильник", "alarm", &[]),
+    (Some(Page::Cat), "Котик", "paw", &[]),
+    (Some(Page::Eye), "Котоглаз", "eye", &[crate::toys::Toy::Eye]),
+    (Some(Page::Litter), "Лоток", "litter", &[crate::toys::Toy::Litter]),
+    (Some(Page::Ears), "Уши", "ears", &[crate::toys::Toy::Ears]),
+    (Some(Page::Switch), "Мяу-свитчер", "keys", &[crate::toys::Toy::Switch]),
+    (Some(Page::Tools), "Инструменты", "tools", &[crate::toys::Toy::Tools]),
+    (Some(Page::Ai), "Нейросети", "ai", &[crate::toys::Toy::Claude]),
+    (Some(Page::Week), "Кошачья неделя", "news", &[crate::toys::Toy::Week]),
+    (Some(Page::Health), "Здоровье ПК", "health", &[crate::toys::Toy::Health, crate::toys::Toy::Fleas]),
+    (Some(Page::Updates), "Уход за ПК", "upd", &[crate::toys::Toy::Updates, crate::toys::Toy::Tips]),
+    (Some(Page::Tg), "Telegram", "tg", &[crate::toys::Toy::Telegram]),
+    (Some(Page::Shop), "Магазин игрушек", "shop", &[]),
+    (Some(Page::Prefs), "Настройки", "gear", &[]),
 ];
+
+/// Разделы из двух страниц-вкладок: название, (страница, вкладка, игрушка) × 2.
+const GROUPS: [(&str, [(Page, &str, crate::toys::Toy); 2]); 2] = [
+    ("Здоровье ПК", [(Page::Health, "Проверка", crate::toys::Toy::Health), (Page::Fleas, "Блохи", crate::toys::Toy::Fleas)]),
+    ("Уход за ПК", [(Page::Updates, "Обновления", crate::toys::Toy::Updates), (Page::Tips, "Советы", crate::toys::Toy::Tips)]),
+];
+
+/// Раздел-вкладки, в который входит страница.
+fn group_of(p: Page) -> Option<&'static (&'static str, [(Page, &'static str, crate::toys::Toy); 2])> {
+    GROUPS.iter().find(|g| g.1.iter().any(|t| t.0 == p))
+}
+
+/// Страница раздела для боковой панели: первая вкладка, а если она выключена — вторая.
+fn group_page(p: Page) -> Page {
+    group_of(p).map_or(p, |g| g.1.iter().find(|t| crate::toys::on_any_thread(t.2)).map_or(g.1[0].0, |t| t.0))
+}
+
+/// Какие игрушки нужны странице (пусто — основа котика).
+fn page_toys(p: Page) -> &'static [crate::toys::Toy] {
+    if let Some(g) = group_of(p) {
+        let t = g.1.iter().find(|t| t.0 == p).map(|t| t.2);
+        return match t {
+            Some(crate::toys::Toy::Fleas) => &[crate::toys::Toy::Fleas],
+            Some(crate::toys::Toy::Tips) => &[crate::toys::Toy::Tips],
+            Some(crate::toys::Toy::Updates) => &[crate::toys::Toy::Updates],
+            _ => &[crate::toys::Toy::Health],
+        };
+    }
+    SECTIONS.iter().find(|s| s.0 == Some(p)).map_or(&[], |s| s.3)
+}
+
+/// Включено ли хоть что-то из списка (пусто — да).
+fn any_on(toys: &[crate::toys::Toy]) -> bool {
+    toys.is_empty() || toys.iter().any(|t| crate::toys::on_any_thread(*t))
+}
 
 /// Цвета акцента: название, для светлой темы, для тёмной.
 const ACCENTS: [(&str, u32, u32); 5] = [
@@ -135,7 +172,19 @@ fn theme_light(theme: u8) -> bool {
 
 /// Страница доступна: основная или её игрушка включена.
 fn page_open(p: Page) -> bool {
-    SECTIONS.iter().find(|s| s.0 == Some(p)).is_none_or(|s| s.3.is_none_or(crate::toys::on_any_thread))
+    any_on(page_toys(p))
+}
+
+/// Что-то включили или выключили: закрытую страницу сменить на Магазин, перерисовать.
+fn toys_changed() {
+    with_home(|h| {
+        if !page_open(h.page) {
+            h.page = Page::Shop;
+        }
+        h.refresh_kitty();
+        h.sync_page();
+        h.invalidate();
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -158,6 +207,13 @@ enum Hit {
     Upgrade(u8),
     Toy(u8),
     ToyOff(u8),
+    /// Полка Магазина (номер в `SHELVES`): включить или выключить всё с неё.
+    Shelf(u8, bool),
+    /// Выключить раздел слева (номер в `SECTIONS`).
+    SecOff(u8),
+    /// «Инструменты»: выключатель мелочи (номер в `TOOLS`) и смена сочетания (0 — пипетка, 1 — текст).
+    ToolOn(u8),
+    ToolKey(u8),
     AgentOn(u8),
     AgentOff(u8),
     ExtInstall(u8),
@@ -680,7 +736,10 @@ struct Home {
     sw_seen: Vec<(String, u32)>,
     sw_note: (String, bool),
     sw_rows: Vec<String>,
-    capture_sw: bool,
+    /// Для чего ждём сочетание: 0 — голос, 1 — свитчер, 2 — пипетка, 3 — текст с экрана.
+    capture_for: u8,
+    /// Что сказать про сочетания на странице «Инструменты».
+    tool_note: (String, bool),
     /// Что сказать под нейросетью после «Подключить».
     ai_note: Vec<(crate::agents::Agent, String)>,
     /// Установка расширения: браузер, шаги (или ошибка) и что скопировано.
@@ -867,6 +926,7 @@ impl Home {
             Page::Health => self.health_page(&mut c),
             Page::Week => self.week_page(&mut c),
             Page::Prefs => self.prefs_page(&mut c),
+            Page::Tools => self.tools_page(&mut c),
         };
         self.content_h = bottom + self.scroll + self.p(28);
         if self.content_h > h {
@@ -927,7 +987,7 @@ impl Home {
         let (x, iw, ih) = (p(12), sw - p(24), p(38));
         let step = ih + p(2);
         let order = pages::section_order(&self.look.2);
-        let visible = |i: &usize| SECTIONS[*i].3.is_none_or(crate::toys::on_any_thread);
+        let visible = |i: &usize| any_on(SECTIONS[*i].3);
         let fixed: Vec<usize> = order.iter().copied().filter(|&i| matches!(SECTIONS[i].0, Some(Page::Shop | Page::Prefs))).filter(visible).collect();
         let list: Vec<usize> = order.iter().copied().filter(|i| !fixed.contains(i)).filter(visible).collect();
         let bottom = h - p(12) - fixed.len() as i32 * step;
@@ -968,7 +1028,8 @@ impl Home {
         let (page, label, icon, _) = SECTIONS[i];
         match page {
             Some(pg) => {
-                let active = self.page == pg;
+                // вкладки раздела подсвечивают сам раздел
+                let active = self.page == pg || group_of(self.page).is_some_and(|g| g.1[0].0 == pg);
                 let hot = self.hit(x, y, iw, ih, Hit::Nav(pg));
                 if active {
                     c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.accent_soft);
@@ -1012,8 +1073,21 @@ impl Home {
         let pin = crate::pins::for_page(self.page).filter(|p| p.toy.is_none_or(crate::toys::on_any_thread));
         let help = !pages::help::steps(self.page).is_empty();
         let room = (pin.is_some() as i32 + help as i32) * p(48) + p(4);
+        let group = group_of(self.page);
+        let title = group.map_or(title, |g| g.0);
         let (_, th) = text_w(c, title, self.fonts.title, x, y, cw - room, self.pal.text);
-        let (_, sh) = text_w(c, sub, self.fonts.body, x, y + th, cw - room, self.pal.sub);
+        let (_, mut sh) = text_w(c, sub, self.fonts.body, x, y + th, cw - room, self.pal.sub);
+        // обе вкладки включены — переключатель между ними
+        if let Some(g) = group.filter(|g| g.1.iter().all(|t| crate::toys::on_any_thread(t.2))) {
+            let mut tx = x;
+            let ty = y + th + sh + p(12);
+            for (pg, label, _) in g.1 {
+                let w = mask_of(label, self.fonts.bold, 4000).w + p(28);
+                self.button(c, tx, ty, w, p(32), label, self.page == pg, Hit::Nav(pg));
+                tx += w + p(8);
+            }
+            sh += p(12) + p(32);
+        }
         let mut bx = x + cw - p(40);
         if let Some(pin) = pin {
             self.pin_button(c, bx, y + p(4), pin);
@@ -1145,7 +1219,11 @@ impl Home {
         if self.page == Page::Tips && !self.hwnd.is_null() && crate::tips::view().scanned.is_none() {
             crate::tips::scan();
         }
-        let capture_page = if self.capture_sw { Page::Switch } else { Page::Alarm };
+        let capture_page = match self.capture_for {
+            0 => Page::Alarm,
+            1 => Page::Switch,
+            _ => Page::Tools,
+        };
         if self.page != capture_page && self.key_capture {
             self.capture_keys(false);
         }
@@ -1467,7 +1545,8 @@ pub fn open(page: Option<Page>) {
             sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
             sw_note: (String::new(), false),
             sw_rows: Vec::new(),
-            capture_sw: false,
+            capture_for: 0,
+            tool_note: (String::new(), false),
             ai_note: Vec::new(),
             ext_guide: None,
         };
@@ -1804,6 +1883,38 @@ fn click(hit: Hit) {
             crate::app::upgrade_cmd(i);
             with_home(|h| h.invalidate());
         }
+        Hit::Shelf(i, on) => {
+            let Some(shelf) = crate::toys::SHELVES.get(i as usize) else { return };
+            for &t in shelf.toys {
+                crate::app::set_toy(t, on);
+            }
+            toys_changed();
+        }
+        Hit::SecOff(i) => {
+            let Some(s) = SECTIONS.get(i as usize) else { return };
+            for &t in s.3 {
+                crate::app::set_toy(t, false);
+            }
+            toys_changed();
+        }
+        Hit::ToolOn(i) => {
+            let Some(&t) = crate::toys::TOOLS.get(i as usize) else { return };
+            let on = !crate::app::toy_picked(t);
+            crate::app::set_toy(t, on);
+            toys_changed();
+        }
+        Hit::ToolKey(i) => {
+            with_home(|h| {
+                let on = !(h.key_capture && h.capture_for == 2 + i);
+                if h.key_capture {
+                    h.capture_keys(false);
+                }
+                if on {
+                    h.capture_for = 2 + i;
+                    h.capture_keys(true);
+                }
+            });
+        }
         Hit::Toy(i) | Hit::ToyOff(i) => {
             let Some(card) = crate::toys::ALL.iter().find(|c| c.toy as u8 == i) else { return };
             let on = matches!(hit, Hit::Toy(_));
@@ -1819,7 +1930,7 @@ fn click(hit: Hit) {
         }
         Hit::Nav(p) => {
             with_home(|h| {
-                h.page = p;
+                h.page = if page_open(p) { p } else { group_page(p) };
                 h.scroll = 0;
                 h.content_h = 0;
                 h.sync_page();
@@ -2470,7 +2581,8 @@ pub fn render_page(
         sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
         sw_note: (String::new(), false),
         sw_rows: Vec::new(),
-        capture_sw: false,
+        capture_for: 0,
+        tool_note: (String::new(), false),
         ai_note: Vec::new(),
         ext_guide: None,
     };
@@ -2516,6 +2628,7 @@ pub fn render_page(
         Page::Health => h.health_page(&mut c),
         Page::Week => h.week_page(&mut c),
         Page::Prefs => h.prefs_page(&mut c),
+        Page::Tools => h.tools_page(&mut c),
     };
     let full = (bottom + px(28, dpi)).max(hh);
     let mut c = Canvas::new(w, full, h.pal.bg);
@@ -2537,6 +2650,7 @@ pub fn render_page(
         Page::Health => h.health_page(&mut c),
         Page::Week => h.week_page(&mut c),
         Page::Prefs => h.prefs_page(&mut c),
+        Page::Tools => h.tools_page(&mut c),
     };
     h.draw_tip(&mut c);
     h.sidebar(&mut c, full);

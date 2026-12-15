@@ -1,7 +1,7 @@
 //! Магазин игрушек: включить или выключить то, что не входит в основу котика.
 
 use crate::home::*;
-use crate::toys::ALL;
+use crate::toys::SHELVES;
 
 impl Home {
     pub(in crate::home) fn shop_page(&mut self, c: &mut Canvas) -> i32 {
@@ -10,7 +10,6 @@ impl Home {
         let (x0, cw) = self.area(c.w);
         let y0 = self.header(c, x0, "Магазин игрушек", "Котик умеет больше. Включи то, что нужно: выключенная игрушка не работает и не тратит ресурсы.");
         let toys = crate::toys::current();
-        let pins = crate::app::pins();
         let gap = p(14);
         let pad = p(16);
         let w2 = (cw - gap) / 2;
@@ -30,7 +29,7 @@ impl Home {
         };
         let mut tx = x0;
         let mut ty = y0 + p(52);
-        let on_n = ALL.iter().filter(|t| toys.has(t.toy)).count();
+        let on_n = SHELVES.iter().filter(|t| t.on(&toys)).count();
         let mut chips: Vec<(u8, String)> = vec![(0, "Все".into()), (1, format!("Включённые · {on_n}"))];
         chips.extend(crate::toys::TAGS.iter().enumerate().map(|(i, t)| (i as u8 + 2, t.to_string())));
         for (id, label) in &chips {
@@ -42,16 +41,17 @@ impl Home {
             self.button(c, tx, ty, w, p(32), label, self.shop_tag == *id, Hit::ShopTag(*id));
             tx += w + p(8);
         }
-        let list: Vec<&crate::toys::Card> = ALL
+        let list: Vec<(usize, &crate::toys::Shelf)> = SHELVES
             .iter()
-            .filter(|t| match self.shop_tag {
+            .enumerate()
+            .filter(|(_, t)| match self.shop_tag {
                 0 => true,
-                1 => toys.has(t.toy),
-                n => t.toy.tag() == (n - 2) as usize,
+                1 => t.on(&toys),
+                n => t.tag == (n - 2) as usize,
             })
-            .filter(|t| {
+            .filter(|(_, t)| {
                 q.is_empty() || {
-                    let hay = format!("{} {} {}", t.name, t.about, crate::toys::TAGS[t.toy.tag()]).to_lowercase();
+                    let hay = format!("{} {} {}", t.name, t.about, crate::toys::TAGS[t.tag]).to_lowercase();
                     q.split_whitespace().all(|w| hay.contains(w))
                 }
             })
@@ -63,39 +63,20 @@ impl Home {
             return y + p(30);
         }
         for row in list.chunks(2) {
-            let h = row.iter().map(|t| p(56) + para_h(t.about, self.fonts.small, text_w2)).max().unwrap_or(0) + p(54);
-            for (i, t) in row.iter().enumerate() {
+            let h = row.iter().map(|t| p(56) + para_h(t.1.about, self.fonts.small, text_w2)).max().unwrap_or(0) + p(54);
+            for (i, &(n, t)) in row.iter().enumerate() {
                 let x = x0 + i as i32 * (w2 + gap);
-                let on = toys.has(t.toy);
+                let on = t.on(&toys);
                 card(c, &self.pal, x, y, w2, h, self.dpi);
                 if on {
                     c.round_rect(x + 1, y + 1, w2 - 2, h - 2, p(11) as f32, self.pal.accent_soft);
                 }
                 self.toy_icon(c, t.icon, x + pad + p(14), y + pad + p(14));
                 text(c, t.name, self.fonts.bold, x + pad + p(40), y + pad + p(4), self.pal.text);
-                // включённую игрушку можно закрепить в меню котика (правый клик по нему)
-                // у кого есть своя страница — булавка там, в шапке; тут — только у тех, у кого её нет
-                let own_page = crate::pins::for_toy(t.toy).is_some_and(|p| crate::pins::has_page(p.code));
-                if let (true, false, Some(pin)) = (on, own_page, crate::pins::for_toy(t.toy)) {
-                    let pinned = pins.iter().any(|c| c == pin.code);
-                    let label = if pinned { "✓ в меню котика" } else { "+ в меню котика" };
-                    let m = mask_of(label, self.fonts.small, 4000);
-                    let (bw, bh) = (m.w + p(16), p(24));
-                    let (bx, by) = (x + w2 - pad - bw + p(6), y + pad);
-                    let i = crate::pins::ALL.iter().position(|x| x.code == pin.code).unwrap_or(0);
-                    let hot = self.hit(bx, by, bw, bh, Hit::Pin(i as u8));
-                    if pinned {
-                        c.round_rect(bx, by, bw, bh, p(8) as f32, self.pal.accent_soft);
-                    } else if hot {
-                        c.round_rect(bx, by, bw, bh, p(8) as f32, self.pal.hover);
-                    }
-                    let col = if pinned || hot { self.pal.accent } else { self.pal.sub };
-                    c.mask(&m, bx + p(8), by + (bh - m.h) / 2, col);
-                }
                 para(c, t.about, self.fonts.small, x + pad + p(40), y + pad + p(30), text_w2, self.pal.sub);
                 // переключатель, как на остальных страницах: нажал — включил, ещё раз — выключил
                 let (sx, sy) = (x + pad + p(40), y + h - pad - p(28));
-                let what = if on { Hit::ToyOff(t.toy as u8) } else { Hit::Toy(t.toy as u8) };
+                let what = Hit::Shelf(n as u8, !on);
                 let hot = self.hit(sx - p(4), sy - p(6), p(170), p(36), what);
                 self.switch(c, sx, sy, on);
                 let (label, col) = match (on, hot) {

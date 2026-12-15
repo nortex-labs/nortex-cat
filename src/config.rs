@@ -100,6 +100,9 @@ pub struct Config {
     pub sw_auto: bool,
     pub sw_skip: Vec<String>,
     pub sw_hotkey: String,
+    /// Сочетания Пипетки и «Текста с экрана».
+    pub pick_hotkey: String,
+    pub ocr_hotkey: String,
     /// Котик мяукает сам (Claude закончил, ждёт, ошибка, важное о ПК) вместо сигналов Windows.
     pub cat_voice: bool,
     /// Включённые игрушки из магазина. Нет в файле (старая версия) — всё выключено.
@@ -230,6 +233,8 @@ impl Overlay {
 pub const DEFAULT_VOICE_KEY: &str = "Ctrl+Alt+Space";
 /// Мяу-свитчер: перевести выделенный текст в другую раскладку.
 pub const DEFAULT_SWITCH_KEY: &str = "Ctrl+Alt+X";
+pub const DEFAULT_PICK_KEY: &str = "Ctrl+Alt+C";
+pub const DEFAULT_OCR_KEY: &str = "Ctrl+Alt+T";
 
 /// «Ctrl+Alt+K» → (модификаторы MOD_*, код клавиши). Буквы, цифры, F1–F24, Space.
 pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
@@ -413,6 +418,8 @@ impl Config {
                 .as_str()
                 .and_then(crate::keys::Combo::parse)
                 .map_or_else(|| DEFAULT_SWITCH_KEY.to_string(), |c| c.code()),
+            pick_hotkey: v["pick_hotkey"].as_str().and_then(crate::keys::Combo::parse).map_or_else(|| DEFAULT_PICK_KEY.to_string(), |c| c.code()),
+            ocr_hotkey: v["ocr_hotkey"].as_str().and_then(crate::keys::Combo::parse).map_or_else(|| DEFAULT_OCR_KEY.to_string(), |c| c.code()),
             cat_voice: v["cat_voice"].as_bool().unwrap_or(true),
             toys: {
                 let mut t = crate::toys::Toys::from_value(&v["toys"]);
@@ -423,6 +430,11 @@ impl Config {
                     for &x in add {
                         t.set(x, true);
                     }
+                }
+                // 1.5: мелочи переехали в раздел «Инструменты» — у кого что-то из них
+                // было включено, раздел включаем, чтобы всё работало как раньше
+                if v["toys_v"].as_u64().unwrap_or(0) < 3 && crate::toys::TOOLS.iter().any(|x| t.picked(*x)) {
+                    t.set(crate::toys::Toy::Tools, true);
                 }
                 t
             },
@@ -495,9 +507,11 @@ impl Config {
             "sw_auto": self.sw_auto,
             "sw_skip": self.sw_skip,
             "sw_hotkey": self.sw_hotkey,
+            "pick_hotkey": self.pick_hotkey,
+            "ocr_hotkey": self.ocr_hotkey,
             "cat_voice": self.cat_voice,
             "toys": self.toys.to_value(),
-            "toys_v": 2,
+            "toys_v": 3,
             "dbl_term": self.dbl_term,
             "pins": self.pins,
             "home_theme": self.home_theme,

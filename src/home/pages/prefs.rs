@@ -60,9 +60,9 @@ impl Home {
             text(c, label, self.fonts.body, x0 + pad + p(34), ry + p(12), self.pal.text);
             let bs = p(32);
             let mut bx = x0 + cw - pad - bs;
-            match toy {
-                Some(t) => self.button(c, bx, ry + (rh - bs) / 2, bs, bs, "×", false, Hit::ToyOff(t as u8)),
-                None => {
+            match toy.is_empty() {
+                false => self.button(c, bx, ry + (rh - bs) / 2, bs, bs, "×", false, Hit::SecOff(i as u8)),
+                true => {
                     let m = mask_of("всегда", self.fonts.small, 4000);
                     c.mask(&m, bx + bs - m.w, ry + (rh - m.h) / 2, self.pal.sub);
                 }
@@ -86,7 +86,7 @@ pub(in crate::home) fn movable(i: usize) -> bool {
 }
 
 fn page_open_idx(i: usize) -> bool {
-    SECTIONS[i].3.is_none_or(crate::toys::on_any_thread)
+    any_on(SECTIONS[i].3)
 }
 
 /// Порядок разделов: сначала как в настройке, незнакомые — в исходном порядке, Магазин и Настройки — в конце.

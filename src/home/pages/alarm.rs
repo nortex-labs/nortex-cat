@@ -53,13 +53,21 @@ impl Home {
             return;
         }
         self.key_capture = on;
-        self.capture_sw = on && self.page == Page::Switch;
-        if !self.capture_sw {
+        if on {
+            // на «Инструментах» кнопка сама сказала, для чего (2 или 3)
+            match self.page {
+                Page::Switch => self.capture_for = 1,
+                Page::Tools => {}
+                _ => self.capture_for = 0,
+            }
+        }
+        if self.capture_for == 0 {
             crate::app::voice_capture(on);
         }
         if on {
             self.voice_note = (String::new(), false);
             self.sw_note = (String::new(), false);
+            self.tool_note = (String::new(), false);
             // клавиши — окну, а не полю фразы
             unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd) };
         }
@@ -98,23 +106,39 @@ impl Home {
             mods |= WIN;
         }
         let combo = Combo { mods, vk };
-        let sw = self.capture_sw;
+        let what = self.capture_for;
+        // чужие сочетания котика: все, кроме того, что меняем
         let mut taken: Vec<(Combo, &str)> = crate::app::eye_combo().map(|e| (e, "Котоглаза")).into_iter().collect();
-        if sw {
-            if let Some((_, _, v)) = crate::app::voice_state() {
-                taken.push((v, "голоса"));
-            }
-        } else if let Some((_, _, c)) = crate::app::sw_state() {
+        if let Some((_, _, v)) = crate::app::voice_state().filter(|_| what != 0) {
+            taken.push((v, "голоса"));
+        }
+        if let Some((_, _, c)) = crate::app::sw_state().filter(|_| what != 1) {
             taken.push((c, "Мяу-свитчера"));
         }
+        if let Some((pk, ok)) = crate::app::tool_keys() {
+            if what != 2 {
+                taken.push((pk, "Пипетки"));
+            }
+            if what != 3 {
+                taken.push((ok, "Текста с экрана"));
+            }
+        }
         let verdict = check(combo, &taken);
-        let note = |h: &mut Home, n: (String, bool)| if sw { h.sw_note = n } else { h.voice_note = n };
+        let note = |h: &mut Home, n: (String, bool)| match what {
+            0 => h.voice_note = n,
+            1 => h.sw_note = n,
+            _ => h.tool_note = n,
+        };
         if let Verdict::No(m) = &verdict {
             note(self, (format!("Нельзя: {m}. Нажми другое сочетание."), true));
             self.invalidate();
             return;
         }
-        let r = if sw { crate::app::set_switch_hotkey(combo) } else { crate::app::set_voice_hotkey(combo) };
+        let r = match what {
+            0 => crate::app::set_voice_hotkey(combo),
+            1 => crate::app::set_switch_hotkey(combo),
+            n => crate::app::set_tool_hotkey(n == 3, combo),
+        };
         match r {
             Ok(()) => {
                 let n = match verdict {
@@ -180,7 +204,7 @@ impl Home {
         text(c, &format!("Голосом: {combo}"), self.fonts.bold, x0 + pad, y + p(12), self.pal.text);
         text_w(c, "Зажми, скажи фразу, отпусти — распознаёт прямо на компьютере", self.fonts.small, x0 + pad, y + p(33), cw - 2 * pad - p(230), self.pal.sub);
         self.switch(c, x0 + cw - pad - p(44), y + p(18), self.voice_on);
-        let voice_capture = self.key_capture && !self.capture_sw;
+        let voice_capture = self.key_capture && self.capture_for == 0;
         let label = if voice_capture { "Жду сочетание…" } else { "Сменить сочетание" };
         self.button(c, x0 + cw - pad - p(44) - p(12) - p(160), y + p(14), p(160), p(32), label, voice_capture, Hit::VoiceKey);
         c.fill_rect(x0 + pad, y + p(62), cw - 2 * pad, 1, self.pal.border);
