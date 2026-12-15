@@ -87,6 +87,55 @@ impl Canvas {
         }
     }
 
+    /// Расстояние от точки до края скруглённого прямоугольника: внутри — меньше нуля.
+    fn rr_dist(x: i32, y: i32, w: i32, h: i32, r: f32, px: f32, py: f32) -> f32 {
+        let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
+        let (cx, cy) = (x as f32 + hw, y as f32 + hh);
+        let qx = (px - cx).abs() - (hw - r);
+        let qy = (py - cy).abs() - (hh - r);
+        let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+        out + qx.max(qy).min(0.0) - r
+    }
+
+    /// Рамка скруглённого прямоугольника толщиной `t` (внутрь), без заливки.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_stroke(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, t: f32, c: u32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = r.min(w as f32 / 2.0).min(h as f32 / 2.0);
+        for yy in y.max(0)..(y + h).min(self.h) {
+            for xx in x.max(0)..(x + w).min(self.w) {
+                let d = Self::rr_dist(x, y, w, h, r, xx as f32 + 0.5, yy as f32 + 0.5);
+                // внешний край сглажен, внутренний — на глубине t
+                let cov = (0.5 - d).clamp(0.0, 1.0) * (d + t + 0.5).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(xx, yy, c, (cov * 255.0) as u32);
+                }
+            }
+        }
+    }
+
+    /// Неоновое свечение вокруг скруглённого прямоугольника: мягко гаснет на `spread` пикселей наружу.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glow(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, spread: i32, c: u32) {
+        if w <= 0 || h <= 0 || spread <= 0 {
+            return;
+        }
+        let r = r.min(w as f32 / 2.0).min(h as f32 / 2.0);
+        let s = spread as f32;
+        for yy in (y - spread).max(0)..(y + h + spread).min(self.h) {
+            for xx in (x - spread).max(0)..(x + w + spread).min(self.w) {
+                let d = Self::rr_dist(x, y, w, h, r, xx as f32 + 0.5, yy as f32 + 0.5);
+                if d <= 0.0 || d >= s {
+                    continue;
+                }
+                let k = 1.0 - d / s;
+                self.blend(xx, yy, c, (k * k * 255.0) as u32);
+            }
+        }
+    }
+
     /// Сглаженный эллипс с центром (cx, cy).
     pub fn ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: u32) {
         if rx <= 0.0 || ry <= 0.0 {

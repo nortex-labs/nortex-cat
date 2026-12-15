@@ -154,14 +154,42 @@ fn any_on(toys: &[crate::toys::Toy]) -> bool {
     toys.is_empty() || toys.iter().any(|t| crate::toys::on_any_thread(*t))
 }
 
-/// Цвета акцента: название, для светлой темы, для тёмной.
-const ACCENTS: [(&str, u32, u32); 5] = [
-    ("Рыжий", 0xFFE07434, 0xFFEE8C52),
-    ("Мятный", 0xFF239B78, 0xFF4CC4A0),
-    ("Сиреневый", 0xFF8457D0, 0xFFA98AF0),
-    ("Голубой", 0xFF2B7BCB, 0xFF5AA2EE),
-    ("Розовый", 0xFFD23F76, 0xFFF07AA4),
-];
+/// Цвет вкладки по её значку: светится в меню и красит кнопки своей страницы.
+fn tab_color(icon: &str) -> u32 {
+    match icon {
+        "meter" => 0xFFFF5C8A,
+        "alarm" => 0xFFFFB547,
+        "paw" => 0xFFFF8A3D,
+        "eye" => 0xFF4DD8FF,
+        "litter" => 0xFF8BEA5B,
+        "ears" => 0xFFC08CFF,
+        "music" => 0xFFFF6BD5,
+        "keys" => 0xFFFFE14D,
+        "tools" => 0xFF7FA6FF,
+        "ai" => 0xFFA78BFA,
+        "news" => 0xFF5CF2D6,
+        "health" => 0xFFFF5C5C,
+        "upd" => 0xFF3DD68C,
+        "tg" => 0xFF4DA3FF,
+        "shop" => 0xFFFF9F6B,
+        _ => 0xFFB8BCC6,
+    }
+}
+
+/// Неон для темы: в светлой темнее на треть (на белом так читается), если не просили яркий.
+fn neon(c: u32, light: bool, bright: bool) -> u32 {
+    if !light || bright {
+        return c;
+    }
+    let k = |v: u32| (v as f32 * 0.68).round() as u32;
+    0xFF00_0000 | (k((c >> 16) & 0xFF) << 16) | (k((c >> 8) & 0xFF) << 8) | k(c & 0xFF)
+}
+
+/// Значок раздела, к которому относится страница (вкладки — к своему разделу).
+fn page_icon(p: Page) -> &'static str {
+    let p = group_of(p).map_or(p, |g| g.1[0].0);
+    SECTIONS.iter().find(|s| s.0 == Some(p)).map_or("gear", |s| s.2)
+}
 
 /// Светлая ли тема: из настройки (0 — как в Windows).
 fn theme_light(theme: u8) -> bool {
@@ -353,48 +381,48 @@ struct Pal {
     screen: u32,
 }
 
-fn palette(light: bool, accent: u8) -> Pal {
+/// Палитра страницы: тёмная или светлая основа и неон вкладки как акцент.
+fn palette(light: bool, bright: bool, page: Page) -> Pal {
     let mut p = base_palette(light);
-    let a = ACCENTS[(accent as usize).min(ACCENTS.len() - 1)];
-    p.accent = if light { a.1 } else { a.2 };
-    p.accent_soft = (p.accent & 0x00FF_FFFF) | if light { 0x2E00_0000 } else { 0x3A00_0000 };
+    p.accent = neon(tab_color(page_icon(page)), light, bright);
+    p.accent_soft = (p.accent & 0x00FF_FFFF) | if light { 0x1F00_0000 } else { 0x2400_0000 };
     p
 }
 
 fn base_palette(light: bool) -> Pal {
     if light {
         Pal {
-            bg: 0xFFFFF6EC,
-            side: 0xFFFBEADB,
+            bg: 0xFFF7F8FA,
+            side: 0xFFECEEF2,
             card: 0xFFFFFFFF,
-            border: 0xFFF0D9C4,
-            text: 0xFF2E1C12,
-            sub: 0xFF7D6252,
-            accent: 0xFFE07434,
-            accent_soft: 0x2EE07434,
+            border: 0xFFD9DDE3,
+            text: 0xFF0D0E11,
+            sub: 0xFF555A64,
+            accent: 0xFF555A64,
+            accent_soft: 0x1F555A64,
             on_accent: 0xFFFFFFFF,
-            track: 0xFFF5E6D8,
-            hover: 0x14000000,
-            warn: 0xFFC98A0E,
-            bad: 0xFFD2483A,
+            track: 0xFFE6E9EE,
+            hover: 0x0F000000,
+            warn: 0xFFB07400,
+            bad: 0xFFD2383A,
             screen: 0xFF3A4654,
         }
     } else {
         Pal {
-            bg: 0xFF2A2220,
-            side: 0xFF231C1A,
-            card: 0xFF372E2A,
-            border: 0xFF4D4039,
-            text: 0xFFFAF1EA,
-            sub: 0xFFC9B6A8,
-            accent: 0xFFEE8C52,
-            accent_soft: 0x3AEE8C52,
-            on_accent: 0xFF2A1A12,
-            track: 0xFF4A3D37,
-            hover: 0x1EFFFFFF,
-            warn: 0xFFF0C04A,
-            bad: 0xFFF07A6A,
-            screen: 0xFF1C2630,
+            bg: 0xFF0D0E11,
+            side: 0xFF090A0C,
+            card: 0xFF121418,
+            border: 0xFF23262D,
+            text: 0xFFE9EAEE,
+            sub: 0xFF8A8E98,
+            accent: 0xFFB8BCC6,
+            accent_soft: 0x24B8BCC6,
+            on_accent: 0xFF0D0E11,
+            track: 0xFF1D2026,
+            hover: 0x12FFFFFF,
+            warn: 0xFFFFB547,
+            bad: 0xFFFF5C5C,
+            screen: 0xFF1D2026,
         }
     }
 }
@@ -564,10 +592,11 @@ fn plural<'a>(n: u64, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
     }
 }
 
+/// Карточка: своя поверхность и тонкая рамка, углы 16.
 fn card(c: &mut Canvas, pal: &Pal, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
-    let r = px(12, dpi) as f32;
-    c.round_rect(x, y, w, h, r, pal.border);
-    c.round_rect(x + 1, y + 1, w - 2, h - 2, r - 1.0, pal.card);
+    let r = px(16, dpi) as f32;
+    c.round_rect(x, y, w, h, r, pal.card);
+    c.round_stroke(x, y, w, h, r, 1.0, pal.border);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -898,7 +927,7 @@ impl Home {
 
     fn apply_theme(&mut self) {
         self.light = theme_light(self.look.0);
-        self.pal = palette(self.light, self.look.1);
+        self.pal = palette(self.light, self.look.1 == 1, self.page);
         let (fg, bg) = (self.pal.text, self.pal.track);
         let cref = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
         let brush = unsafe { CreateSolidBrush(cref(bg)) } as isize;
@@ -931,6 +960,8 @@ impl Home {
         if w <= 0 || h <= 0 {
             return;
         }
+        // акцент — цвет вкладки открытой страницы
+        self.pal = palette(self.light, self.look.1 == 1, self.page);
         let mut c = Canvas::new(w, h, self.pal.bg);
         self.hits.clear();
         self.tracks.clear();
@@ -1061,20 +1092,25 @@ impl Home {
                 // вкладки раздела подсвечивают сам раздел
                 let active = self.page == pg || group_of(self.page).is_some_and(|g| g.1[0].0 == pg);
                 let hot = self.hit(x, y, iw, ih, Hit::Nav(pg));
+                // у каждой вкладки свой неон: активная — заливка и рамка, под курсором — только рамка
+                let tc = neon(tab_color(icon), self.light, self.look.1 == 1);
+                let r = p(12) as f32;
                 if active {
-                    c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.accent_soft);
+                    c.glow(x, y, iw, ih, r, p(8), (tc & 0x00FF_FFFF) | 0x3000_0000);
+                    c.round_rect(x, y, iw, ih, r, (tc & 0x00FF_FFFF) | 0x1A00_0000);
+                    c.round_stroke(x, y, iw, ih, r, 1.0, (tc & 0x00FF_FFFF) | 0xB300_0000);
                 } else if hot {
-                    c.round_rect(x, y, iw, ih, p(10) as f32, self.pal.hover);
+                    c.round_stroke(x, y, iw, ih, r, 1.0, (tc & 0x00FF_FFFF) | 0x8C00_0000);
                 }
                 if icon == "shop" {
-                    shop_icon(c, x + p(17), y + ih / 2, dpi, self.pal.accent);
+                    shop_icon(c, x + p(17), y + ih / 2, dpi, tc);
                 } else if icon == "gear" {
                     gear_icon(c, x + p(17), y + ih / 2, dpi, self.pal.sub, self.pal.side);
                 } else {
                     self.toy_icon(c, icon, x + p(17), y + ih / 2);
                 }
                 let f = if active { self.fonts.bold } else { self.fonts.body };
-                let col = if active { self.pal.accent } else { self.pal.text };
+                let col = if active { tc } else { self.pal.text };
                 let m = mask_of(label, f, 4000);
                 c.mask(&m, x + p(36), y + (ih - m.h) / 2, col);
             }
@@ -1282,25 +1318,37 @@ impl Home {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (tw, th) = (p(44), p(24));
-        c.round_rect(x, y, tw, th, th as f32 / 2.0, if on { self.pal.accent } else { self.pal.track });
+        // контур дорожки и кружок: включён — в неоне вкладки и со свечением
+        let line = if on { self.pal.accent } else { self.pal.border };
+        c.round_stroke(x, y, tw, th, th as f32 / 2.0, p(2).max(1) as f32 * 0.75, line);
         let kx = if on { x + tw - th / 2 } else { x + th / 2 };
-        let r = (th / 2 - p(3)) as f32;
-        c.ellipse(kx as f32, (y + th / 2) as f32, r, r, if on { self.pal.on_accent } else { self.pal.sub });
+        let r = (th / 2 - p(4)) as f32;
+        if on {
+            let g = r as i32;
+            c.glow(kx - g, y + th / 2 - g, 2 * g, 2 * g, r, p(7), (self.pal.accent & 0x00FF_FFFF) | 0x8000_0000);
+        }
+        c.ellipse(kx as f32, (y + th / 2) as f32, r, r, if on { self.pal.accent } else { self.pal.sub });
     }
 
     #[allow(clippy::too_many_arguments)]
     fn button(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, label: &str, on: bool, what: Hit) {
         let hot = self.hit(x, y, w, h, what);
-        let r = self.p(9) as f32;
-        let (bg, fg) = if on {
-            (self.pal.accent, self.pal.on_accent)
+        // круглые края; главная — неоновый контур и текст, под курсором светится
+        let r = (h / 2).min(self.p(18)) as f32;
+        let soft = |a: u32| (self.pal.accent & 0x00FF_FFFF) | a;
+        if on {
+            if hot {
+                c.glow(x, y, w, h, r, self.p(10), soft(0x5500_0000));
+            }
+            c.round_rect(x, y, w, h, r, self.pal.accent_soft);
+            c.round_stroke(x, y, w, h, r, 1.5, self.pal.accent);
         } else {
-            (self.pal.track, self.pal.text)
-        };
-        c.round_rect(x, y, w, h, r, bg);
-        if hot && !on {
-            c.round_rect(x, y, w, h, r, self.pal.hover);
+            if hot {
+                c.round_rect(x, y, w, h, r, self.pal.hover);
+            }
+            c.round_stroke(x, y, w, h, r, 1.0, if hot { soft(0x9900_0000) } else { self.pal.border });
         }
+        let fg = if on { self.pal.accent } else { self.pal.text };
         text_c(c, label, if on { self.fonts.bold } else { self.fonts.body }, x + w / 2, y + h / 2, fg);
     }
 
@@ -1500,7 +1548,7 @@ pub fn open(page: Option<Page>) {
             dpi,
             page: page.filter(|p| page_open(*p)).unwrap_or(if page.is_some() { Page::Shop } else { Page::Meter }),
             light,
-            pal: palette(light, look.1),
+            pal: palette(light, look.1 == 1, Page::Meter),
             fonts: Fonts::new(dpi),
             cat: None,
             icons: HashMap::new(),
@@ -2561,7 +2609,7 @@ pub fn render_page(
         dpi,
         page,
         light,
-        pal: palette(light, 0),
+        pal: palette(light, false, page),
         fonts: Fonts::new(dpi),
         cat: None,
         icons: icons(px(22, dpi)),
