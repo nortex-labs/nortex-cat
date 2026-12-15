@@ -42,6 +42,14 @@ pub struct Track {
     /// Время: (позиция, длина) в секундах на момент `at`; None — программа не говорит.
     pub time: Option<(f64, f64)>,
     pub at: Option<Instant>,
+    /// Можно перемотать (программа разрешает или есть расширение на вкладке).
+    pub can_seek: bool,
+    /// Вкладка с этой песней, где живёт расширение: (браузер, номер вкладки).
+    pub link: Option<(String, i64)>,
+    /// Лайк на сайте: None — сайт не даёт кнопку (или нет расширения).
+    pub like: Option<bool>,
+    /// Громкость на самом сайте (0..1) — от расширения.
+    pub site_vol: Option<f32>,
 }
 
 impl Track {
@@ -74,6 +82,8 @@ pub enum Cmd {
     Prev,
     /// Следующая программа, если их несколько.
     Switch,
+    /// Перемотать на столько секунд от начала песни.
+    Seek(f64),
     Stop,
 }
 
@@ -107,6 +117,10 @@ fn wake() {
 pub fn start() {
     let mut tx = lock(&TX);
     if tx.is_some() {
+        return;
+    }
+    // проверка рядом с настоящей музыкой: тестовый котик Windows не слушает и не трогает
+    if std::env::var_os("CLAUDECAT_DATA_DIR").is_some() && std::env::var_os("CLAUDECAT_PLAYER_WEB_ONLY").is_some() {
         return;
     }
     let (t, rx) = channel();
@@ -262,6 +276,10 @@ impl Worker {
                 self.picked = ids.get(at).cloned();
                 Ok(true)
             }
+            (Cmd::Seek(sec), Some(s)) => {
+                let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map_or(0, |d| d.Duration);
+                s.TryChangePlaybackPositionAsync(start + (sec.max(0.0) * 1e7) as i64).and_then(|a| a.join())
+            }
             _ => Ok(true),
         };
         if let Err(e) = r {
@@ -313,6 +331,10 @@ impl Worker {
             web: false,
             time: timeline(s, st == Status::Playing),
             at: Some(Instant::now()),
+            can_seek: can(&|c| c.IsPlaybackPositionEnabled()),
+            link: None,
+            like: None,
+            site_vol: None,
         })
     }
 }
@@ -428,6 +450,10 @@ pub struct Web {
     pub browser: String,
     pub tab: i64,
     pub at: Option<Instant>,
+    /// (позиция, длина) в секундах на момент `at`.
+    pub time: Option<(f64, f64)>,
+    pub vol: Option<f32>,
+    pub like: Option<bool>,
 }
 
 /// Событие `__music` от посредника расширения.
@@ -442,6 +468,12 @@ pub fn web_music(v: &serde_json::Value) {
         browser: s("b"),
         tab: v["tab"].as_i64().unwrap_or(0),
         at: Some(Instant::now()),
+        time: match (v["p"].as_f64(), v["d"].as_f64()) {
+            (Some(p), Some(d)) if d >= 1.0 && d <= 24.0 * 3600.0 => Some((p.clamp(0.0, d), d)),
+            _ => None,
+        },
+        vol: v["v"].as_f64().map(|x| x.clamp(0.0, 1.0) as f32),
+        like: v["lk"].as_bool(),
     };
     if w.title.is_empty() {
         return;
@@ -492,6 +524,11 @@ fn fetch_art(url: String) {
     });
 }
 
+/// Музыка играет в браузере (там может жить расширение котика).
+pub fn in_browser(app: &str) -> bool {
+    is_browser(app)
+}
+
 fn is_browser(app: &str) -> bool {
     let a = app.to_lowercase();
     ["chrome", "msedge", "edge", "firefox", "308046b0af4a39cb", "yandex", "opera", "brave", "vivaldi", "web:"].iter().any(|b| a.contains(b))
@@ -505,6 +542,15 @@ pub fn merge(smtc: Option<Track>, web: Option<&Web>, web_art: Option<Arc<Img>>) 
             // та же песня, а Windows не знает исполнителя или обложки — берём со страницы
             let same = t.title == w.title || t.title.contains(&w.title) || w.title.contains(&t.title);
             if same {
+                // на вкладке живёт котик: перемотка, лайк и громкость — через сайт
+                t.link = Some((w.browser.clone(), w.tab));
+                t.like = w.like;
+                t.site_vol = w.vol;
+                if t.time.is_none() && w.time.is_some() {
+                    t.time = w.time;
+                    t.at = w.at;
+                }
+                t.can_seek |= w.time.is_some();
                 if t.artist.is_empty() {
                     t.artist = w.artist.clone();
                 }
@@ -530,11 +576,59 @@ pub fn merge(smtc: Option<Track>, web: Option<&Web>, web_art: Option<Arc<Img>>) 
             cover: web_art,
             sources: smtc.map_or(1, |t| t.sources.max(1)),
             web: true,
-            time: None,
-            at: None,
+            time: w.time,
+            at: w.at,
+            can_seek: w.time.is_some(),
+            link: Some((w.browser.clone(), w.tab)),
+            like: w.like,
+            site_vol: w.vol,
         }),
         (smtc, None) => smtc,
     }
+}
+
+/// Перемотать на `sec` секунд от начала: на вкладке с котиком — самим сайтом,
+/// иначе — через Windows (если программа разрешает).
+pub fn seek(t: &Track, sec: f64) {
+    match &t.link {
+        Some((b, tab)) => {
+            crate::browser::command(b, *tab, "seek", sec);
+            // сразу показать новое место, не дожидаясь вкладки
+            if let Some(w) = lock(&WEB).as_mut() {
+                if let Some((_, d)) = w.time {
+                    w.time = Some((sec.clamp(0.0, d), d));
+                    w.at = Some(Instant::now());
+                }
+            }
+            wake();
+        }
+        None => send(Cmd::Seek(sec)),
+    }
+}
+
+/// Лайк на сайте (поставить или снять).
+pub fn like(t: &Track) {
+    let Some((b, tab)) = &t.link else { return };
+    if t.like.is_none() {
+        return;
+    }
+    crate::browser::command(b, *tab, "like", 0.0);
+    if let Some(w) = lock(&WEB).as_mut() {
+        w.like = w.like.map(|l| !l);
+    }
+    wake();
+}
+
+/// Громкость на самом сайте: +`step` (0..1). None — нет вкладки с котиком.
+pub fn site_volume(t: &Track, step: f32) -> Option<f32> {
+    let (b, tab) = t.link.as_ref()?;
+    let v = (t.site_vol? + step).clamp(0.0, 1.0);
+    crate::browser::command(b, *tab, "vol", v as f64);
+    if let Some(w) = lock(&WEB).as_mut() {
+        w.vol = Some(v);
+    }
+    wake();
+    Some(v)
 }
 
 /// Что играет сейчас (None — нечего показать).
@@ -641,6 +735,31 @@ mod tests {
         let mut old = web("Ариведерчи", true);
         old.at = Instant::now().checked_sub(Duration::from_secs(60));
         assert!(merge(None, Some(&old), None).is_none());
+    }
+
+    #[test]
+    fn site_controls_come_with_the_tab() {
+        let mut w = web("Хочешь?", true);
+        w.time = Some((30.0, 200.0));
+        w.vol = Some(0.4);
+        w.like = Some(false);
+        // Windows без времени (браузер) + вкладка с котиком: время, громкость, лайк — со страницы
+        let smtc = Track { title: "Хочешь?".into(), app: "Chrome".into(), playing: true, ..Default::default() };
+        let t = merge(Some(smtc), Some(&w), None).unwrap();
+        assert_eq!((t.link.clone(), t.like, t.site_vol, t.can_seek), (Some(("firefox".to_string(), 3)), Some(false), Some(0.4), true));
+        assert!(t.pos_now().is_some_and(|(p, d)| (30.0..31.0).contains(&p) && d == 200.0));
+        // только страница
+        let t = merge(None, Some(&w), None).unwrap();
+        assert!(t.can_seek && t.link.is_some() && t.like == Some(false));
+        // другая песня на странице — управлять ей с плашки нельзя
+        let smtc = Track { title: "Другая".into(), app: "Chrome".into(), ..Default::default() };
+        let t = merge(Some(smtc), Some(&w), None).unwrap();
+        assert!(t.link.is_none() && !t.can_seek && t.like.is_none());
+        // событие от посредника
+        web_music(&serde_json::json!({"t": "Песня", "a": "Кто-то", "pl": true, "b": "chrome", "tab": 9, "p": 12.5, "d": 180.0, "v": 0.7, "lk": true}));
+        let got = lock(&WEB).clone().unwrap();
+        assert_eq!((got.time, got.vol, got.like), (Some((12.5, 180.0)), Some(0.7), Some(true)));
+        *lock(&WEB) = None;
     }
 
     #[test]

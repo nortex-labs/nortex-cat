@@ -34,6 +34,8 @@ const T_MSG: usize = 1;
 const T_SCROLL: usize = 2;
 const T_HOVER: usize = 3;
 const T_CARD: usize = 4;
+/// Мышь ушла с плашки или карточки: спрятать карточку, если не перешла на другую.
+const T_LEAVE: usize = 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Ширина: узкая, обычная, широкая (логические пиксели).
 const WIDTHS: [i32; 3] = [230, 300, 380];
@@ -529,9 +531,42 @@ fn fmt_time(s: f64) -> String {
     }
 }
 
+/// Где на карточке что нажимать (координаты карточки).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct CardZones {
+    /// Полоса времени: (x, y, ширина, высота) — щелчок мотает.
+    pub bar: Option<(i32, i32, i32, i32)>,
+    /// Сердечко «Нравится».
+    pub heart: Option<(i32, i32, i32, i32)>,
+    /// «Поселить котика в браузер» — открыть страницу «Плеер».
+    pub hint: Option<(i32, i32, i32, i32)>,
+}
+
+fn inside((x, y, w, h): (i32, i32, i32, i32), px_: i32, py: i32) -> bool {
+    px_ >= x && px_ < x + w && py >= y && py < y + h
+}
+
+/// Сердечко: две окружности и треугольник; `on` — закрашено.
+fn heart(c: &mut Canvas, x: f32, y: f32, s: f32, on: bool, col: u32, hole: u32) {
+    let r = s * 0.27;
+    let paint = |c: &mut Canvas, k: f32, col: u32| {
+        let rr = r * k;
+        c.ellipse(x - r, y - s * 0.12, rr, rr, col);
+        c.ellipse(x + r, y - s * 0.12, rr, rr, col);
+        let d = r * (1.0 - k);
+        c.poly(&[(x - 2.0 * r + d * 0.9, y - s * 0.02), (x + 2.0 * r - d * 0.9, y - s * 0.02), (x, y + s * 0.42 - d * 1.6)], col);
+    };
+    paint(c, 1.0, col);
+    if !on {
+        paint(c, 0.6, hole);
+    }
+}
+
 /// Карточка при наведении: обложка крупно, название целиком, время, громкость.
+/// Полоса времени мотает песню, сердечко — лайк на сайте.
 #[allow(clippy::too_many_arguments)]
-fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&Img>, vol: Option<f32>, masks: &mut Masks) -> Canvas {
+fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&Img>, vol: Option<f32>, masks: &mut Masks) -> (Canvas, CardZones) {
+    let mut z = CardZones::default();
     let p = |v| px(v, dpi);
     let th = crate::scene::theme(light);
     let mut c = Canvas::new(w, h, 0);
@@ -554,12 +589,23 @@ fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&I
     let tx = cx + cs + p(12);
     let tw = w - tx - p(14);
     let mut y = p(14);
+    // лайк — только если сайт даёт кнопку и на вкладке живёт котик
+    if let Some(on) = t.like {
+        let hs = p(18);
+        let (hx, hy) = (w - p(14) - hs, p(10));
+        heart(&mut c, (hx + hs / 2) as f32, (hy + hs / 2) as f32, hs as f32, on, if on { ORANGE } else { th.sub }, th.bubble_bg);
+        z.heart = Some((hx - p(6), hy - p(4), hs + p(12), hs + p(8)));
+    }
+    let title_w = if t.like.is_some() { tw - p(26) } else { tw };
     let title = if t.title.is_empty() { player::app_name(&t.app) } else { t.title.clone() };
-    let m = masks.get(&title, p(13), 600, tw);
+    let m = masks.get(&title, p(13), 600, title_w);
     let mh = m.h;
     c.mask(m, tx, y, th.text);
     y += mh;
-    for line in [&t.artist, &t.album].into_iter().filter(|s| !s.is_empty()).take(2) {
+    // музыка в браузере, а котика там нет — подсказать, что он умеет больше
+    let hint = t.link.is_none() && player::in_browser(&t.app);
+    let lines = if hint { 1 } else { 2 };
+    for line in [&t.artist, &t.album].into_iter().filter(|s| !s.is_empty()).take(lines) {
         let m = masks.get(line, p(12), 400, tw);
         let mh = m.h;
         c.mask(m, tx, y, th.sub);
@@ -567,11 +613,22 @@ fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&I
     }
     // где играет и громкость этой программы в микшере Windows
     let mut what = player::app_name(&t.app);
-    if let Some(v) = vol {
+    if let Some(v) = t.site_vol {
+        what += &format!(" · на сайте {}%", (v * 100.0).round());
+    } else if let Some(v) = vol {
         what += &format!(" · громкость {}%", (v * 100.0).round());
     }
     let m = masks.get(&what, p(11), 400, tw);
+    let mh = m.h;
     c.mask(m, tx, y + p(2), th.accent);
+    y += mh + p(2);
+    if hint {
+        let m = masks.get("Поселить котика в браузер ›", p(11), 600, tw);
+        let (mw, mh) = (m.w, m.h);
+        c.mask(m, tx, y + p(2), th.text);
+        c.fill_rect(tx, y + p(3) + mh, mw, 1, th.sub);
+        z.hint = Some((tx - p(4), y, mw + p(8), mh + p(6)));
+    }
     // время песни
     if let Some((pos, dur)) = t.pos_now() {
         let by = h - p(22);
@@ -581,13 +638,18 @@ fn paint_card(t: &Track, w: i32, h: i32, dpi: u32, light: bool, cover: Option<&I
         if done > 0 {
             c.round_rect(tx, by, done.max(p(4)), p(4), p(2) as f32, ORANGE);
         }
+        if t.can_seek {
+            // кружок — можно схватить и перемотать
+            c.ellipse((tx + done) as f32, (by + p(2)) as f32, p(5) as f32, p(5) as f32, ORANGE);
+            z.bar = Some((tx, by - p(8), bw, p(20)));
+        }
         let a = fmt_time(pos);
         let b = fmt_time(dur);
         c.mask(masks.get(&a, p(10), 400, tw), tx, by + p(6), th.sub);
         let bw2 = masks.get(&b, p(10), 400, tw).w;
         c.mask(masks.get(&b, p(10), 400, tw), tx + bw - bw2, by + p(6), th.sub);
     }
-    c
+    (c, z)
 }
 
 // ---------------------------------------------------------------- окно
@@ -611,6 +673,10 @@ struct Plate {
     hover: Option<Hit>,
     /// Мышь над плашкой (для карточки).
     inside: bool,
+    /// Мышь над карточкой.
+    in_card: bool,
+    /// Где на карточке что нажимать.
+    zones: CardZones,
     card_on: bool,
     drag: Option<Drag>,
     /// Громкость программы для карточки и когда её узнавали.
@@ -693,6 +759,8 @@ pub fn frame(spot: Option<Spot>) {
                 track: None,
                 hover: None,
                 inside: false,
+                in_card: false,
+                zones: CardZones::default(),
                 card_on: false,
                 drag: None,
                 vol: (None, None),
@@ -882,7 +950,8 @@ impl Plate {
             }
             &self.big_cover.as_ref().unwrap().2
         });
-        let c = paint_card(t, w, h, s.dpi, s.light, cover, self.vol.0, &mut self.masks);
+        let (c, z) = paint_card(t, w, h, s.dpi, s.light, cover, self.vol.0, &mut self.masks);
+        self.zones = z;
         // над панелью (или под ней, если панель сверху), не за краем экрана
         let top_bar = s.tb.top <= 0 && s.tb.bottom < 400;
         let cy = if top_bar { s.tb.bottom + p(8) } else { s.tb.top - h - p(8) };
@@ -911,6 +980,7 @@ impl Plate {
         unsafe { KillTimer(self.hwnd, T_HOVER) };
         if self.card_on {
             self.card_on = false;
+            self.in_card = false;
             unsafe {
                 KillTimer(self.hwnd, T_CARD);
                 ShowWindow(self.card, SW_HIDE);
@@ -1000,6 +1070,28 @@ fn click(x: i32) {
     }
 }
 
+/// Щелчок по карточке: перемотать, лайк, подсказка про браузер.
+fn card_click(x: i32, y: i32) {
+    let Some((z, t, m)) = with(|p| Some((p.zones, p.track.clone()?, px(8, p.spot?.dpi)))).flatten() else { return };
+    // полосу легко задеть: по краям запас
+    if let Some((bx, by, bw, bh)) = z.bar.filter(|&(bx, by, bw, bh)| inside((bx - m, by, bw + 2 * m, bh), x, y)) {
+        let _ = (by, bh);
+        if let Some((_, dur)) = t.pos_now() {
+            let f = ((x - bx) as f64 / bw.max(1) as f64).clamp(0.0, 1.0);
+            player::seek(&t, f * dur);
+        }
+    } else if z.heart.is_some_and(|h| inside(h, x, y)) {
+        player::like(&t);
+    } else if z.hint.is_some_and(|h| inside(h, x, y)) {
+        with(|p| p.hide_card());
+        crate::home::open(Some(crate::home::Page::Player));
+        return;
+    } else {
+        return;
+    }
+    with(|p| p.draw_card());
+}
+
 fn wheel(delta: i32) {
     let c = cfg();
     if c.wheel == 2 {
@@ -1018,7 +1110,11 @@ fn wheel(delta: i32) {
         return;
     };
     let step = notches as f32 * 0.05;
-    let (v, msg) = if c.wheel == 1 {
+    // на вкладке живёт котик — громкость самого сайта
+    let site = if c.wheel == 0 { with(|p| p.track.clone()).flatten().and_then(|t| player::site_volume(&t, step)) } else { None };
+    let (v, msg) = if let Some(sv) = site {
+        (None, format!("Громкость на сайте {}%", (sv * 100.0).round()))
+    } else if c.wheel == 1 {
         let v = crate::audio::system_volume(step);
         (None, v.map_or("Звук недоступен".to_string(), |v| format!("Громкость компьютера {}%", (v * 100.0).round())))
     } else {
@@ -1045,7 +1141,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let x = (lp & 0xFFFF) as i16 as i32;
     match msg {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
-        WM_NCHITTEST if is_card(hwnd) => return HTTRANSPARENT as LRESULT,
+        // карточка: полоса времени, сердечко, подсказка; колесо — как над плашкой
+        WM_MOUSEMOVE if is_card(hwnd) => {
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            TrackMouseEvent(&mut tme);
+            with(|p| p.in_card = true);
+            return 0;
+        }
+        WM_MOUSELEAVE if is_card(hwnd) => {
+            with(|p| {
+                p.in_card = false;
+                SetTimer(p.hwnd, T_LEAVE, 250, None);
+            });
+            return 0;
+        }
+        WM_LBUTTONDOWN if is_card(hwnd) => return 0,
+        WM_LBUTTONUP if is_card(hwnd) => {
+            card_click(x, ((lp >> 16) & 0xFFFF) as i16 as i32);
+            return 0;
+        }
+        WM_MOUSEWHEEL if is_card(hwnd) => {
+            wheel(((wp >> 16) & 0xFFFF) as i16 as i32);
+            with(|p| p.draw_card());
+            return 0;
+        }
         WM_TEST_CARD if std::env::var_os("CLAUDECAT_DATA_DIR").is_some() => {
             with(|p| p.show_card());
             return 0;
@@ -1102,7 +1221,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => {
             with(|p| {
                 p.inside = false;
-                p.hide_card();
+                // карточку прячем чуть погодя: мышь могла уйти на неё
+                SetTimer(hwnd, T_LEAVE, 250, None);
                 if p.hover.take().is_some() {
                     p.redraw();
                 }
@@ -1152,6 +1272,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_CARD => {
                     with(|p| p.draw_card());
                 }
+                T_LEAVE => {
+                    KillTimer(hwnd, T_LEAVE);
+                    with(|p| {
+                        if !p.inside && !p.in_card {
+                            p.hide_card();
+                        }
+                    });
+                }
                 _ => {}
             }
             return 0;
@@ -1183,7 +1311,8 @@ fn create(class: &str, card: bool) -> HWND {
         };
         RegisterClassW(&wc);
         let title = wide("Плеер");
-        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | if card { WS_EX_TRANSPARENT } else { 0 };
+        let _ = card;
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
         CreateWindowExW(ex, cls.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null())
     }
 }

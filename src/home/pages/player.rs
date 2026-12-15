@@ -42,7 +42,7 @@ impl Home {
         y += h2 + gap;
 
         // что показывать
-        let flags = [("Кнопки: назад, пауза, вперёд", pl.buttons), ("Бегущая строка, если название длинное", pl.scroll), ("Карточка при наведении: время, громкость", pl.card)];
+        let flags = [("Кнопки: назад, пауза, вперёд", pl.buttons), ("Бегущая строка, если название длинное", pl.scroll), ("Карточка при наведении: время, перемотка, громкость", pl.card)];
         let h3 = p(48) + flags.len() as i32 * p(32);
         card(c, &self.pal, x0, y, lw, h3, dpi);
         text(c, "Что показывать", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
@@ -97,7 +97,7 @@ impl Home {
 
         // колесо
         let wheel_txt = match pl.wheel {
-            0 => "Меняется громкость самой программы в микшере Windows (как ползунок программы в «Громкости»). Ползунок на сайте или в плеере при этом стоит на месте: итоговая громкость — это ползунок сайта × громкость программы × громкость компьютера. Если браузер играет несколько вкладок, тише станут все.",
+            0 => "Меняется громкость самой программы в микшере Windows (как ползунок программы в «Громкости»); итоговая громкость — ползунок сайта × громкость программы × громкость компьютера. Если котик живёт в браузере, на музыкальных сайтах колесо двигает ползунок самого сайта.",
             1 => "Меняется громкость всего компьютера — как клавишами громкости.",
             _ => "Колесо над плашкой ничего не делает.",
         };
@@ -118,7 +118,35 @@ impl Home {
         for (i, name) in ["Прятать через 15 минут тишины", "Прятать через минуту без музыки", "Не прятать"].iter().enumerate() {
             self.button(c, x0 + pad, y + p(42) + i as i32 * (bh + p(8)), lw - 2 * pad, bh, name, pl.quiet == i as u8, Hit::PlQuiet(i as u8));
         }
-        let left_bottom = y + h5;
+        y += h5 + gap;
+
+        // котик в браузере: точнее песня, перемотка, громкость сайта, лайк
+        let about = "Поселить котика в браузер — плеер точнее узнаёт песню с сайта, а с карточки над плашкой можно мотать песню, менять громкость на самом сайте и ставить «Нравится» (Яндекс Музыка, YouTube Music, VK, Spotify, SoundCloud и другие).";
+        let list: Vec<_> = crate::browser::ALL.into_iter().filter(|b| b.exe().is_some()).collect();
+        let ab_h = para_h(about, self.fonts.small, lw - 2 * pad);
+        // шаги установки — под кнопкой того браузера, который ставят
+        let guide = self.ext_guide.clone().filter(|g| !crate::browser::seen(g.0));
+        let step_w = lw - 2 * pad - p(18);
+        let steps_h = guide.as_ref().filter(|g| list.contains(&g.0)).map_or(0, |g| g.1.iter().map(|t| para_h(t, self.fonts.small, step_w) + p(6)).sum::<i32>() + p(4));
+        let h6 = p(42) + ab_h + p(8) + list.len() as i32 * (bh + p(8)) + steps_h + p(4);
+        card(c, &self.pal, x0, y, lw, h6, dpi);
+        text(c, "Котик в браузере", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        let mut by = y + p(42);
+        by += para(c, about, self.fonts.small, x0 + pad, by, lw - 2 * pad, self.pal.sub) + p(8);
+        for b in list {
+            let seen = crate::browser::seen(b);
+            let label = if seen { format!("{} — живёт ✓", b.title()) } else { format!("Поселить в {}", b.title()) };
+            self.button(c, x0 + pad, by, lw - 2 * pad, bh, &label, !seen, Hit::ExtInstall(b as u8));
+            by += bh + p(8);
+            if let Some(g) = guide.as_ref().filter(|g| g.0 == b) {
+                for (i, t) in g.1.iter().enumerate() {
+                    text(c, &format!("{}.", i + 1), self.fonts.small, x0 + pad, by, self.pal.accent);
+                    by += para(c, t, self.fonts.small, x0 + pad + p(18), by, step_w, self.pal.text) + p(6);
+                }
+                by += p(4);
+            }
+        }
+        let left_bottom = y + h6;
 
         // стили с живым предпросмотром
         let rx = x0 + lw + p(24);

@@ -1,4 +1,5 @@
-// Nortex Cat: передаёт котику, что нейросеть на вкладке пишет или закончила.
+// Nortex Cat: передаёт котику, что нейросеть на вкладке пишет или закончила,
+// что играет на музыкальных сайтах, и передаёт вкладке просьбы котика с плашки плеера.
 // Связь — native messaging: браузер сам запускает котика (claudecat.exe),
 // без открытых портов и интернета.
 
@@ -11,6 +12,16 @@ function connect() {
     port = chrome.runtime.connectNative(HOST);
     port.onDisconnect.addListener(() => {
       port = null;
+    });
+    // котик просит вкладку с музыкой: перемотать, громкость, «Нравится»
+    port.onMessage.addListener((m) => {
+      if (!m || m.kind !== "cmd" || !m.tab) return;
+      try {
+        const r = chrome.tabs.sendMessage(m.tab, m);
+        if (r && r.catch) r.catch(() => {});
+      } catch (e) {
+        // вкладку закрыли
+      }
     });
     port.postMessage({ kind: "hello", browser: browserName() });
   } catch (e) {
