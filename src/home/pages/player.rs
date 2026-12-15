@@ -2,6 +2,7 @@
 
 use crate::home::*;
 use crate::plate::{self, Masks, STYLES};
+use crate::viz;
 
 impl Home {
     pub(in crate::home) fn player_page(&mut self, c: &mut Canvas) -> i32 {
@@ -65,6 +66,34 @@ impl Home {
             c.mask(&m, ix + bs + p(8), by + (bs - m.h) / 2, self.pal.text);
         }
         y += h3 + gap;
+
+        // визуализатор
+        let viz_txt = match pl.viz {
+            0 => "Без визуализатора — больше места названию.",
+            1 => "Пять полосок пляшут под громкость программы, которая играет. Почти ничего не тратит.",
+            2 => "Столбики по частотам: басы слева, высокие справа. Котик слушает то, что звучит в динамиках (не микрофон): около 1% процессора, только пока играет музыка.",
+            _ => "Звуковая волна того, что звучит в динамиках (не микрофон): около 1% процессора, только пока играет музыка.",
+        };
+        let narrow = if pl.viz > 0 && pl.size == 0 && pl.buttons { " На узкой плашке с кнопками ему нет места — выбери обычную или широкую." } else { "" };
+        let viz_txt = format!("{viz_txt}{narrow}");
+        let vt_h = para_h(&viz_txt, self.fonts.small, lw - 2 * pad);
+        let hv = p(42) + 2 * (bh + p(8)) + vt_h + p(14) + p(24) + bh + p(14);
+        card(c, &self.pal, x0, y, lw, hv, dpi);
+        text(c, "Визуализатор", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        for (i, name) in viz::MODES.iter().enumerate() {
+            let bx = x0 + pad + (i as i32 % 2) * (bw2 + p(8));
+            let by = y + p(42) + (i as i32 / 2) * (bh + p(8));
+            self.button(c, bx, by, bw2, bh, name, pl.viz == i as u8, Hit::PlViz(i as u8));
+        }
+        let mut vy = y + p(42) + 2 * (bh + p(8));
+        para(c, &viz_txt, self.fonts.small, x0 + pad, vy, lw - 2 * pad, self.pal.sub);
+        vy += vt_h + p(14);
+        text(c, "Цвет", self.fonts.body, x0 + pad, vy, self.pal.sub);
+        vy += p(24);
+        for (i, name) in viz::COLORS.iter().enumerate() {
+            self.button(c, x0 + pad + i as i32 * (bw3 + p(8)), vy, bw3, bh, name, pl.viz_color == i as u8, Hit::PlVizColor(i as u8));
+        }
+        y += hv + gap;
 
         // колесо
         let wheel_txt = match pl.wheel {

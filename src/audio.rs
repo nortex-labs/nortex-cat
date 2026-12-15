@@ -1059,3 +1059,187 @@ fn list_devices(en: &Com, flow: i32) -> Vec<(String, Com)> {
     }
     out
 }
+
+// ---------------------------------------------------------------- визуализатор плеера
+
+thread_local! {
+    /// Измерители уровня звука программы: (для каких exe, когда искали, измерители).
+    static PEAK: std::cell::RefCell<(Vec<String>, Option<Instant>, Vec<Com>)> = const { std::cell::RefCell::new((Vec::new(), None, Vec::new())) };
+}
+
+/// «Полоски» плеера: пик звука программы с этими exe (0..1), как полоска в микшере.
+/// Измерители ищутся раз в 2 секунды, сам пик — почти бесплатно.
+pub fn app_peak(exes: &[String]) -> Option<f32> {
+    PEAK.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let stale = st.0 != exes || st.1.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        if stale {
+            st.0 = exes.to_vec();
+            st.1 = Some(Instant::now());
+            st.2 = ENUM.with(|en| {
+                let mut en = en.borrow_mut();
+                if en.is_none() {
+                    unsafe {
+                        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+                        let mut p: P = null_mut();
+                        if CoCreateInstance(&CLSID_MM_ENUM, null_mut(), CLSCTX_ALL, &IID_MM_ENUM, &mut p) >= 0 && !p.is_null() {
+                            *en = Some(Com(p));
+                        }
+                    }
+                }
+                let Some(en) = en.as_ref() else { return Vec::new() };
+                let me = std::process::id();
+                let mut mine = Vec::new();
+                let mut playing = Vec::new();
+                for (_, dev) in list_devices(en, RENDER) {
+                    let Ok(mgr) = dev.activate(&IID_SESSION_MANAGER2) else { continue };
+                    let Some(se) = mgr.get(5) else { continue };
+                    let mut n = 0i32;
+                    unsafe {
+                        let count: unsafe extern "system" fn(P, *mut i32) -> HRESULT = method(se.0, 3);
+                        count(se.0, &mut n);
+                    }
+                    for i in 0..n {
+                        let ctl = unsafe {
+                            let mut c: P = null_mut();
+                            let f: unsafe extern "system" fn(P, i32, *mut P) -> HRESULT = method(se.0, 4);
+                            if f(se.0, i, &mut c) < 0 || c.is_null() {
+                                continue;
+                            }
+                            Com(c)
+                        };
+                        let state = ctl.u32(3).unwrap_or(2);
+                        let pid = ctl.qi(&IID_SESSION_CONTROL2).and_then(|c2| c2.u32(14)).unwrap_or(0);
+                        if state == 2 || pid == 0 || pid == me {
+                            continue;
+                        }
+                        let Some(meter) = ctl.qi(&IID_METER) else { continue };
+                        let name = process_path(pid).and_then(|p| p.rsplit('\\').next().map(|s| s.to_lowercase())).unwrap_or_default();
+                        if exes.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
+                            mine.push(meter);
+                        } else if state == 1 {
+                            playing.push(meter);
+                        }
+                    }
+                }
+                if mine.is_empty() {
+                    playing
+                } else {
+                    mine
+                }
+            });
+        }
+        if st.2.is_empty() {
+            return None;
+        }
+        Some(st.2.iter().filter_map(|m| m.f32(3)).fold(0f32, f32::max).min(1.0))
+    })
+}
+
+/// «Спектр» и «Волна» плеера: то, что звучит в динамиках по умолчанию
+/// (WASAPI loopback — запись выхода, микрофон не трогается). Живёт в своём потоке.
+pub struct Loopback {
+    client: Com,
+    cc: Com,
+    en: Com,
+    id: String,
+    channels: usize,
+    pub rate: u32,
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        unsafe { method::<unsafe extern "system" fn(P) -> HRESULT>(self.client.0, 11)(self.client.0) };
+    }
+}
+
+impl Loopback {
+    /// Открыть выход по умолчанию. Поток должен быть с COM (MTA).
+    pub fn open() -> Option<Loopback> {
+        unsafe {
+            let mut p: P = null_mut();
+            if CoCreateInstance(&CLSID_MM_ENUM, null_mut(), CLSCTX_ALL, &IID_MM_ENUM, &mut p) < 0 || p.is_null() {
+                return None;
+            }
+            let en = Com(p);
+            let mut d: P = null_mut();
+            let f: unsafe extern "system" fn(P, i32, i32, *mut P) -> HRESULT = method(en.0, 4);
+            if f(en.0, RENDER, 0, &mut d) < 0 || d.is_null() {
+                return None;
+            }
+            let dev = Com(d);
+            let id = device_id(&dev);
+            let client = dev.activate(&IID_AUDIO_CLIENT).ok()?;
+            let mut fmt: *mut u8 = null_mut();
+            let get_fmt: unsafe extern "system" fn(P, *mut *mut u8) -> HRESULT = method(client.0, 8);
+            if get_fmt(client.0, &mut fmt) < 0 || fmt.is_null() {
+                return None;
+            }
+            let tag = u16::from_le_bytes([*fmt, *fmt.add(1)]);
+            let channels = u16::from_le_bytes([*fmt.add(2), *fmt.add(3)]) as usize;
+            let rate = u32::from_le_bytes([*fmt.add(4), *fmt.add(5), *fmt.add(6), *fmt.add(7)]);
+            let bits = u16::from_le_bytes([*fmt.add(14), *fmt.add(15)]);
+            let float = bits == 32 && (tag == 3 || (tag == 0xFFFE && *fmt.add(24) == 3));
+            // AUDCLNT_STREAMFLAGS_LOOPBACK, буфер 200 мс
+            let init: unsafe extern "system" fn(P, i32, u32, i64, i64, *const u8, *const GUID) -> HRESULT = method(client.0, 3);
+            let hr = if float { init(client.0, 0, 0x0002_0000, 2_000_000, 0, fmt, null()) } else { -1 };
+            CoTaskMemFree(fmt as _);
+            if hr < 0 {
+                return None;
+            }
+            let mut cc: P = null_mut();
+            let svc: unsafe extern "system" fn(P, *const GUID, *mut P) -> HRESULT = method(client.0, 14);
+            if svc(client.0, &IID_CAPTURE_CLIENT, &mut cc) < 0 || cc.is_null() {
+                return None;
+            }
+            let cc = Com(cc);
+            if method::<unsafe extern "system" fn(P) -> HRESULT>(client.0, 10)(client.0) < 0 {
+                return None;
+            }
+            Some(Loopback { client, cc, en, id, channels: channels.max(1), rate: rate.max(8000) })
+        }
+    }
+
+    /// Дописывает в `out` накопившийся звук (моно). false — устройство пропало.
+    pub fn read(&self, out: &mut Vec<f32>) -> bool {
+        unsafe {
+            let next: unsafe extern "system" fn(P, *mut u32) -> HRESULT = method(self.cc.0, 5);
+            let get: unsafe extern "system" fn(P, *mut *mut u8, *mut u32, *mut u32, *mut u64, *mut u64) -> HRESULT = method(self.cc.0, 3);
+            let release: unsafe extern "system" fn(P, u32) -> HRESULT = method(self.cc.0, 4);
+            for _ in 0..64 {
+                let mut n = 0u32;
+                if next(self.cc.0, &mut n) < 0 {
+                    return false;
+                }
+                if n == 0 {
+                    break;
+                }
+                let (mut data, mut frames, mut flags) = (null_mut(), 0u32, 0u32);
+                if get(self.cc.0, &mut data, &mut frames, &mut flags, null_mut(), null_mut()) < 0 {
+                    return false;
+                }
+                let ch = self.channels;
+                if flags & 2 != 0 || data.is_null() {
+                    out.extend(std::iter::repeat_n(0.0, frames as usize));
+                } else {
+                    let s = std::slice::from_raw_parts(data as *const f32, frames as usize * ch);
+                    out.extend(s.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
+                }
+                release(self.cc.0, frames);
+            }
+        }
+        true
+    }
+
+    /// Выход по умолчанию сменился (наушники вместо динамиков) — пора открыть заново.
+    pub fn moved(&self) -> bool {
+        unsafe {
+            let mut d: P = null_mut();
+            let f: unsafe extern "system" fn(P, i32, i32, *mut P) -> HRESULT = method(self.en.0, 4);
+            if f(self.en.0, RENDER, 0, &mut d) < 0 || d.is_null() {
+                return true;
+            }
+            device_id(&Com(d)) != self.id
+        }
+    }
+}

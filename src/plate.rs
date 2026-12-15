@@ -5,6 +5,7 @@
 //! Котика не закрывает. Пять стилей: «Котик» (рамка, оранжевая полоска,
 //! ушки — как облачко котика), «Стекло», «Капсула», «Неон», «Мини».
 //! Длинное название бежит строкой (только пока играет).
+//! Визуализатор (`viz.rs`) между названием и кнопками: «Полоски», «Спектр», «Волна».
 //! Наведёшь — над плашкой карточка: обложка крупно, время песни, громкость.
 //! Колесо над плашкой — громкость той программы, что играет (или всей системы).
 //! Ничего не играет — плашка остаётся (можно снова включить музыку),
@@ -16,6 +17,7 @@ use crate::player::{self, Cmd, Track};
 use crate::scene::px;
 use crate::sprites::Img;
 use crate::text::{font_face, render};
+use crate::viz;
 use crate::win::{wide, Surface};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -313,6 +315,8 @@ struct Look<'a> {
     /// Сколько секунд идёт эта песня на плашке (для бегущей строки).
     since: f32,
     cfg: &'a Cfg,
+    /// Визуализатор: режим, что рисовать, цвет.
+    viz: Option<(u8, viz::Data<'a>, u32)>,
 }
 
 /// Кошачьи ушки над краем: внешний треугольник и оранжевая серединка.
@@ -446,7 +450,16 @@ fn paint(t: &Track, w: i32, h: i32, dpi: u32, look: &Look, masks: &mut Masks) ->
     }
     // надписи
     let tx = g.cx + g.cs + p(8);
-    let tw = g.b0 - p(6) - tx;
+    let mut tw = g.b0 - p(6) - tx;
+    // визуализатор — между названием и кнопками, если названию останется место
+    if let Some((mode, data, vcol)) = look.viz {
+        let vw = p(viz::zone_w(mode));
+        if tw - vw - p(8) >= p(72) {
+            let vx = g.b0 - p(4) - vw;
+            viz::draw(&mut c, vx, g.m + p(6), vw, ph - p(12), mode, data, vcol, dpi);
+            tw -= vw + p(8);
+        }
+    }
     let mut scrolling = false;
     if tw > p(10) {
         let title = if t.title.is_empty() { player::app_name(&t.app) } else { t.title.clone() };
@@ -495,7 +508,10 @@ pub fn preview(c: &Cfg, w: i32, h: i32, dpi: u32, light: bool, masks: &mut Masks
         can_toggle: true,
         ..Default::default()
     };
-    let look = Look { light, hover: None, msg: None, cover: None, since: 0.0, cfg: c };
+    let demo = viz::demo();
+    let data = if c.viz == 1 { viz::Data::Level(0.7, 1.3) } else { viz::Data::Frame(&demo) };
+    let col = if c.viz_color == 2 { colors(light).text } else { ORANGE };
+    let look = Look { light, hover: None, msg: None, cover: None, since: 0.0, cfg: c, viz: (c.viz > 0).then_some((c.viz, data, col)) };
     paint(&t, w, h, dpi, &look, masks).0
 }
 
@@ -608,6 +624,14 @@ struct Plate {
     /// Какая песня на плашке и с какого момента (для бегущей строки).
     song: (String, Instant),
     scrolling: bool,
+    /// Визуализатор живёт (нужен частый кадр).
+    vizzing: bool,
+    /// Таймер частого кадра включён.
+    fast: bool,
+    /// «Полоски»: сглаженный уровень программы.
+    viz_lvl: f32,
+    /// Главный цвет обложки: (какая обложка, светлая ли панель, цвет).
+    viz_col: Option<(usize, bool, Option<u32>)>,
     /// Когда последний раз была музыка или любой звук.
     sound_at: Instant,
     sound_check: Instant,
@@ -679,6 +703,10 @@ pub fn frame(spot: Option<Spot>) {
                 masks: Masks::default(),
                 song: (String::new(), now),
                 scrolling: false,
+                vizzing: false,
+                fast: false,
+                viz_lvl: 0.0,
+                viz_col: None,
                 sound_at: now,
                 sound_check: now,
                 asleep: false,
@@ -733,7 +761,9 @@ impl Plate {
                 unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.hover = None;
                 self.key = 0;
-                self.set_scroll(false);
+                self.scrolling = false;
+                self.vizzing = false;
+                self.set_fast();
                 self.hide_card();
             }
             return;
@@ -743,7 +773,19 @@ impl Plate {
             self.song = (t.title.clone(), now);
         }
         let since = now.duration_since(self.song.1).as_secs_f32();
-        let off = if self.scrolling { (since * 30.0) as u64 } else { 0 };
+        // визуализатор: только пока играет (и плашка видна — иначе сюда не дошли)
+        let viz_on = cfg.viz > 0 && t.playing;
+        let mut frame = None;
+        if viz_on {
+            if cfg.viz == 1 {
+                let pk = crate::audio::app_peak(&player::exes(&t.app)).unwrap_or(0.0);
+                self.viz_lvl = pk.max(self.viz_lvl * 0.8);
+            } else {
+                frame = viz::spectrum();
+            }
+        }
+        self.vizzing = viz_on;
+        let off = if self.scrolling || viz_on { (since * 30.0) as u64 } else { 0 };
         let key = {
             use std::hash::{Hash, Hasher};
             let mut hs = std::collections::hash_map::DefaultHasher::new();
@@ -763,14 +805,33 @@ impl Plate {
                 }
                 &self.cover.as_ref().unwrap().3
             });
-            let look = Look { light: s.light, hover: self.hover, msg: self.msg.as_deref(), cover, since, cfg: &cfg };
+            let vcol = match cfg.viz_color {
+                1 => ORANGE,
+                2 if cfg.style == 2 => crate::scene::theme(s.light).text,
+                2 => colors(s.light).text,
+                _ => {
+                    let id = t.cover.as_ref().map_or(0, |c| Arc::as_ptr(c) as usize);
+                    if self.viz_col.is_none_or(|(i, l, _)| i != id || l != s.light) {
+                        self.viz_col = Some((id, s.light, t.cover.as_ref().and_then(|c| viz::cover_color(c, s.light))));
+                    }
+                    self.viz_col.and_then(|v| v.2).unwrap_or(ORANGE)
+                }
+            };
+            let data = match (&frame, cfg.viz) {
+                _ if !viz_on => viz::Data::Idle,
+                (_, 1) => viz::Data::Level(self.viz_lvl, since),
+                (Some(f), _) => viz::Data::Frame(f),
+                (None, _) => viz::Data::Idle,
+            };
+            let look = Look { light: s.light, hover: self.hover, msg: self.msg.as_deref(), cover, since, cfg: &cfg, viz: (cfg.viz > 0).then_some((cfg.viz, data, vcol)) };
             let (c, scrolling) = paint(t, w, h, s.dpi, &look, &mut self.masks);
             if let Some(sf) = crate::win::ensure_surface(&mut self.surface, w, h) {
                 sf.load(&c);
                 sf.present(self.hwnd, x, y, 255);
             }
-            self.set_scroll(scrolling);
+            self.scrolling = scrolling;
         }
+        self.set_fast();
         if self.at.is_none() {
             unsafe {
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -783,10 +844,11 @@ impl Plate {
         }
     }
 
-    /// Бегущей строке нужен частый кадр — только пока она бежит.
-    fn set_scroll(&mut self, on: bool) {
-        if on != self.scrolling {
-            self.scrolling = on;
+    /// Бегущей строке и визуализатору нужен частый кадр — только пока они живут.
+    fn set_fast(&mut self) {
+        let on = self.scrolling || self.vizzing;
+        if on != self.fast {
+            self.fast = on;
             unsafe {
                 if on {
                     SetTimer(self.hwnd, T_SCROLL, 33, None);

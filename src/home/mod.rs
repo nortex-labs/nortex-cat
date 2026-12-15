@@ -328,6 +328,9 @@ enum Hit {
     PlFlag(u8),
     PlWheel(u8),
     PlQuiet(u8),
+    /// Визуализатор: режим и цвет.
+    PlViz(u8),
+    PlVizColor(u8),
 }
 
 // ---------------------------------------------------------------- цвета и шрифты
@@ -1974,6 +1977,8 @@ fn click(hit: Hit) {
         Hit::PlSize(v) => crate::app::change_player(|c| c.size = v),
         Hit::PlWheel(v) => crate::app::change_player(|c| c.wheel = v),
         Hit::PlQuiet(v) => crate::app::change_player(|c| c.quiet = v),
+        Hit::PlViz(v) => crate::app::change_player(|c| c.viz = v),
+        Hit::PlVizColor(v) => crate::app::change_player(|c| c.viz_color = v),
         Hit::PlFlag(i) => crate::app::change_player(|c| match i {
             0 => c.buttons = !c.buttons,
             1 => c.scroll = !c.scroll,

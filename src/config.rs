@@ -252,11 +252,15 @@ pub struct Player {
     pub wheel: u8,
     /// В тишине: 0 — прятать через 15 минут, 1 — не прятать, 2 — прятать через минуту.
     pub quiet: u8,
+    /// Визуализатор: номер в `viz::MODES` (0 — выкл).
+    pub viz: u8,
+    /// Цвет визуализатора: номер в `viz::COLORS`.
+    pub viz_color: u8,
 }
 
 impl Default for Player {
     fn default() -> Self {
-        Player { place: 0, x: 0, style: 0, size: 1, buttons: true, scroll: true, card: true, wheel: 0, quiet: 0 }
+        Player { place: 0, x: 0, style: 0, size: 1, buttons: true, scroll: true, card: true, wheel: 0, quiet: 0, viz: 1, viz_color: 0 }
     }
 }
 
@@ -277,6 +281,8 @@ impl Player {
             card: v["card"].as_bool().unwrap_or(d.card),
             wheel: n("wheel", 2, d.wheel),
             quiet: n("quiet", 2, d.quiet),
+            viz: n("viz", 3, d.viz),
+            viz_color: n("viz_color", 2, d.viz_color),
         }
     }
 
@@ -291,6 +297,8 @@ impl Player {
             "card": self.card,
             "wheel": self.wheel,
             "quiet": self.quiet,
+            "viz": self.viz,
+            "viz_color": self.viz_color,
         })
     }
 }
