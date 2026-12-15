@@ -172,6 +172,66 @@ pub fn auto_pick(core: &str, suggestions: &[String]) -> Option<String> {
     clear.then(|| best.0.clone())
 }
 
+/// Короткие слова, которые сами по себе — настоящие слова. Двухбуквенное не из
+/// списка («ес», «пр») скорее обрывок: словари Windows знают много сокращений.
+const SHORT_REAL: &[&str] = &[
+    "а", "в", "и", "к", "о", "с", "у", "я", "ж", "бы", "во", "вы", "да", "до", "же", "за", "из", "им", "их", "ко", "ли", "мы", "на", "не",
+    "ни", "но", "ну", "об", "он", "от", "по", "со", "то", "ту", "те", "уж", "чё", "эй", "ой", "ах", "ох", "эх", "ей", "её", "ее",
+    "a", "i", "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no", "of", "oh", "ok", "on", "or", "so",
+    "to", "up", "us", "we",
+];
+
+/// Настоящее слово, а не обрывок: есть в словаре и (от трёх букв или частое короткое).
+fn real(core: &str, lang: Lang, ok: &mut dyn FnMut(Lang, &str) -> bool) -> bool {
+    let low = core.to_lowercase();
+    if low.chars().count() <= 2 {
+        return SHORT_REAL.contains(&low.as_str());
+    }
+    ok(lang, core)
+}
+
+/// Слово разорвали лишним пробелом: «Приве т», «ес ли», «недописы ваетсья».
+/// `left` — прошлое слово (как набрано), `right` — новое (знаки после него можно).
+/// Склеиваем, только если хотя бы половинка — не слово: «по этому», «и так», «в место»
+/// без смысла предложения не решить. Ответ — новое слово со знаками после.
+pub fn join(left: &str, right: &str, lang: Lang, d: &mut dyn Dict) -> Option<String> {
+    let ok = &mut |l: Lang, w: &str| d.ok(l, w);
+    let (lpre, lcore, lpost) = split(left);
+    let (rpre, rcore, rpost) = split(right);
+    if !lpost.is_empty() || !rpre.is_empty() || lcore.is_empty() || rcore.is_empty() {
+        return None; // «привет, как» — знаки между словами: это два слова
+    }
+    let letters = |w: &str| w.chars().all(|c| own_letter(c, lang) || c == '-');
+    if !letters(lcore) || !letters(rcore) || rcore.chars().any(char::is_uppercase) {
+        return None;
+    }
+    if lcore.chars().skip(1).any(char::is_uppercase) {
+        return None;
+    }
+    let (lr, rr) = (real(lcore, lang, ok), real(rcore, lang, ok));
+    if lr && rr {
+        return None;
+    }
+    let joined = format!("{lcore}{rcore}");
+    if joined.chars().count() < 3 {
+        return None;
+    }
+    if d.ok(lang, &joined) {
+        return Some(format!("{lpre}{joined}{rpost}"));
+    }
+    // и после склейки опечатка: «недописы ваетсья» → «недописываетсья» → «недописывается».
+    // Только когда обе половинки не слова: иначе «Steam b» → «Steamb» → «Steam» съест «b»
+    if !lr && !rr && lcore.chars().count() >= 3 && rcore.chars().count() >= 3 && candidate(&joined, lang) {
+        let opts = d.suggest(lang, &joined);
+        if let Some(r) = auto_pick(&joined, &opts) {
+            if !r.contains(' ') {
+                return Some(format!("{lpre}{r}{rpost}"));
+            }
+        }
+    }
+    None
+}
+
 /// Начало предложения: поле только началось или перед словом «.!?».
 pub fn sentence_start(prev: &str) -> bool {
     let t = prev.trim_end();
@@ -196,6 +256,22 @@ pub fn fix_text(text: &str, d: &mut dyn Dict) -> String {
             Some((w, s)) if *w == word => s.push(ch),
             _ => parts.push((word, ch.to_string())),
         }
+    }
+    // разорванные лишним пробелом слова — склеить
+    let mut i = 0;
+    while i + 2 < parts.len() {
+        if parts[i].0 && parts[i + 1].1 == " " && parts[i + 2].0 {
+            let (l, r) = (&parts[i].1, &parts[i + 2].1);
+            let lang = guess_lang(l);
+            if guess_lang(r) == lang {
+                if let Some(j) = join(l, r, lang, d) {
+                    parts[i].1 = j;
+                    parts.drain(i + 1..i + 3);
+                    continue;
+                }
+            }
+        }
+        i += 1;
     }
     let verdicts: Vec<Option<(Lang, Verdict)>> = parts
         .iter()
@@ -362,7 +438,7 @@ mod tests {
         fn ok(&mut self, l: Lang, w: &str) -> bool {
             let w = w.to_lowercase();
             match l {
-                Lang::Ru => ["привет", "как", "дела", "и", "поиграй", "сделать", "надо", "это", "тест"].contains(&w.as_str()),
+                Lang::Ru => ["привет", "как", "дела", "и", "поиграй", "сделать", "надо", "это", "тест", "если", "ли", "по", "этому", "поэтому", "так", "итак", "ес"].contains(&w.as_str()),
                 Lang::En => ["steam", "hello", "i", "think"].contains(&w.as_str()),
             }
         }
@@ -370,6 +446,8 @@ mod tests {
             match w {
                 "зделать" => vec!["заделать".into(), "сделать".into()],
                 "приет" => vec!["преет".into(), "привет".into()],
+                "недописываетсья" => vec!["недописывается".into()],
+                "Steamb" => vec!["Steam".into()],
                 _ => vec![],
             }
         }
@@ -382,6 +460,22 @@ mod tests {
         assert_eq!(fix_text("надо зделать это - тест", &mut Fake), "надо сделать это — тест");
         assert_eq!(fix_text("приет\ni think", &mut Fake), "привет\nI think");
         assert_eq!(fix_text("hello", &mut Fake), "hello");
+    }
+
+    #[test]
+    fn joins_torn_words() {
+        let j = |l: &str, r: &str| join(l, r, Lang::Ru, &mut Fake);
+        assert_eq!(j("Приве", "т").as_deref(), Some("Привет"));
+        assert_eq!(j("ес", "ли").as_deref(), Some("если"), "«ес» — не частое слово, хоть и в словаре");
+        assert_eq!(j("ес", "ли,").as_deref(), Some("если,"));
+        assert_eq!(j("недописы", "ваетсья").as_deref(), Some("недописывается"));
+        assert_eq!(j("по", "этому"), None, "оба слова — не трогаем");
+        assert_eq!(j("и", "так"), None);
+        assert_eq!(j("привет,", "как"), None);
+        assert_eq!(j("кек", "лол"), None);
+        assert_eq!(j("Приве", "Т"), None);
+        assert_eq!(join("Steam", "b", Lang::En, &mut Fake), None, "«b» — это «и» в другой раскладке");
+        assert_eq!(fix_text("Приве т, ес ли надо", &mut Fake), "Привет, если надо");
     }
 
     #[test]

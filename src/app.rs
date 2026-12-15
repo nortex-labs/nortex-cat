@@ -2350,7 +2350,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if wp == crate::switcher::NOTE_PAW {
                     a.mood.fire("layout", "Tab — исправлю".into(), now);
                 } else {
-                    a.mood.fire("layoutfix", String::new(), now);
+                    // опечатки — не на каждую правку: у «typofix» перерыв полторы минуты
+                    a.mood.fire(if wp == crate::switcher::NOTE_TYPO { "typofix" } else { "layoutfix" }, String::new(), now);
                     if a.cfg.toys.has(Toy::Week) {
                         crate::week::bump_fix();
                     }

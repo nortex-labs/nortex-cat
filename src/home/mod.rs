@@ -292,6 +292,7 @@ enum Hit {
     SwKey,
     SwSkip(u16),
     SwLang,
+    SwForget,
     TgTest,
     TgOff,
     TipScan,
@@ -2322,6 +2323,7 @@ fn click(hit: Hit) {
             });
         }
         Hit::SwLang => crate::win::open_uri("ms-settings:regionlanguage"),
+        Hit::SwForget => crate::switcher::forget(),
         Hit::TgBotFather => crate::win::open_uri("https://t.me/BotFather"),
         Hit::TgNext | Hit::TgBack => {
             with_home(|h| {

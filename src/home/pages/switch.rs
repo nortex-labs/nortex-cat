@@ -56,7 +56,7 @@ impl Home {
 
         // опечатки и мелочи
         let rows = [
-            (Hit::SwTypos, "Опечатки — сами", "Пока печатаешь: «приет» → «привет», «зделать» → «сделать». Короткие слова и имена с заглавной не трогает. Не то — Backspace сразу после: вернёт и больше это слово не тронет.", self.sw_opts.0),
+            (Hit::SwTypos, "Опечатки — сами", "Пока печатаешь: «приет» → «привет», «зделать» → «сделать», «Приве т» → «Привет», «ес ли» → «если». Короткие слова и имена с заглавной не трогает. Не то — Backspace сразу после: вернёт как было. Вернул одно слово три раза — котик запомнит и больше его не тронет.", self.sw_opts.0),
             (Hit::SwAuto, "Мелочи — сами", "Пробел после запятой, заглавная после точки, «i» → «I», тире вместо дефиса.", self.sw_opts.1),
             (Hit::SwLayoutAuto, "Раскладка — сама, без Tab (проба)", "«ghbdtn» сразу станет «привет», без лапки. Не то — Backspace сразу после вернёт как было.", self.sw_opts.2),
         ];
@@ -79,6 +79,25 @@ impl Home {
             ry += rh;
         }
         y += h_t + gap;
+
+        // что котик запомнил
+        let learned = crate::switcher::learned();
+        if learned > 0 {
+            let hl = p(60);
+            card(c, &self.pal, x0, y, cw, hl, dpi);
+            let n = learned as u64;
+            let word = if n % 10 == 1 && n % 100 != 11 {
+                "слово"
+            } else if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) {
+                "слова"
+            } else {
+                "слов"
+            };
+            text(c, &format!("Котик запомнил {n} {word}"), self.fonts.bold, x0 + pad, y + p(10), self.pal.text);
+            text_w(c, "Ты трижды возвращал их исправление — больше не трогает", small, x0 + pad, y + p(31), tw - p(140), self.pal.sub);
+            self.button(c, x0 + cw - pad - p(120), y + p(14), p(120), p(32), "Забыть", false, Hit::SwForget);
+            y += hl + gap;
+        }
 
         // выделенный текст
         let capture = self.key_capture && self.capture_for == 1;

@@ -53,9 +53,9 @@ fn main() {
         }
     }
     let by = y0 + samples.len() as i32 * (wid_h + 10) + 10;
-    let b1 = scene::bubble("Claude закончил ✓", "MyGame · 2:31", Face::Happy, 325, 70, false, &fonts, &mut cache, &sprites);
+    let b1 = scene::bubble("Claude закончил ✓", "MyGame · 2:31", Face::Happy, 325, 70, false, &fonts, &mut cache, &sprites, None);
     blit(&mut c, &b1, 10, by);
-    let b2 = scene::bubble("Нужно разрешение", "MyGame · Claude ждёт тебя", Face::Alert, 325, 70, true, &fonts, &mut cache, &sprites);
+    let b2 = scene::bubble("Нужно разрешение", "MyGame · Claude ждёт тебя", Face::Alert, 325, 70, true, &fonts, &mut cache, &sprites, None);
     c.fill_rect(345, by - 5, 335, 80, 0xFFDDDDDD);
     blit(&mut c, &b2, 350, by);
     save(&c, &out);

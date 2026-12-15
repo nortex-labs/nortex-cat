@@ -430,7 +430,7 @@ static HOTKEY_OK: AtomicU32 = AtomicU32::new(0);
 /// Где появлялась лапка: (exe, сколько раз).
 static SEEN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// Нажатия в текущем поле.
-static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, chain: Chain::NEW, undo: None, undo_now: None, no_layout: false, gen: 0 });
+static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, chain: Chain::NEW, undo: None, undo_now: None, no_layout: false, fixed: None, gen: 0 });
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -446,6 +446,7 @@ const M_UNDO: u32 = WM_APP + 45;
 const T_HIDE: usize = 1;
 const T_IDLE: usize = 2;
 const T_WATCH: usize = 3;
+const T_FX: usize = 4;
 const HOTKEY_ID: i32 = 7;
 const FIX_HOTKEY_ID: i32 = 8;
 /// Лапка висит столько, если не нажать Tab.
@@ -456,6 +457,8 @@ const SPELLER_IDLE: Duration = Duration::from_secs(180);
 /// Что сообщить котику: 1 — лапка появилась, 2 — исправил.
 pub const NOTE_PAW: usize = 1;
 pub const NOTE_FIXED: usize = 2;
+/// Исправил опечатку или склеил слово.
+pub const NOTE_TYPO: usize = 3;
 
 /// Запуск при старте котика.
 pub fn start(main: usize, msg: u32) {
@@ -728,6 +731,9 @@ struct Buf {
     undo_now: Option<Undo>,
     /// Раскладку здесь уже возвращали — до конца поля сами не трогаем.
     no_layout: bool,
+    /// Слово, которое котик только что исправил: (начало, как набрали, как стало).
+    /// Нужно, чтобы склеить его со следующим: «Приве» → «Привет», потом «т».
+    fixed: Option<(usize, String, String)>,
     /// Растёт при каждом сбросе: рабочий поток так видит, что его слово устарело.
     gen: u64,
 }
@@ -738,6 +744,7 @@ impl Buf {
         self.chain.clear();
         self.undo = None;
         self.no_layout = false;
+        self.fixed = None;
         self.gen += 1;
         if PAW.load(Ordering::Relaxed) {
             post(&WORK_THREAD, M_HIDE);
@@ -765,12 +772,18 @@ impl Buf {
             return;
         }
         if vk == VK_BACK as u32 {
-            // сразу после исправления — вернуть как было (сам Backspace сотрёт пробел)
+            // сразу после исправления — вернуть как было (сам Backspace сотрёт пробел);
+            // предложение правят руками — дальше прошлые слова не трогаем
+            if let Some(u) = self.undo.take() {
+                self.undo_now = Some(u);
+                self.keys.clear();
+                self.chain.clear();
+                self.fixed = None;
+                self.gen += 1;
+                post(&WORK_THREAD, M_UNDO);
+                return;
+            }
             if self.keys.is_empty() {
-                if let Some(u) = self.undo.take() {
-                    self.undo_now = Some(u);
-                    post(&WORK_THREAD, M_UNDO);
-                }
                 return;
             }
             self.keys.pop();
@@ -800,6 +813,20 @@ impl Buf {
         }
     }
 
+    /// Слово перед словом с `start` (через один пробел): (начало, текст).
+    fn word_before(&self, start: usize, lang: Lang) -> Option<(usize, String)> {
+        if start < 2 || self.keys[start - 1].vk != b' ' || self.keys[start - 2].vk == b' ' {
+            return None;
+        }
+        let end = start - 1;
+        let from = self.keys[..end].iter().rposition(|k| k.vk == b' ').map_or(0, |i| i + 1);
+        let w = &self.keys[from..end];
+        if w.iter().any(|k| k.lang != Some(lang)) {
+            return None;
+        }
+        Some((from, w.iter().map(|k| k.ch()).collect()))
+    }
+
     /// Последнее законченное слово (перед пробелом в конце): (начало, текст, раскладка).
     fn last_word(&self) -> Option<(usize, String, Lang)> {
         let n = self.keys.len();
@@ -817,6 +844,58 @@ impl Buf {
     }
 }
 
+// ---------------------------------------------------------------- что котик запомнил
+
+/// Столько раз вернуть одну правку — и котик запомнит слово навсегда.
+const LEARN_AFTER: u32 = 3;
+/// Сколько слов котик запомнил навсегда (для страницы).
+static LEARNED_N: AtomicU32 = AtomicU32::new(0);
+const M_FORGET: u32 = WM_APP + 46;
+
+fn learned_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("switcher-learned.txt")
+}
+
+/// Строки «3<Tab>слово».
+fn parse_learned(text: &str) -> std::collections::HashMap<String, u32> {
+    text.lines()
+        .filter_map(|l| {
+            let (n, w) = l.split_once('\t')?;
+            let w = w.trim().to_lowercase();
+            (!w.is_empty()).then_some((w, n.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+fn load_learned() -> std::collections::HashMap<String, u32> {
+    let m = parse_learned(&std::fs::read_to_string(learned_path()).unwrap_or_default());
+    LEARNED_N.store(m.values().filter(|n| **n >= LEARN_AFTER).count() as u32, Ordering::Relaxed);
+    m
+}
+
+fn save_learned(m: &std::collections::HashMap<String, u32>) {
+    LEARNED_N.store(m.values().filter(|n| **n >= LEARN_AFTER).count() as u32, Ordering::Relaxed);
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort();
+    let text: String = v.iter().map(|(w, n)| format!("{n}\t{w}\n")).collect();
+    let _ = std::fs::create_dir_all(crate::config::data_dir());
+    if text.is_empty() {
+        let _ = std::fs::remove_file(learned_path());
+    } else {
+        let _ = std::fs::write(learned_path(), text);
+    }
+}
+
+/// Сколько слов котик запомнил навсегда.
+pub fn learned() -> u32 {
+    LEARNED_N.load(Ordering::Relaxed)
+}
+
+/// Забыть всё, что запомнил.
+pub fn forget() {
+    post(&WORK_THREAD, M_FORGET);
+}
+
 // ---------------------------------------------------------------- рабочий поток
 
 struct Work {
@@ -832,8 +911,33 @@ struct Work {
     logged: [Option<Instant>; 2],
     /// Слова, исправление которых вернули Backspace'ом: больше не трогаем.
     ignored: std::collections::HashSet<String>,
+    /// Сколько раз возвращали каждое слово (хранится в файле).
+    learned: std::collections::HashMap<String, u32>,
     fix_hotkey: Option<crate::keys::Combo>,
+    /// Искорки над исправленным словом.
+    fx: HWND,
+    fx_surface: Option<Surface>,
+    fx_anim: Option<Fx>,
 }
+
+/// Эффект над исправленным словом: где (как поняли по курсору) и когда начался.
+struct Fx {
+    fg: HWND,
+    /// Букв в исправленном и после него (до курсора).
+    word: usize,
+    after: usize,
+    /// Окно эффекта на экране: (x, y, w, h, dpi) — считается на первом кадре.
+    place: Option<(i32, i32, i32, i32, u32)>,
+    /// Курсор на прошлом кадре: место берём, когда он перестал двигаться
+    /// (программа ещё допечатывает исправленное).
+    caret: Option<(i32, i32, i32, u32)>,
+    /// Когда котик исправил слово; `t0` — когда началась анимация.
+    born: Instant,
+    t0: Instant,
+}
+
+/// Сколько длится эффект.
+const FX_MS: u128 = 750;
 
 thread_local! {
     static WORK: RefCell<Option<Work>> = const { RefCell::new(None) };
@@ -846,11 +950,16 @@ fn with_work<R>(f: impl FnOnce(&mut Work) -> R) -> Option<R> {
 impl Work {
     /// Слово закончено — проверить словарём (без блокировки нажатий).
     fn on_word(&mut self) {
-        let (gen, fg, word, prev) = {
+        let (gen, fg, word, prev, before) = {
             let b = lock(&BUF);
             let w = b.last_word();
             let prev: String = w.as_ref().map(|w| b.keys[..w.0].iter().map(|k| k.ch()).collect()).unwrap_or_default();
-            (b.gen, b.fg as HWND, w, prev)
+            // прошлое слово; если котик его уже исправил — склеиваем с тем, что набрали
+            let before = w.as_ref().and_then(|w| b.word_before(w.0, w.2)).map(|(s, t)| match &b.fixed {
+                Some((fs, was, now)) if *fs == s && *now == t => (s, t, was.clone()),
+                _ => (s, t.clone(), t),
+            });
+            (b.gen, b.fg as HWND, w, prev, before)
         };
         let Some((start, word, lang)) = word else { return };
         if self.speller.is_none() {
@@ -858,7 +967,11 @@ impl Work {
             DICTS.store(if self.speller.is_some() { 1 } else { 2 }, Ordering::Relaxed);
         }
         let Some(sp) = self.speller.as_mut() else { return };
-        let v = judge(&word, lang, |l, w| sp.ok(l, w));
+        let mut v = judge(&word, lang, |l, w| sp.ok(l, w));
+        // слово, исправление которого возвращали, — для котика правильное
+        if self.ignored.contains(&word.to_lowercase()) || self.ignored.contains(&crate::typo::split(&word).1.to_lowercase()) {
+            v = Verdict::Right;
+        }
         let letters = trim_word(&word).chars().count();
         let short = short_kind(&word, lang);
         let run = {
@@ -878,7 +991,18 @@ impl Work {
         if run.is_none() {
             let (pre, core, post) = crate::typo::split(&word);
             let mut fix = None;
-            if AUTO.load(Ordering::Relaxed) {
+            // слово разорвали пробелом: «Приве т», «ес ли»
+            if TYPOS.load(Ordering::Relaxed) {
+                if let Some((ps, shown, typed)) = &before {
+                    let pair = format!("{} {}", crate::typo::split(shown).1, core).to_lowercase();
+                    if !self.ignored.contains(&pair) {
+                        if let Some(j) = crate::typo::join(typed, &word, lang, sp) {
+                            fix = Some(swap(start - ps, j));
+                        }
+                    }
+                }
+            }
+            if fix.is_none() && AUTO.load(Ordering::Relaxed) {
                 fix = crate::typo::tidy(&prev, &word, lang, |l, w| sp.ok(l, w)).map(|(back, t)| swap(back, t));
             }
             // не слово; «сабака» — Unknown: в другой раскладке там знаки («cf,frf»)
@@ -934,11 +1058,28 @@ impl Work {
         }
         let rest: String = b.keys[sw.start + sw.len..].iter().map(|k| k.ch()).collect();
         let erase = b.keys.len() - sw.start;
-        b.keys.clear();
+        // помнить предложение дальше: исправленное — теми же клавишами, как будто так и набрали
+        let lang = b.keys[sw.start].lang;
+        match lang.and_then(|l| keys_for(&sw.text, l)) {
+            Some(nk) => {
+                b.keys.splice(sw.start..sw.start + sw.len, nk);
+                let typed = match &b.fixed {
+                    // «Приве» → «Привет» → (+«т») «Привет»: набрано было «Приве т»
+                    Some((fs, was, _)) if *fs == sw.start => format!("{was}{}", sw.was.chars().skip_while(|c| *c != ' ').collect::<String>()),
+                    _ => sw.was.clone(),
+                };
+                b.fixed = Some((sw.start, typed, sw.text.clone()));
+            }
+            None => {
+                b.keys.clear();
+                b.fixed = None;
+            }
+        }
         b.chain.clear();
         b.gen += 1;
         // вернуть можно, пока после исправленного только пробел
         b.undo = (rest == " ").then(|| Undo { was: sw.was.clone(), now: sw.text.clone(), layout: None });
+        let fg = b.fg as HWND;
         let mut inputs: Vec<INPUT> = Vec::new();
         for _ in 0..erase {
             inputs.push(vk_input(VK_BACK, false));
@@ -948,7 +1089,68 @@ impl Work {
         g.send(&mut inputs);
         drop(b);
         drop(g);
-        note_main(NOTE_FIXED);
+        self.fx_start(fg, sw.text.chars().count(), rest.chars().count());
+        note_main(NOTE_TYPO);
+    }
+
+    /// Искорки над словом, которое котик только что исправил. Курсор ввода
+    /// окно двигает не сразу — место берём на первом кадре, через 50 мс.
+    fn fx_start(&mut self, fg: HWND, word: usize, after: usize) {
+        self.fx_anim = Some(Fx { fg, word, after, place: None, caret: None, born: Instant::now(), t0: Instant::now() });
+        unsafe { SetTimer(self.fx, T_FX, 40, None) };
+    }
+
+    fn fx_stop(&mut self) {
+        self.fx_anim = None;
+        unsafe {
+            KillTimer(self.fx, T_FX);
+            ShowWindow(self.fx, SW_HIDE);
+        }
+    }
+
+    fn fx_tick(&mut self) {
+        let Some(a) = self.fx_anim.as_mut() else {
+            self.fx_stop();
+            return;
+        };
+        let el = a.t0.elapsed().as_millis();
+        if el > FX_MS + 50 || unsafe { GetForegroundWindow() } != a.fg {
+            self.fx_stop();
+            return;
+        }
+        if a.place.is_none() {
+            // нет курсора ввода (часть браузеров) — эффект негде показать
+            let Some(now) = caret_rect(a.fg) else {
+                self.fx_stop();
+                return;
+            };
+            if a.caret != Some(now) && a.born.elapsed() < Duration::from_millis(400) {
+                a.caret = Some(now);
+                return;
+            }
+            a.t0 = Instant::now(); // анимация — с этого кадра
+            let (cx, top, bottom, dpi) = now;
+            let lh = (bottom - top).max(px(14, dpi));
+            // ширину буквы не узнать — примерно полвысоты строки
+            let cw = (lh as f32 * 0.46) as i32;
+            let right = cx - cw * a.after as i32;
+            let ww = (cw * a.word as i32).clamp(px(16, dpi), px(400, dpi));
+            let pad = px(10, dpi);
+            a.place = Some((right - ww - pad, top - px(16, dpi), ww + 2 * pad, lh + px(24, dpi), dpi));
+            unsafe {
+                SetTimer(self.fx, T_FX, 33, None);
+                // поверх и окон «поверх всех» (чаты, мессенджеры), без фокуса
+                SetWindowPos(self.fx, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        let (x, y, w, h, dpi) = a.place.unwrap_or_default();
+        let t = (el as f32 / FX_MS as f32).clamp(0.0, 1.0);
+        let c = fx_frame(w, h, dpi, t);
+        if let Some(s) = ensure_surface(&mut self.fx_surface, w, h) {
+            s.load(&c);
+            s.present(self.fx, x, y, 255);
+        }
+        unsafe { ShowWindow(self.fx, SW_SHOWNOACTIVATE) };
     }
 
     fn show(&mut self, fg: HWND, label: &str, ms: u32) {
@@ -1019,6 +1221,7 @@ impl Work {
 
     /// Backspace сразу после исправления: пробел он уже стёр, возвращаем слово.
     fn undo(&mut self) {
+        self.fx_stop();
         let mut g = Guard::new();
         let (u, fg) = {
             let mut b = lock(&BUF);
@@ -1038,10 +1241,35 @@ impl Work {
         if let Some(l) = u.layout {
             switch_layout(fg, l);
             drop(g);
+            // раскладку здесь возвращают в третий раз — это твои слова, не трогать
+            for w in u.was.split(' ').map(|w| crate::typo::split(w).1.to_lowercase()).filter(|w| !w.is_empty()) {
+                self.learn(w, false);
+            }
         } else {
-            // слово правильное для тебя — больше не трогаем (до перезапуска котика)
-            self.ignored.insert(crate::typo::split(&u.was).1.to_lowercase());
+            // вернул в третий раз — слово твоё, больше не трогаем (случайное не запоминаем)
+            self.learn(crate::typo::split(&u.was).1.to_lowercase(), false);
         }
+    }
+
+    /// Правку вернули Backspace'ом. `now` — сразу не трогать до перезапуска.
+    /// Три раза — запомнить навсегда (`switcher-learned.txt`).
+    fn learn(&mut self, word: String, now: bool) {
+        if word.is_empty() {
+            return;
+        }
+        let n = self.learned.entry(word.clone()).or_insert(0);
+        *n += 1;
+        if now || *n >= LEARN_AFTER {
+            self.ignored.insert(word);
+        }
+        save_learned(&self.learned);
+    }
+
+    /// «Забыть»: всё, что котик запомнил, — снова исправлять.
+    fn forget(&mut self) {
+        self.learned.clear();
+        self.ignored.clear();
+        save_learned(&self.learned);
     }
 
     /// Исправить выделенный текст целиком: раскладку, опечатки, мелочи.
@@ -1280,6 +1508,17 @@ fn vk_input(vk: u16, up: bool) -> INPUT {
     i
 }
 
+/// Клавиши, которыми этот текст набирается в раскладке `lang` (нет такой буквы — None).
+fn keys_for(text: &str, lang: Lang) -> Option<Vec<Key>> {
+    text.chars()
+        .map(|c| {
+            (0u8..=0xFE).find_map(|vk| {
+                [false, true].into_iter().find(|&sh| key_char(vk, sh, lang) == Some(c)).map(|shift| Key { vk, shift, lang: Some(lang) })
+            })
+        })
+        .collect()
+}
+
 /// Текст «как есть», независимо от раскладки.
 fn push_text(out: &mut Vec<INPUT>, text: &str) {
     for u in text.encode_utf16() {
@@ -1315,21 +1554,90 @@ fn switch_layout(fg: HWND, to: Lang) {
     }
 }
 
-/// Где курсор ввода (экран) и DPI. Нет каретки — рядом с мышью.
-fn caret_pos(fg: HWND) -> (i32, i32, u32) {
+/// Кадр эффекта: подчёркивание пробегает под словом, над ним взлетают искорки,
+/// в конце лапка; к концу всё гаснет. `t` — от 0 до 1.
+fn fx_frame(w: i32, h: i32, dpi: u32, t: f32) -> Canvas {
+    let p = |v: i32| px(v, dpi) as f32;
+    let mut c = Canvas::new(w, h, 0);
+    let fade = if t < 0.6 { 1.0 } else { 1.0 - (t - 0.6) / 0.4 };
+    let col = |a: f32| (((a * fade).clamp(0.0, 1.0) * 255.0) as u32) << 24 | 0x00F0_8A4B;
+    let (x0, x1) = (p(10), w as f32 - p(10));
+    // подчёркивание: волной пробегает слева направо
+    let run = (t / 0.35).min(1.0);
+    let ux = x0 + (x1 - x0) * run;
+    let uy = h as f32 - p(5);
+    let mut x = x0;
+    while x < ux {
+        let y = uy + (x / p(3)).sin() * p(1);
+        c.ellipse(x, y, p(1) * 1.2, p(1) * 1.2, col(0.95));
+        x += 1.0;
+    }
+    // искорки: четыре звёздочки взлетают над словом
+    for i in 0..4 {
+        let st = 0.1 + i as f32 * 0.08;
+        if t < st {
+            continue;
+        }
+        let k = ((t - st) / 0.6).min(1.0);
+        let sx = x0 + (x1 - x0) * (0.15 + 0.23 * i as f32);
+        let sy = p(16) + p(4) - k * p(12) + if i % 2 == 0 { 0.0 } else { p(3) };
+        let r = p(4) * (1.0 - (k - 0.4).abs()) + p(1);
+        star(&mut c, sx, sy, r, col(1.0 - k * 0.5));
+    }
+    // лапка в конце слова
+    if t > 0.3 {
+        c.paw(x1 - p(1), p(9), p(11), col(0.9));
+    }
+    c
+}
+
+/// Четырёхлучевая звёздочка.
+fn star(c: &mut Canvas, x: f32, y: f32, r: f32, col: u32) {
+    let q = r * 0.3;
+    let pts = [(x, y - r), (x + q, y - q), (x + r, y), (x + q, y + q), (x, y + r), (x - q, y + q), (x - r, y), (x - q, y - q)];
+    c.poly(&pts, col);
+}
+
+/// Курсор ввода на экране: (x, верх, низ, DPI экрана). Нет каретки — None.
+/// Старые программы без поддержки масштаба (Windows растягивает их сама)
+/// отдают курсор в своих точках — переводим в настоящие точки экрана.
+fn caret_rect(fg: HWND) -> Option<(i32, i32, i32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     unsafe {
-        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(fg).max(96);
         let mut info: GUITHREADINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
         let tid = GetWindowThreadProcessId(fg, null_mut());
-        if GetGUIThreadInfo(tid, &mut info) != 0 && !info.hwndCaret.is_null() {
-            let r = info.rcCaret;
-            let mut pt = POINT { x: r.left, y: r.bottom };
-            ClientToScreen(info.hwndCaret, &mut pt);
-            if pt.x != 0 || pt.y != 0 {
-                return (pt.x, pt.y + px(4, dpi), dpi);
-            }
+        if GetGUIThreadInfo(tid, &mut info) == 0 || info.hwndCaret.is_null() {
+            return None;
         }
+        let hw = info.hwndCaret;
+        let r = info.rcCaret;
+        if r.left == 0 && r.top == 0 && r.bottom == 0 {
+            return None;
+        }
+        // начало поля — в настоящих точках экрана, а сдвиг курсора у старой
+        // программы — в её точках: растягиваем, как растягивает Windows
+        let mut o = POINT { x: 0, y: 0 };
+        ClientToScreen(hw, &mut o);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        GetDpiForMonitor(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let dx = dx.max(96);
+        let own = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hw).max(96);
+        let k = |v: i32| (v as i64 * dx as i64 / own as i64) as i32;
+        let a = POINT { x: o.x + k(r.left), y: o.y + k(r.top) };
+        let b = POINT { x: a.x, y: o.y + k(r.bottom) };
+        Some((a.x, a.y, b.y, dx))
+    }
+}
+
+/// Где курсор ввода (экран) и DPI. Нет каретки — рядом с мышью.
+fn caret_pos(fg: HWND) -> (i32, i32, u32) {
+    if let Some((x, _, bottom, dpi)) = caret_rect(fg) {
+        return (x, bottom + px(4, dpi), dpi);
+    }
+    unsafe {
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(fg).max(96);
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         (pt.x + px(14, dpi), pt.y + px(18, dpi), dpi)
@@ -1656,6 +1964,8 @@ unsafe extern "system" fn paw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_work(|w| w.hide());
         } else if wp == T_WATCH {
             with_work(|w| w.watch());
+        } else if wp == T_FX {
+            with_work(|w| w.fx_tick());
         } else if wp == T_IDLE {
             with_work(|w| {
                 if w.speller.as_ref().is_some_and(|sp| sp.used.elapsed() > SPELLER_IDLE) {
@@ -1698,9 +2008,15 @@ fn work_main() {
         let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
         let title = wide("Лапка котика");
         let paw = CreateWindowExW(ex, cls.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null());
+        let fx_title = wide("Искорки котика");
+        let fx = CreateWindowExW(ex, cls.as_ptr(), fx_title.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null());
         SetTimer(paw, T_IDLE, 30_000, None);
         SetTimer(paw, T_WATCH, 3000, None);
-        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None, ping: None, rehooked: None, logged: [None; 2], ignored: Default::default(), fix_hotkey: None }));
+        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None, ping: None, rehooked: None, logged: [None; 2], ignored: Default::default(), learned: Default::default(), fix_hotkey: None, fx, fx_surface: None, fx_anim: None }));
+        with_work(|w| {
+            w.learned = load_learned();
+            w.ignored = w.learned.iter().filter(|(_, n)| **n >= LEARN_AFTER).map(|(k, _)| k.clone()).collect();
+        });
         with_work(|w| w.sync());
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -1714,6 +2030,9 @@ fn work_main() {
                     }
                     M_HIDE => {
                         with_work(|w| w.hide());
+                    }
+                    M_FORGET => {
+                        with_work(|w| w.forget());
                     }
                     M_CONFIG => {
                         with_work(|w| w.sync());
