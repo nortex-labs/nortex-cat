@@ -80,6 +80,25 @@ impl Home {
             after.push((self.tg_note.0.clone(), if self.tg_note.1 { warn } else { accent }));
         }
 
+        // подключено и всё хорошо — одна строка: огонёк, бот, кнопки справа
+        if ready && !st.checking && after.is_empty() {
+            let h = p(72);
+            card(c, &self.pal, x0, y, cw, h, dpi);
+            let ok = neon(0xFF3D_D68C, self.light, self.look.1 == 1);
+            c.glow(x0 + pad, y + p(20), p(12), p(12), p(6) as f32, p(6), super::meter::alpha(ok, 0x80));
+            c.round_rect(x0 + pad, y + p(20), p(12), p(12), p(6) as f32, ok);
+            let mut bx = x0 + cw - pad;
+            for (label, w, main, what) in buttons.into_iter().rev() {
+                bx -= w;
+                self.button(c, bx, y + p(19), w, p(34), label, main, what);
+                bx -= p(8);
+            }
+            let tw2 = bx - x0 - pad - p(30);
+            text_w(c, "Подключено", self.fonts.bold, x0 + pad + p(22), y + p(14), tw2, txt);
+            let who = if name.is_empty() { String::new() } else { format!("Чат «{name}» · ") };
+            text_w(c, &format!("{who}бот {bot}"), small, x0 + pad + p(22), y + p(36), tw2, sub);
+            return y + h;
+        }
         // высота заранее: карточка рисуется первой
         let pgap = p(6);
         let away_h = 0;
@@ -88,14 +107,17 @@ impl Home {
         let h = p(74) + away_h + paras_h + p(6) + p(32) + if after.is_empty() { 0 } else { p(12) + after_h } + p(14);
         card(c, &self.pal, x0, y, cw, h, dpi);
 
-        text(c, if ready { "Подключено" } else { "Подключить бота" }, self.fonts.bold, x0 + pad, y + p(12), txt);
+        let ok = neon(0xFF3D_D68C, self.light, self.look.1 == 1);
+        c.glow(x0 + pad, y + p(17), p(12), p(12), p(6) as f32, p(6), super::meter::alpha(ok, 0x80));
+        c.round_rect(x0 + pad, y + p(17), p(12), p(12), p(6) as f32, ok);
+        text(c, if ready { "Подключено" } else { "Подключить бота" }, self.fonts.bold, x0 + pad + p(22), y + p(12), txt);
         let line = if ready {
             let who = if name.is_empty() { String::new() } else { format!("Чат «{name}» · ") };
             format!("{who}бот {bot}")
         } else {
             "Котик напишет на телефон и будет повторять, пока не нажмёшь «Сделал»".to_string()
         };
-        text_w(c, &line, small, x0 + pad, y + p(33), tw - p(60), sub);
+        text_w(c, &line, small, x0 + pad + p(22), y + p(33), tw - p(80), sub);
         c.fill_rect(x0 + pad, y + p(62), tw, 1, self.pal.border);
         let mut yy = y + p(74);
 
@@ -120,7 +142,7 @@ impl Home {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let y = self.header(c, x0, "Telegram", "Котик пишет на телефон: звонки, Claude, важное о компьютере. Отвечать можно прямо в чате.");
+        let y = self.header(c, x0, "Telegram", "Котик пишет на телефон: звонки, Claude, важное о компьютере");
         let y = self.tg_card(c, x0, y, cw);
         let (has_token, chat) = (self.tg.0, self.tg.1);
         if !has_token || chat == 0 {
@@ -160,29 +182,70 @@ impl Home {
             (4, "Claude из Telegram", "Ответ на его сообщение уходит в тот терминал; /claude <проект> <задача> — новая задача"),
             (9, "Claude по веткам", &topics),
         ];
-        let gap = p(14);
-        let mut y = self.tg_group(c, x0, y, cw, 10, "Напоминания", "Будильник, погода и беды компьютера — на телефон", &easy, prefs);
-        y += gap;
-        y = self.tg_group(c, x0, y, cw, 11, "Пульт и Claude", "Управлять компьютером из чата и отвечать Claude — для тех, кому это нужно", &power, prefs);
-        y += gap;
-        let common: [(u8, &str, &str); 1] = [(5, "Только когда тебя нет за компьютером", "Пишет, если минуту не трогал мышь и клавиатуру")];
-        let h = p(64);
-        card(c, &self.pal, x0, y, cw, h, dpi);
-        self.tg_rows(c, x0, y + p(2), cw, &common, prefs, true);
-        let _ = pad;
-        y + h
+        let gap = p(12);
+        let common: [(u8, &str, &str); 1] = [(5, "Только когда тебя нет", "Пишет, если минуту не трогал мышь и клавиатуру")];
+        let wide = cw >= p(860);
+        let hint = "Боту можно написать «через 20 мин чай» — встанет в Будильник; /list — что стоит. Звонки повторяет каждые 5 минут, до 6 раз.";
+        if !wide {
+            let mut y = self.tg_group(c, x0, y, cw, 0, 10, "Напоминания", "Будильник, погода и беды компьютера", &easy, prefs);
+            y += gap;
+            y = self.tg_group(c, x0, y, cw, 0, 11, "Пульт и Claude", "Управлять компьютером из чата и отвечать Claude", &power, prefs);
+            y += gap;
+            let h = self.tg_rows(c, 0, 0, cw, &common, prefs, true, false) + p(4);
+            card(c, &self.pal, x0, y, cw, h, dpi);
+            self.tg_rows(c, x0, y + p(2), cw, &common, prefs, true, true);
+            let y = y + h + gap;
+            let hh = pad + para_h(hint, self.fonts.small, cw - 2 * pad) + pad;
+            card(c, &self.pal, x0, y, cw, hh, dpi);
+            para(c, hint, self.fonts.small, x0 + pad, y + pad, cw - 2 * pad, self.pal.sub);
+            return y + hh;
+        }
+        let colw = (cw - 2 * gap) / 3;
+        let h1 = self.tg_group_h(colw, prefs[10], &easy);
+        let h2 = self.tg_group_h(colw, prefs[11], &power);
+        let away_h = self.tg_rows(c, 0, 0, colw, &common, prefs, true, false) + p(4);
+        let count_h = p(110);
+        let hint_h = pad + para_h(hint, self.fonts.small, colw - 2 * pad) + pad;
+        let h3 = count_h + gap + away_h + gap + hint_h;
+        let hh = h1.max(h2).max(h3);
+        self.tg_group(c, x0, y, colw, hh, 10, "Напоминания", "Будильник, погода и беды компьютера", &easy, prefs);
+        self.tg_group(c, x0 + colw + gap, y, colw, hh, 11, "Пульт и Claude", "Управлять компьютером и отвечать Claude", &power, prefs);
+        let rx = x0 + 2 * (colw + gap);
+        // сколько включено
+        let all: Vec<u8> = easy.iter().filter(|_| prefs[10]).map(|r| r.0).chain(power.iter().filter(|_| prefs[11]).map(|r| r.0)).collect();
+        let n_on = all.iter().filter(|&&i| prefs[i as usize]).count();
+        card(c, &self.pal, rx, y, colw, count_h, dpi);
+        text(c, "включено", self.fonts.small, rx + pad, y + pad, self.pal.sub);
+        let nw = text(c, &n_on.to_string(), self.fonts.num_hero, rx + pad, y + pad + p(20), self.pal.accent).0;
+        text(c, &format!(" / {}", easy.len() + power.len()), self.fonts.num_mid, rx + pad + nw, y + pad + p(36), self.pal.sub);
+        let ay = y + count_h + gap;
+        card(c, &self.pal, rx, ay, colw, away_h, dpi);
+        self.tg_rows(c, rx, ay + p(2), colw, &common, prefs, true, true);
+        let hy = ay + away_h + gap;
+        card(c, &self.pal, rx, hy, colw, hh - (hy - y), dpi);
+        para(c, hint, self.fonts.small, rx + pad, hy + pad, colw - 2 * pad, self.pal.sub);
+        y + hh
+    }
+
+    fn tg_group_h(&self, cw: i32, on: bool, rows: &[(u8, &str, &str)]) -> i32 {
+        let p = |v: i32| px(v, self.dpi);
+        p(66) + if on { rows.iter().map(|r| self.tg_row_h(cw, r.2)).sum::<i32>() + p(6) } else { 0 }
+    }
+
+    fn tg_row_h(&self, cw: i32, sub: &str) -> i32 {
+        let p = |v: i32| px(v, self.dpi);
+        p(34) + para_h(sub, self.fonts.small, cw - 2 * p(16) - p(60)) + p(12)
     }
 
     /// Блок настроек Telegram с главным выключателем (`master` — его номер в настройках).
     #[allow(clippy::too_many_arguments)]
-    fn tg_group(&mut self, c: &mut Canvas, x0: i32, y: i32, cw: i32, master: u8, title: &str, about: &str, rows: &[(u8, &str, &str)], prefs: [bool; 12]) -> i32 {
+    fn tg_group(&mut self, c: &mut Canvas, x0: i32, y: i32, cw: i32, min_h: i32, master: u8, title: &str, about: &str, rows: &[(u8, &str, &str)], prefs: [bool; 12]) -> i32 {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let pad = p(16);
         let on = prefs[master as usize];
         let head = p(66);
-        let rh = p(60);
-        let h = head + if on { rows.len() as i32 * rh + p(6) } else { 0 };
+        let h = self.tg_group_h(cw, on, rows).max(min_h);
         card(c, &self.pal, x0, y, cw, h, dpi);
         if self.hit(x0, y + 1, cw, head - 2, Hit::TgPref(master)) {
             c.round_rect(x0 + 1, y + 1, cw - 2, head - 2, p(9) as f32, self.pal.hover);
@@ -191,28 +254,33 @@ impl Home {
         text_w(c, about, self.fonts.small, x0 + pad, y + p(38), cw - 2 * pad - p(60), self.pal.sub);
         self.switch(c, x0 + cw - pad - p(44), y + (head - p(24)) / 2, on);
         if on {
-            self.tg_rows(c, x0, y + head, cw, rows, prefs, false);
+            self.tg_rows(c, x0, y + head, cw, rows, prefs, false, true);
         }
         y + h
     }
 
+    /// Строки с выключателями. Возвращает высоту; без `draw` только мерит.
     #[allow(clippy::too_many_arguments)]
-    fn tg_rows(&mut self, c: &mut Canvas, x0: i32, y: i32, cw: i32, rows: &[(u8, &str, &str)], prefs: [bool; 12], first_bare: bool) {
+    fn tg_rows(&mut self, c: &mut Canvas, x0: i32, y: i32, cw: i32, rows: &[(u8, &str, &str)], prefs: [bool; 12], first_bare: bool, draw: bool) -> i32 {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let pad = p(16);
-        let rh = p(60);
+        let mut ry = y;
         for (n, (i, title, sub)) in rows.iter().enumerate() {
-            let ry = y + n as i32 * rh;
-            if !(first_bare && n == 0) {
-                c.fill_rect(x0 + pad, ry, cw - 2 * pad, 1, self.pal.border);
+            let rh = self.tg_row_h(cw, sub);
+            if draw {
+                if !(first_bare && n == 0) {
+                    c.fill_rect(x0 + pad, ry, cw - 2 * pad, 1, self.pal.border);
+                }
+                if self.hit(x0, ry + 1, cw, rh - 2, Hit::TgPref(*i)) {
+                    c.round_rect(x0 + 1, ry + 1, cw - 2, rh - 2, p(9) as f32, self.pal.hover);
+                }
+                text_w(c, title, self.fonts.bold, x0 + pad, ry + p(11), cw - 2 * pad - p(60), self.pal.text);
+                para(c, sub, self.fonts.small, x0 + pad, ry + p(34), cw - 2 * pad - p(60), self.pal.sub);
+                self.switch(c, x0 + cw - pad - p(44), ry + (rh - p(24)) / 2, prefs[*i as usize]);
             }
-            if self.hit(x0, ry + 1, cw, rh - 2, Hit::TgPref(*i)) {
-                c.round_rect(x0 + 1, ry + 1, cw - 2, rh - 2, p(9) as f32, self.pal.hover);
-            }
-            text(c, title, self.fonts.body, x0 + pad, ry + p(10), self.pal.text);
-            text_w(c, sub, self.fonts.small, x0 + pad, ry + p(33), cw - 2 * pad - p(60), self.pal.sub);
-            self.switch(c, x0 + cw - pad - p(44), ry + p(18), prefs[*i as usize]);
+            ry += rh;
         }
+        ry - y
     }
 }
