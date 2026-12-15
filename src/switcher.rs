@@ -2305,6 +2305,32 @@ mod chain_tests {
         (Lang::En, "kubectl", "kubectl"), (Lang::En, "lol", "lol"), (Lang::En, "btw", "btw"), (Lang::En, "github", "github"),
     ];
 
+    /// Фраза из файла `SW_PHRASE`: что котик сделал бы с каждым словом.
+    #[test]
+    #[ignore]
+    fn live_phrase() {
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
+        let mut sp = Speller::new().expect("словари Windows");
+        let text = std::fs::read_to_string(std::env::var("SW_PHRASE").unwrap()).unwrap();
+        let mut out = Vec::new();
+        for w in text.split_whitespace() {
+            let lang = guess_lang(w);
+            let v = judge(w, lang, |l, x| sp.ok(l, x));
+            let (pre, core, post) = crate::typo::split(w);
+            let fixed = if matches!(v, Verdict::Odd | Verdict::Unknown) && crate::typo::candidate(core, lang) {
+                crate::typo::best(core, lang, &sp.suggest(lang, core)).map(|r| format!("{pre}{r}{post}"))
+            } else {
+                None
+            };
+            if matches!(v, Verdict::Odd | Verdict::Unknown) {
+                println!("{w:14} {v:?} → {}", fixed.clone().unwrap_or("(не тронул)".into()));
+                if std::env::var("BENCH_V").is_ok() { crate::typo::debug(core, lang, &sp.suggest(lang, core)); }
+            }
+            out.push(fixed.unwrap_or(w.to_string()));
+        }
+        println!("ИТОГ: {}", out.join(" "));
+    }
+
     /// Жаргон и сленг: что котик тронул бы (старый и новый подбор).
     #[test]
     #[ignore]

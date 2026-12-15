@@ -345,16 +345,21 @@ pub fn best(core: &str, lang: Lang, windows: &[String]) -> Option<String> {
     let first = opts.first()?;
     // сколько ошибок можно: короткое слово — одну, длинное — две; и насколько редкое слово
     let (limit, most) = match n {
-        0..=5 => (10, 24),
+        0..=4 => (10, 24),
+        5 => (10, 30),
         6..=7 => (13, 30),
-        _ => (20, 36),
+        _ => (20, 42),
     };
-    if first.typo > limit || first.score > most {
-        return None;
-    }
     // второй вариант не должен быть почти таким же правдоподобным
     let gap = opts.get(1).map_or(u32::MAX, |s| s.score - first.score);
-    (gap >= 3).then(|| match_case(core, &first.word))
+    // вариант один и намного лучше остальных — можно и больше ошибок («ыбтсо» → «быстро»)
+    let extra = if gap >= 10 && n >= 5 { 8 } else { 0 };
+    if first.typo > limit + extra || first.score > most + extra / 2 {
+        return None;
+    }
+    // две ошибки и больше — только если второй вариант заметно хуже
+    let need = if first.typo > 10 { 6 } else { 3 };
+    (gap >= need).then(|| match_case(core, &first.word))
 }
 
 /// Варианты Windows, близкие к набранному, — от самого правдоподобного.
@@ -741,6 +746,12 @@ mod tests {
         assert_eq!(b("норм"), None);
         // непонятно, что имели в виду
         assert_eq!(b("здравству"), None);
+        // быстрый набор вслепую (сообщение владельца)
+        assert_eq!(b("тектс").as_deref(), Some("текст"));
+        // «печатаю» нет в частотном списке — его предлагает Windows
+        assert_eq!(best("преччатаю", Lang::Ru, &["печатаю".to_string()]).as_deref(), Some("печатаю"));
+        assert_eq!(b("ыбтсо").as_deref(), Some("быстро"));
+        assert_eq!(b("мониторо"), None, "мониторов, монитора, монитор — непонятно");
         assert_eq!(b("кекв"), None);
         assert_eq!(b("ghjlevnfm"), None);
         // вариант Windows — с его заглавными
