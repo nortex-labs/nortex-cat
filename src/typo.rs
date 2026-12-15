@@ -74,20 +74,34 @@ fn key_pos(c: char) -> Option<(i32, i32)> {
     ROWS.iter().enumerate().find_map(|(r, row)| row.find(k).map(|i| (r as i32, i as i32 * 4 + [0, 1, 3][r])))
 }
 
-/// Похожие звуки, которые путают на слух.
-fn alike(a: char, b: char) -> bool {
-    // «е»/«и» сюда не входят: так «приет» стало бы «преет», а не «привет»
-    const PAIRS: [(char, char); 13] = [
-        ('з', 'с'), ('б', 'п'), ('д', 'т'), ('в', 'ф'), ('г', 'к'), ('ж', 'ш'), ('а', 'о'),
-        ('е', 'ё'), ('и', 'ы'), ('ь', 'ъ'), ('е', 'э'), ('ц', 'с'), ('ю', 'у'),
-    ];
-    let (a, b) = (a.to_lowercase().next().unwrap_or(a), b.to_lowercase().next().unwrap_or(b));
-    PAIRS.iter().any(|&(x, y)| (x, y) == (a, b) || (y, x) == (a, b))
+/// То же, что `key_pos`, но из таблицы: для строчных букв, в подборе по словарю
+/// это зовётся сотни тысяч раз на слово.
+fn key_fast(c: char) -> Option<(i32, i32)> {
+    static T: std::sync::OnceLock<Vec<Option<(i32, i32)>>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| {
+        let mut v: Vec<Option<(i32, i32)>> = ('a'..='z').map(key_pos).collect();
+        v.extend(('а'..='я').map(key_pos));
+        v.push(key_pos('ё'));
+        v
+    });
+    match c {
+        'a'..='z' => t[c as usize - 'a' as usize],
+        'а'..='я' => t[26 + c as usize - 'а' as usize],
+        'ё' => t[58],
+        _ => key_pos(c),
+    }
 }
 
+/// Похожие звуки, которые путают на слух.
+/// «е»/«и» сюда не входят: так «приет» стало бы «преет», а не «привет»
+const ALIKE: [(char, char); 13] = [
+    ('з', 'с'), ('б', 'п'), ('д', 'т'), ('в', 'ф'), ('г', 'к'), ('ж', 'ш'), ('а', 'о'),
+    ('е', 'ё'), ('и', 'ы'), ('ь', 'ъ'), ('е', 'э'), ('ц', 'с'), ('ю', 'у'),
+];
+
 /// Соседние клавиши: промахнулся пальцем.
-fn near(a: char, b: char) -> bool {
-    match (key_pos(a), key_pos(b)) {
+fn near_keys(a: Option<(i32, i32)>, b: Option<(i32, i32)>) -> bool {
+    match (a, b) {
         (Some((ra, xa)), Some((rb, xb))) => (ra - rb).abs() <= 1 && (xa - xb).abs() <= 4,
         _ => false,
     }
@@ -97,35 +111,250 @@ fn near(a: char, b: char) -> bool {
 /// похожий звук 5; переставленные буквы, пропущенная буква или пробел 6,
 /// соседняя клавиша 7, лишняя буква 8 (повтор соседней — 4), совсем другая 10.
 pub fn cost(typed: &str, word: &str) -> u32 {
-    let a: Vec<char> = typed.to_lowercase().chars().collect();
+    let a = Typed::new(typed);
     let b: Vec<char> = word.to_lowercase().chars().collect();
-    let mut d = vec![vec![0u32; b.len() + 1]; a.len() + 1];
-    for i in 1..=a.len() {
-        d[i][0] = d[i - 1][0] + if i > 1 && a[i - 1] == a[i - 2] { 4 } else { 8 };
+    let mut t = Table::default();
+    t.fill(&a, &b, u32::MAX);
+    t.d[a.c.len() * (b.len() + 1) + b.len()]
+}
+
+/// Набранное слово: буквы и их клавиши (клавиши считаются один раз на слово).
+struct Typed {
+    c: Vec<char>,
+    k: Vec<Option<(i32, i32)>>,
+    /// Похожие по звуку на каждую букву (не больше двух, «с» — «з» и «ц»).
+    al: Vec<[char; 2]>,
+}
+
+impl Typed {
+    fn new(s: &str) -> Typed {
+        let c: Vec<char> = s.to_lowercase().chars().collect();
+        let k = c.iter().map(|&x| key_fast(x)).collect();
+        let al = c
+            .iter()
+            .map(|&x| {
+                let mut p = ['\0'; 2];
+                for (i, y) in ALIKE.iter().filter_map(|&(a, b)| if a == x { Some(b) } else if b == x { Some(a) } else { None }).take(2).enumerate() {
+                    p[i] = y;
+                }
+                p
+            })
+            .collect();
+        Typed { c, k, al }
     }
-    for j in 1..=b.len() {
-        d[0][j] = d[0][j - 1] + 6;
-    }
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let sub = if a[i - 1] == b[j - 1] {
-                0
-            } else if alike(a[i - 1], b[j - 1]) {
-                5
-            } else if near(a[i - 1], b[j - 1]) {
-                7
-            } else {
-                10
-            };
-            let extra = if i > 1 && a[i - 1] == a[i - 2] { 4 } else { 8 };
-            let mut v = (d[i - 1][j - 1] + sub).min(d[i - 1][j] + extra).min(d[i][j - 1] + 6);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                v = v.min(d[i - 2][j - 2] + 6);
+}
+
+/// Таблица цены опечатки: `d[i * (b.len() + 1) + j]` — из первых `i` набранных букв
+/// получить первые `j` букв слова. Последняя строка — набранное против начал слова.
+#[derive(Default)]
+struct Table {
+    d: Vec<u32>,
+    kb: Vec<Option<(i32, i32)>>,
+}
+
+impl Table {
+    /// Заполнить; `false` — дешевле `cut` уже не выйдет (строка целиком дороже).
+    fn fill(&mut self, a: &Typed, b: &[char], cut: u32) -> bool {
+        let (n, w) = (a.c.len(), b.len() + 1);
+        self.kb.clear();
+        self.kb.extend(b.iter().map(|&x| key_fast(x)));
+        let d = &mut self.d;
+        d.clear();
+        d.resize((n + 1) * w, 0);
+        // лишняя буква в конце чаще нарочно («растик», «винда» → не «расти», «вина»)
+        let extra = |i: usize| if i > 1 && a.c[i - 1] == a.c[i - 2] { 4 } else if i == n && n > 1 { 12 } else { 8 };
+        for i in 1..=n {
+            d[i * w] = d[(i - 1) * w] + extra(i);
+        }
+        for j in 1..w {
+            d[j] = d[j - 1] + 6;
+        }
+        for i in 1..=n {
+            let x = a.c[i - 1];
+            for j in 1..w {
+                let y = b[j - 1];
+                let sub = if x == y {
+                    0
+                } else if a.al[i - 1].contains(&y) {
+                    5
+                } else if near_keys(a.k[i - 1], self.kb[j - 1]) {
+                    7
+                } else {
+                    10
+                };
+                let mut v = (d[(i - 1) * w + j - 1] + sub).min(d[(i - 1) * w + j] + extra(i)).min(d[i * w + j - 1] + 6);
+                if i > 1 && j > 1 && x == b[j - 2] && a.c[i - 2] == y {
+                    v = v.min(d[(i - 2) * w + j - 2] + 6);
+                }
+                d[i * w + j] = v;
             }
-            d[i][j] = v;
+            if d[i * w..(i + 1) * w].iter().all(|&v| v > cut) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Цена: опечатка во всём слове или (от четырёх набранных букв) недописанное
+    /// слово — начало с ошибкой не больше одной, дальше каждая буква чуть дороже.
+    fn fit(&mut self, a: &Typed, b: &[char]) -> u32 {
+        if !self.fill(a, b, 20) {
+            return u32::MAX;
+        }
+        let (n, m) = (a.c.len(), b.len());
+        let row = &self.d[n * (m + 1)..];
+        let mut v = row[m];
+        // начало без ошибок, а от шести букв — с одной простой («здраствуй» → «здравствуйте»)
+        let can = if n >= 6 { 7 } else { 0 };
+        if n >= 4 {
+            for j in n.saturating_sub(1).max(3)..m {
+                if row[j] <= can {
+                    v = v.min(row[j] + 2 + (m - j) as u32);
+                }
+            }
+        }
+        v
+    }
+}
+
+/// Цена частоты: редкое слово — как лишняя ошибка. Место 1 — 0, 100 — 12, 1000 — 17, 40000 — 27.
+fn rarity(rank: u32) -> u32 {
+    (2.5 * (rank.max(1) as f32).ln()).round() as u32
+}
+
+/// Место по частоте для варианта Windows: «a lot» — как его самое редкое слово.
+fn phrase_rank(lang: Lang, s: &str) -> Option<u32> {
+    s.split(' ').map(|w| crate::words::rank(lang, w).filter(|r| r.1).map(|r| r.0)).try_fold(0, |m, r| r.map(|r| m.max(r)))
+}
+
+/// Вариант для набранного: слово, цена опечатки (или недописанного) и общая — с частотой.
+#[derive(Debug, Clone)]
+struct Cand {
+    /// Как писать (у вариантов Windows — их заглавные: «GitHub»).
+    word: String,
+    typo: u32,
+    score: u32,
+}
+
+/// Варианты для набранного (не слова): частые слова, близкие по набору, и недописанные
+/// до частого слова; плюс варианты Windows. Лучшие — первыми.
+/// Как у Norvig и SymSpell: правдоподобие опечатки вместе с тем, как часто пишут слово.
+fn options(core: &str, lang: Lang, windows: &[String]) -> Vec<Cand> {
+    let a = Typed::new(core);
+    let n = a.c.len();
+    let mut out: Vec<Cand> = Vec::new();
+    let mut b: Vec<char> = Vec::with_capacity(32);
+    let mut t = Table::default();
+    for (rank, w, known) in crate::words::all(lang) {
+        if !known {
+            continue;
+        }
+        // длина в символах не больше длины в байтах: дешёвая отсечка до подсчёта
+        if w.len() + 2 < n {
+            continue;
+        }
+        b.clear();
+        b.extend(w.chars());
+        let m = b.len();
+        if m + 2 < n || m > n + 10 {
+            continue;
+        }
+        let typo = t.fit(&a, &b);
+        if typo <= 20 {
+            out.push(Cand { word: w.to_string(), typo, score: typo + rarity(rank) });
         }
     }
-    d[a.len()][b.len()]
+    for s in windows {
+        let low = s.to_lowercase();
+        if low.is_empty() || low == a.c.iter().collect::<String>() || out.iter().any(|o| o.word == low) {
+            continue; // «котейка» → «Котейка» — не исправление
+        }
+        // на два слова — только на частые: «alot» → «a lot», но не «сторис» → «сто рис»
+        let rank = phrase_rank(lang, &low);
+        if low.contains(' ') && rank.is_none_or(|r| r > 1000) {
+            continue;
+        }
+        b.clear();
+        b.extend(low.chars());
+        let typo = t.fit(&a, &b);
+        let rank = rank.unwrap_or(crate::words::size(lang) + 1);
+        let word = if s.chars().any(char::is_uppercase) { s.clone() } else { low };
+        out.push(Cand { word, typo, score: typo.saturating_add(rarity(rank)) });
+    }
+    out.sort_by_key(|o| (o.score, o.typo));
+    out
+}
+
+/// Опечатка ли это частого слова: есть слово хотя бы в `times` раз чаще
+/// на одну ошибку (или недописанное). Для чистки списков.
+#[cfg(test)]
+pub fn typo_of<'a>(core: &str, rank: u32, list: &[(u32, &'a str, bool)], times: u32) -> Option<&'a str> {
+    let a = Typed::new(core);
+    let n = a.c.len();
+    let mut t = Table::default();
+    let mut b = Vec::new();
+    for &(r, w, known) in list {
+        if r * times > rank {
+            break;
+        }
+        if !known || w.len() + 1 < n {
+            continue;
+        }
+        b.clear();
+        b.extend(w.chars());
+        if b.len() + 1 < n || b.len() > n + 4 {
+            continue;
+        }
+        if t.fit(&a, &b) <= 10 {
+            return Some(w);
+        }
+    }
+    None
+}
+
+#[test]
+#[ignore]
+fn speed() {
+    for w in ["здравству", "приве", "кмопьютер", "nderstand"] {
+        let lang = if w.is_ascii() { Lang::En } else { Lang::Ru };
+        let t = std::time::Instant::now();
+        let o = options(w, lang, &[]);
+        let t1 = t.elapsed();
+        let t = std::time::Instant::now();
+        let r = crate::words::rank(lang, w);
+        println!("{w}: options {t1:?} ({} шт.), rank {:?} {r:?}", o.len(), t.elapsed());
+    }
+}
+
+/// Для замера: пять лучших вариантов.
+#[cfg(test)]
+pub fn debug(core: &str, lang: Lang, windows: &[String]) {
+    for o in options(core, lang, windows).iter().take(5) {
+        println!("        {:16} опечатка {:3} итого {:3}", o.word, o.typo, o.score);
+    }
+}
+
+/// Слово, которое котик ставит сам, пока печатаешь: опечатка или недописанное слово.
+/// Только когда вариант явно лучше остальных и слово не из «своих» (сленг, имена).
+pub fn best(core: &str, lang: Lang, windows: &[String]) -> Option<String> {
+    let n = core.chars().count();
+    if n < 4 || crate::words::rank(lang, core).is_some() {
+        return None; // так пишут: «щас», «норм», «гошан» и т.п.
+    }
+    let opts = options(core, lang, windows);
+    let first = opts.first()?;
+    // сколько ошибок можно: короткое слово — одну, длинное — две; и насколько редкое слово
+    let (limit, most) = match n {
+        0..=5 => (10, 24),
+        6..=7 => (13, 30),
+        _ => (20, 36),
+    };
+    if first.typo > limit || first.score > most {
+        return None;
+    }
+    // второй вариант не должен быть почти таким же правдоподобным
+    let gap = opts.get(1).map_or(u32::MAX, |s| s.score - first.score);
+    (gap >= 3).then(|| match_case(core, &first.word))
 }
 
 /// Варианты Windows, близкие к набранному, — от самого правдоподобного.
@@ -223,7 +452,7 @@ pub fn join(left: &str, right: &str, lang: Lang, d: &mut dyn Dict) -> Option<Str
     // Только когда обе половинки не слова: иначе «Steam b» → «Steamb» → «Steam» съест «b»
     if !lr && !rr && lcore.chars().count() >= 3 && rcore.chars().count() >= 3 && candidate(&joined, lang) {
         let opts = d.suggest(lang, &joined);
-        if let Some(r) = auto_pick(&joined, &opts) {
+        if let Some(r) = best(&joined, lang, &opts) {
             if !r.contains(' ') {
                 return Some(format!("{lpre}{r}{rpost}"));
             }
@@ -309,7 +538,8 @@ pub fn fix_text(text: &str, d: &mut dyn Dict) -> String {
             Verdict::Odd | Verdict::Unknown => {
                 let (pre, core, post) = split(s);
                 if candidate(core, lang) {
-                    if let Some(r) = pick(core, &d.suggest(lang, core)) {
+                    let opts = d.suggest(lang, core);
+                    if let Some(r) = best(core, lang, &opts).or_else(|| pick(core, &opts)) {
                         t = format!("{pre}{r}{post}");
                     }
                 }
@@ -487,6 +717,36 @@ mod tests {
         assert_eq!(auto_pick("пожалуста", &s(&["пожалуйста", "пожал уста"])).as_deref(), Some("пожалуйста"));
         assert_eq!(auto_pick("кек", &s(&["как"])), None, "три буквы — не трогаем");
         assert!(sentence_start("") && sentence_start("конец. ") && !sentence_start("привет "));
+    }
+
+    #[test]
+    fn best_by_frequency() {
+        let b = |w: &str| best(w, if w.is_ascii() { Lang::En } else { Lang::Ru }, &[]);
+        // недописанные
+        assert_eq!(b("приве").as_deref(), Some("привет"));
+        assert_eq!(b("Сегодн").as_deref(), Some("Сегодня"));
+        assert_eq!(b("пожалуйс").as_deref(), Some("пожалуйста"));
+        assert_eq!(b("tomorr").as_deref(), Some("tomorrow"));
+        // ошибка в начале
+        assert_eq!(b("ривет").as_deref(), Some("привет"));
+        assert_eq!(b("оманда").as_deref(), Some("команда"));
+        assert_eq!(b("ткрыть").as_deref(), Some("открыть"));
+        assert_eq!(b("hink").as_deref(), Some("think"));
+        // частое слово, а не редкое
+        assert_eq!(b("наверн").as_deref(), Some("наверное"));
+        assert_eq!(b("зделать").as_deref(), Some("сделать"));
+        // сленг и имена — свои
+        assert_eq!(b("ваще"), None);
+        assert_eq!(b("пасиб"), None);
+        assert_eq!(b("норм"), None);
+        // непонятно, что имели в виду
+        assert_eq!(b("здравству"), None);
+        assert_eq!(b("кекв"), None);
+        assert_eq!(b("ghjlevnfm"), None);
+        // вариант Windows — с его заглавными
+        // редкое слово, которого нет в частотном списке, — от Windows, с её заглавными
+        assert_eq!(best("клавиатрура", Lang::Ru, &["клавиатура".to_string()]).as_deref(), Some("клавиатура"));
+        assert_eq!(best("гитхабб", Lang::Ru, &["ГитХаб".to_string()]).as_deref(), Some("ГитХаб"));
     }
 
     #[test]

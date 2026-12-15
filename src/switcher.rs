@@ -323,6 +323,12 @@ impl Drop for Speller {
     }
 }
 
+/// Словари Windows для тестов других модулей.
+#[cfg(test)]
+pub(crate) fn test_speller() -> impl crate::typo::Dict {
+    Speller::new().expect("словари Windows")
+}
+
 /// Есть ли словари (для страницы). Проверяется один раз.
 pub fn dictionaries() -> Option<bool> {
     match DICTS.load(Ordering::Relaxed) {
@@ -1016,8 +1022,9 @@ impl Work {
                 && crate::typo::candidate(core, lang)
                 && !self.ignored.contains(&core.to_lowercase())
             {
+                // свой подбор по частоте + варианты Windows: недописанное и ошибки в начале слова
                 let options = sp.suggest(lang, core);
-                fix = crate::typo::auto_pick(core, &options).map(|r| swap(0, format!("{pre}{r}{post}")));
+                fix = crate::typo::best(core, lang, &options).map(|r| swap(0, format!("{pre}{r}{post}")));
             }
             if let Some(f) = fix {
                 if may_show(fg) {
@@ -2265,6 +2272,88 @@ mod chain_tests {
             assert_eq!(crate::typo::pick(w, &sug).map(|x| x.to_lowercase()).as_deref(), want, "{w}");
             assert!(matches!(v, Verdict::Odd | Verdict::Unknown), "{w}");
         }
+    }
+
+    /// (язык, набрано, что должно стать; то же слово — не трогать)
+    const BENCH: &[(Lang, &str, &str)] = &[
+        // недописанные
+        (Lang::Ru, "здравству", "здравствуйте"), (Lang::Ru, "спасиб", "спасибо"), (Lang::Ru, "сегодн", "сегодня"),
+        (Lang::Ru, "компьют", "компьютер"), (Lang::Ru, "наверн", "наверное"), (Lang::Ru, "конечн", "конечно"),
+        (Lang::Ru, "приве", "привет"), (Lang::Ru, "сейча", "сейчас"), (Lang::Ru, "интересн", "интересно"),
+        (Lang::Ru, "вообщ", "вообще"), (Lang::Ru, "кстат", "кстати"), (Lang::Ru, "пожалуйс", "пожалуйста"),
+        (Lang::Ru, "нормальн", "нормально"), (Lang::Ru, "давн", "давно"), (Lang::Ru, "работае", "работает"),
+        (Lang::Ru, "посмотре", "посмотреть"), (Lang::Ru, "клавиату", "клавиатура"), (Lang::Ru, "обязател", "обязательно"),
+        (Lang::Ru, "здраствуй", "здравствуй"), (Lang::Ru, "сообщени", "сообщение"),
+        (Lang::En, "becau", "because"), (Lang::En, "tomorr", "tomorrow"), (Lang::En, "probabl", "probably"),
+        (Lang::En, "everyth", "everything"), (Lang::En, "somethi", "something"), (Lang::En, "differen", "different"),
+        // ошибка в начале
+        (Lang::Ru, "ривет", "привет"), (Lang::Ru, "рпивет", "привет"), (Lang::Ru, "оманда", "команда"),
+        (Lang::Ru, "ткрыть", "открыть"), (Lang::Ru, "кмопьютер", "компьютер"), (Lang::Ru, "лавиатура", "клавиатура"),
+        (Lang::Ru, "мпасибо", "спасибо"), (Lang::Ru, "ыпасибо", "спасибо"), (Lang::Ru, "аботает", "работает"),
+        (Lang::Ru, "кработает", "работает"), (Lang::Ru, "оирвет", "привет"), (Lang::Ru, "нгормально", "нормально"),
+        (Lang::Ru, "сеогдня", "сегодня"), (Lang::Ru, "ачем", "зачем"), (Lang::Ru, "ничего", "ничего"),
+        (Lang::Ru, "вчера", "вчера"), (Lang::Ru, "епреь", "теперь"), (Lang::Ru, "мсообщение", "сообщение"),
+        (Lang::En, "ello", "hello"), (Lang::En, "omputer", "computer"), (Lang::En, "lease", "lease"),
+        (Lang::En, "hink", "think"), (Lang::En, "ecause", "because"), (Lang::En, "nderstand", "understand"),
+        (Lang::En, "rpogram", "program"), (Lang::En, "smoething", "something"),
+        // в середине и в конце (как раньше)
+        (Lang::Ru, "приет", "привет"), (Lang::Ru, "зделать", "сделать"), (Lang::Ru, "сабака", "собака"),
+        (Lang::Ru, "пожалуста", "пожалуйста"), (Lang::Ru, "щас", "щас"), (Lang::En, "recieve", "receive"), (Lang::En, "definately", "definitely"),
+        // сленг и имена — не трогать
+        (Lang::Ru, "ваще", "ваще"), (Lang::Ru, "имхо", "имхо"), (Lang::Ru, "кекв", "кекв"), (Lang::Ru, "норм", "норм"),
+        (Lang::Ru, "крч", "крч"), (Lang::Ru, "спс", "спс"), (Lang::Ru, "пасиб", "пасиб"), (Lang::Ru, "гошан", "гошан"),
+        (Lang::En, "kubectl", "kubectl"), (Lang::En, "lol", "lol"), (Lang::En, "btw", "btw"), (Lang::En, "github", "github"),
+    ];
+
+    /// Жаргон и сленг: что котик тронул бы (старый и новый подбор).
+    #[test]
+    #[ignore]
+    fn live_slang() {
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
+        let mut sp = Speller::new().expect("словари Windows");
+        let words = "докер гитхаб пулл реквест коммит коммитить деплой деплоить фронтенд бэкенд апишка юзер юзать кринж кринжово рофл рофлить токен промпт \
+            нейронка релиз баг фича фичу скрин скриншот линк чекнуть пушнуть мерж мерджить логи дебаг дебажить геймплей стрим стримить донат скин лут \
+            катка катку тиммейт агрится нерф нерфанули апнуть рандом изи хайп кек лол пруф пруфы оффтоп оффлайн онлайн гуглить загуглить \
+            ютуб ютубе телега телеге дискорд дискорде вайб вайбово чатик нормис зашквар хейтер краш лайк лайкать репост сторис рилс \
+            котик котика котейка мурчит мяукает питон джава раст растик скрипт скриптик прога проги софт софтина винда винде линукс \
+            сабж имба имбовый ачивка ачивку квест квесты босс боссы данж данжи крафт крафтить фармить фарм гринд гриндить";
+        let (mut old, mut new) = (0, 0);
+        for w in words.split_whitespace() {
+            if sp.ok(Lang::Ru, w) { continue; }
+            let sug = sp.suggest(Lang::Ru, w);
+            let o = crate::typo::auto_pick(w, &sug);
+            let n = crate::typo::best(w, Lang::Ru, &sug);
+            if o.is_some() { old += 1; }
+            if n.is_some() { new += 1; }
+            if o.is_some() || n.is_some() {
+                println!("{w:12} было {:12} стало {}", o.unwrap_or_default(), n.unwrap_or_default());
+            }
+        }
+        println!("тронул бы: было {old}, стало {new}");
+    }
+
+    /// Замер: недописанные слова и ошибки в начале. `cargo test live_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_bench() {
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
+        let mut sp = Speller::new().expect("словари Windows");
+        let cases: &[(Lang, &str, &str)] = BENCH;
+        let (mut good, mut wrong, mut none) = (0, 0, 0);
+        let t = Instant::now();
+        for &(lang, typed, want) in cases {
+            let got = if sp.ok(lang, typed) { None } else { crate::typo::best(typed, lang, &sp.suggest(lang, typed)) };
+            let got = got.map(|g| g.to_lowercase());
+            let mark = match got.as_deref() {
+                None if want == typed => { good += 1; "ok " }
+                Some(g) if g == want => { good += 1; "ok " }
+                Some(_) => { wrong += 1; "BAD" }
+                None => { none += 1; " - " }
+            };
+            println!("{mark} {typed:14} → {:14} (надо {want})", got.unwrap_or_default());
+            if std::env::var("BENCH_V").is_ok() { crate::typo::debug(typed, lang, &sp.suggest(lang, typed)); }
+        }
+        println!("итого {} слов: верно {good}, неверно {wrong}, не тронул {none}; {:?}", cases.len(), t.elapsed());
     }
 
     #[test]
