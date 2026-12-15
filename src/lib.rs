@@ -15,6 +15,7 @@ pub mod awake;
 pub mod bright;
 pub mod browser;
 pub mod canvas;
+pub mod icons;
 pub mod config;
 pub mod crash;
 pub mod drop;

@@ -101,7 +101,7 @@ impl Home {
                     c.round_rect(bx, by, ib, ib, r, self.pal.track);
                     c.round_stroke(bx, by, ib, ib, r, 1.0, self.pal.border);
                 }
-                self.toy_icon(c, info.icon, bx + ib / 2, by + ib / 2);
+                self.line_icon(c, info.icon, bx + ib / 2, by + ib / 2, p(26), if it.on { self.pal.accent } else { self.pal.sub });
                 self.switch(c, tx + tw - pad - p(44), by, it.on);
                 let mut ty = by + ib + p(14);
                 text_w(c, info.name, self.fonts.bold, tx + pad, ty, inner, if it.on { self.pal.text } else { self.pal.sub });

@@ -567,29 +567,6 @@ fn bulb_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
     c.round_rect((x - p(3.5)) as i32, (y + p(7.5)) as i32, p(7.0) as i32, p(2.5) as i32, p(1.0), 0xFF7B_8490);
 }
 
-/// Значок «Магазин игрушек»: клубок.
-/// Значок «Настройки»: шестерёнка.
-fn gear_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32, col: u32, hole: u32) {
-    let p = |v: f32| v * dpi as f32 / 96.0;
-    let (x, y) = (cx as f32, cy as f32);
-    for k in 0..8 {
-        let a = k as f32 * std::f32::consts::FRAC_PI_4;
-        c.ellipse(x + p(7.2) * a.cos(), y + p(7.2) * a.sin(), p(2.4), p(2.4), col);
-    }
-    c.ellipse(x, y, p(6.8), p(6.8), col);
-    c.ellipse(x, y, p(2.8), p(2.8), hole);
-}
-
-fn shop_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32, accent: u32) {
-    let p = |v: f32| v * dpi as f32 / 96.0;
-    let (x, y) = (cx as f32, cy as f32);
-    c.ellipse(x, y, p(8.5), p(8.5), accent);
-    for k in [-3.5f32, 0.0, 3.5] {
-        c.round_rect((x - p(7.0)) as i32, (y + p(k) - p(0.6)) as i32, p(14.0) as i32, p(1.2).max(1.0) as i32, p(0.6), 0x66FF_FFFF);
-    }
-    c.round_rect((x + p(6.0)) as i32, (y + p(6.0)) as i32, p(6.0) as i32, p(1.5).max(1.0) as i32, p(0.7), accent);
-}
-
 /// Значок «Обновления»: зелёный квадрат со стрелкой вверх.
 fn upd_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
     let p = |v: f32| v * dpi as f32 / 96.0;
@@ -1055,24 +1032,27 @@ impl Home {
         let sw = p(SIDE);
         c.fill_rect(0, 0, sw, h, self.pal.side);
         c.fill_rect(sw - 1, 0, 1, h, self.pal.border);
-        let mut ty = p(24);
-        if let Some(img) = &self.cat {
-            c.image(img, p(18) - img.ox.min(0), p(20));
-            ty = p(20) + (img.h - p(40)) / 2;
-        }
-        let tx = p(18) + self.cat.as_ref().map_or(0, |i| i.w) + p(6);
-        let (_, th) = text(c, "Кошкин дом", self.fonts.bold, tx, ty, self.pal.text);
-        text(c, "котик следит за ПК", self.fonts.small, tx, ty + th, self.pal.sub);
+        // логотип: контурная голова кота в рамке цвета открытой вкладки
+        let acc = self.pal.accent;
+        let (lx, ly, ls) = (p(20), p(20), p(34));
+        let lr = p(11) as f32;
+        c.glow(lx, ly, ls, ls, lr, p(8), (acc & 0x00FF_FFFF) | 0x2400_0000);
+        c.round_rect(lx, ly, ls, ls, lr, self.pal.side);
+        c.round_stroke(lx, ly, ls, ls, lr, 1.0, (acc & 0x00FF_FFFF) | 0x6600_0000);
+        let isz = p(20) as f32;
+        crate::icons::draw(c, crate::icons::path("logo"), (lx + (ls - p(20)) / 2) as f32, (ly + (ls - p(20)) / 2) as f32, isz, 1.8, acc);
+        let m = mask_of("Кошкин дом", self.fonts.head, 4000);
+        c.mask(&m, lx + ls + p(10), ly + (ls - m.h) / 2, self.pal.text);
         // Магазин и Настройки всегда внизу, видны при любом числе игрушек;
         // остальные разделы листаются колесом, если не влезают
-        let (x, iw, ih) = (p(12), sw - p(24), p(38));
-        let step = ih + p(2);
+        let (x, iw, ih) = (p(12), sw - p(24), p(36));
+        let step = ih + p(3);
         let order = pages::section_order(&self.look.2);
         let visible = |i: &usize| any_on(SECTIONS[*i].3);
         let fixed: Vec<usize> = order.iter().copied().filter(|&i| matches!(SECTIONS[i].0, Some(Page::Shop | Page::Prefs))).filter(visible).collect();
         let list: Vec<usize> = order.iter().copied().filter(|i| !fixed.contains(i)).filter(visible).collect();
         let bottom = h - p(12) - fixed.len() as i32 * step;
-        let top = p(104);
+        let top = p(76);
         let room = (bottom - p(10) - top).max(0);
         let need = list.len() as i32 * step;
         let max_scroll = (need - room).max(0);
@@ -1114,25 +1094,29 @@ impl Home {
                 let hot = self.hit(x, y, iw, ih, Hit::Nav(pg));
                 // у каждой вкладки свой неон: активная — заливка и рамка, под курсором — только рамка
                 let tc = neon(tab_color(icon), self.light, self.look.1 == 1);
-                let r = p(12) as f32;
+                let rgb = tc & 0x00FF_FFFF;
+                let r = p(11) as f32;
                 if active {
-                    c.glow(x, y, iw, ih, r, p(8), (tc & 0x00FF_FFFF) | 0x3000_0000);
-                    c.round_rect(x, y, iw, ih, r, (tc & 0x00FF_FFFF) | 0x1A00_0000);
-                    c.round_stroke(x, y, iw, ih, r, 1.0, (tc & 0x00FF_FFFF) | 0xB300_0000);
+                    c.glow(x, y, iw, ih, r, p(9), rgb | 0x4000_0000);
+                    c.round_rect(x, y, iw, ih, r, rgb | 0x2400_0000);
+                    c.round_stroke(x, y, iw, ih, r, 1.0, rgb | 0x8C00_0000);
                 } else if hot {
-                    c.round_stroke(x, y, iw, ih, r, 1.0, (tc & 0x00FF_FFFF) | 0x8C00_0000);
+                    c.glow(x, y, iw, ih, r, p(9), rgb | 0x2800_0000);
+                    c.round_rect(x, y, iw, ih, r, rgb | 0x1F00_0000);
+                    c.round_stroke(x, y, iw, ih, r, 1.0, rgb | 0x7300_0000);
                 }
-                if icon == "shop" {
-                    shop_icon(c, x + p(17), y + ih / 2, dpi, tc);
-                } else if icon == "gear" {
-                    gear_icon(c, x + p(17), y + ih / 2, dpi, self.pal.sub, self.pal.side);
-                } else {
-                    self.toy_icon(c, icon, x + p(17), y + ih / 2);
+                // контурный значок в цвете вкладки; у выбранной — со свечением
+                let isz = p(18);
+                let (ix, iy) = ((x + p(10)) as f32, (y + (ih - isz) / 2) as f32);
+                let d = crate::icons::path(icon);
+                if active || hot {
+                    crate::icons::draw(c, d, ix, iy, isz as f32, 4.5, rgb | 0x3000_0000);
                 }
+                crate::icons::draw(c, d, ix, iy, isz as f32, 1.8, if active || hot { tc } else { rgb | 0xCC00_0000 });
                 let f = if active { self.fonts.bold } else { self.fonts.body };
-                let col = if active { tc } else { self.pal.text };
+                let col = if active || hot { tc } else { self.pal.sub };
                 let m = mask_of(label, f, 4000);
-                c.mask(&m, x + p(36), y + (ih - m.h) / 2, col);
+                c.mask(&m, x + p(40), y + (ih - m.h) / 2, col);
             }
             None => {
                 if let Some(img) = self.icons.get(icon) {

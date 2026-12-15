@@ -120,7 +120,7 @@ impl Home {
                     c.round_rect(bx, by, ib, ib, r, self.pal.track);
                     c.round_stroke(bx, by, ib, ib, r, 1.0, self.pal.border);
                 }
-                self.toy_icon(c, t.icon, bx + ib / 2, by + ib / 2);
+                self.line_icon(c, t.icon, bx + ib / 2, by + ib / 2, p(24), if on { col } else { self.pal.sub });
                 self.switch(c, x + tw - pad - p(44), by, on);
                 let mut ty2 = by + ib + p(14);
                 text_w(c, t.name, self.fonts.bold, x + pad, ty2, inner, self.pal.text);
@@ -135,6 +135,18 @@ impl Home {
             y += h + gap;
         }
         y - gap
+    }
+
+    /// Контурный значок (как в меню) в цвете `col`, по центру `cx, cy`; нет контура — старый значок.
+    pub(in crate::home) fn line_icon(&self, c: &mut Canvas, icon: &str, cx: i32, cy: i32, size: i32, col: u32) {
+        let d = crate::icons::path(icon);
+        if d.is_empty() {
+            self.toy_icon(c, icon, cx, cy);
+            return;
+        }
+        let (x, y) = ((cx - size / 2) as f32, (cy - size / 2) as f32);
+        crate::icons::draw(c, d, x, y, size as f32, 4.5, (col & 0x00FF_FFFF) | 0x2C00_0000);
+        crate::icons::draw(c, d, x, y, size as f32, 1.8, col);
     }
 
     /// Значок игрушки: из набора котика или нарисованный.
