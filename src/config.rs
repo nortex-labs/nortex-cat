@@ -37,6 +37,7 @@ pub struct Config {
     pub projects: Vec<Project>,
     /// Котоглаз — плашка с цифрами поверх всех окон.
     pub overlay: Overlay,
+    pub player: Player,
     /// Болтливость котика: 0 — молчун, 1 — иногда, 2 — болтун.
     pub chatty: u8,
     /// Город для погоды. Нет города — котик за погодой в интернет не ходит.
@@ -233,6 +234,67 @@ impl Overlay {
     }
 }
 
+/// Плеер на панели задач (страница «Плеер»).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Player {
+    /// Где: 0 — слева, 1 — правее значков, 2 — рядом с котиком, 3 — где поставили мышью.
+    pub place: u8,
+    /// Своё место: отступ от левого края панели, логические пиксели.
+    pub x: i32,
+    /// Стиль: номер в `plate::STYLES`.
+    pub style: u8,
+    /// Ширина: 0 — узкая, 1 — обычная, 2 — широкая.
+    pub size: u8,
+    pub buttons: bool,
+    pub scroll: bool,
+    pub card: bool,
+    /// Колесо: 0 — громкость программы, 1 — громкость всей системы, 2 — ничего.
+    pub wheel: u8,
+    /// В тишине: 0 — прятать через 15 минут, 1 — не прятать, 2 — прятать через минуту.
+    pub quiet: u8,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Player { place: 0, x: 0, style: 0, size: 1, buttons: true, scroll: true, card: true, wheel: 0, quiet: 0 }
+    }
+}
+
+impl Player {
+    pub fn from_value(v: &Value) -> Player {
+        let d = Player::default();
+        if !v.is_object() {
+            return d;
+        }
+        let n = |k: &str, max: u8, def: u8| v[k].as_u64().map_or(def, |x| x.min(max as u64) as u8);
+        Player {
+            place: n("place", 3, d.place),
+            x: v["x"].as_i64().map_or(d.x, |x| x.clamp(0, 8000) as i32),
+            style: n("style", 4, d.style),
+            size: n("size", 2, d.size),
+            buttons: v["buttons"].as_bool().unwrap_or(d.buttons),
+            scroll: v["scroll"].as_bool().unwrap_or(d.scroll),
+            card: v["card"].as_bool().unwrap_or(d.card),
+            wheel: n("wheel", 2, d.wheel),
+            quiet: n("quiet", 2, d.quiet),
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({
+            "place": self.place,
+            "x": self.x,
+            "style": self.style,
+            "size": self.size,
+            "buttons": self.buttons,
+            "scroll": self.scroll,
+            "card": self.card,
+            "wheel": self.wheel,
+            "quiet": self.quiet,
+        })
+    }
+}
+
 pub const DEFAULT_VOICE_KEY: &str = "Ctrl+Alt+Space";
 /// Мяу-свитчер: перевести выделенный текст в другую раскладку.
 pub const DEFAULT_SWITCH_KEY: &str = "Ctrl+Alt+X";
@@ -344,6 +406,7 @@ impl Config {
                 })
                 .unwrap_or_default(),
             overlay: Overlay::from_value(&v["overlay"]),
+            player: Player::from_value(&v["player"]),
             chatty: i("chatty", 1).clamp(0, 2) as u8,
             city: (|| {
                 let c = &v["city"];
@@ -472,6 +535,7 @@ impl Config {
             "command": self.command,
             "projects": self.projects.iter().map(|p| json!({"name": p.name, "path": p.path})).collect::<Vec<_>>(),
             "overlay": self.overlay.to_value(),
+            "player": self.player.to_value(),
             "chatty": self.chatty,
             "city": self.city.as_ref().map(|c| json!({"name": c.name, "full": c.full, "lat": c.lat, "lon": c.lon})),
             "birthday": self.birthday.map(|(d, m)| json!([d, m])),
@@ -607,6 +671,18 @@ mod tests {
         assert_eq!(parse_hotkey("Win+Shift+F2"), Some((0xC, 0x71)));
         assert_eq!(parse_hotkey("K"), None);
         assert_eq!(parse_hotkey("Alt+Foo"), None);
+    }
+
+    #[test]
+    fn player_roundtrip() {
+        let mut c = Config::from_value(&json!({}));
+        assert_eq!(c.player, super::Player::default());
+        c.player.style = 3;
+        c.player.place = 3;
+        c.player.x = 640;
+        c.player.card = false;
+        assert_eq!(Config::from_value(&c.to_value()).player, c.player);
+        assert_eq!(Config::from_value(&json!({"player": {"style": 99, "wheel": 7}})).player.style, 4);
     }
 
     #[test]

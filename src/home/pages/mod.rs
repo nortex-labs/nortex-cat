@@ -17,6 +17,7 @@ mod ai;
 mod health;
 mod week;
 mod tools;
+mod player;
 mod space;
 pub(in crate::home) mod help;
 mod prefs;

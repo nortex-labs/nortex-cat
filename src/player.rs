@@ -39,6 +39,18 @@ pub struct Track {
     pub sources: usize,
     /// Данные только от расширения: кнопки — клавишами музыки.
     pub web: bool,
+    /// Время: (позиция, длина) в секундах на момент `at`; None — программа не говорит.
+    pub time: Option<(f64, f64)>,
+    pub at: Option<Instant>,
+}
+
+impl Track {
+    /// Позиция сейчас (секунды), с поправкой на то, сколько прошло.
+    pub fn pos_now(&self) -> Option<(f64, f64)> {
+        let (pos, dur) = self.time?;
+        let gone = if self.playing { self.at.map_or(0.0, |t| t.elapsed().as_secs_f64()) } else { 0.0 };
+        Some(((pos + gone).min(dur), dur))
+    }
 }
 
 impl Track {
@@ -299,6 +311,8 @@ impl Worker {
             cover: self.cover.1.clone(),
             sources,
             web: false,
+            time: timeline(s, st == Status::Playing),
+            at: Some(Instant::now()),
         })
     }
 }
@@ -323,6 +337,31 @@ pub fn pick(ids: &[String], plays: &[bool], current: Option<&str>, picked: &mut 
         return Some(i);
     }
     plays.iter().position(|p| *p).or(cur).or(Some(0))
+}
+
+/// Позиция и длина песни. Windows отдаёт позицию на момент последнего
+/// обновления — досчитываем, сколько прошло с тех пор.
+fn timeline(s: &Session, playing: bool) -> Option<(f64, f64)> {
+    let t = s.GetTimelineProperties().ok()?;
+    let secs = |d: windows::Foundation::TimeSpan| d.Duration as f64 / 1e7;
+    let start = t.StartTime().map(secs).unwrap_or(0.0);
+    let dur = t.EndTime().map(secs).ok()? - start;
+    if !(1.0..=24.0 * 3600.0).contains(&dur) {
+        return None;
+    }
+    let mut pos = t.Position().map(secs).ok()? - start;
+    if playing {
+        if let Ok(upd) = t.LastUpdatedTime() {
+            let mut now = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime(&mut now) };
+            let now = (now.dwHighDateTime as i64) << 32 | now.dwLowDateTime as i64;
+            let gone = (now - upd.UniversalTime) as f64 / 1e7;
+            if (0.0..6.0 * 3600.0).contains(&gone) {
+                pos += gone;
+            }
+        }
+    }
+    Some((pos.clamp(0.0, dur), dur))
 }
 
 fn thumb_bytes(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<Vec<u8>> {
@@ -491,6 +530,8 @@ pub fn merge(smtc: Option<Track>, web: Option<&Web>, web_art: Option<Arc<Img>>) 
             cover: web_art,
             sources: smtc.map_or(1, |t| t.sources.max(1)),
             web: true,
+            time: None,
+            at: None,
         }),
         (smtc, None) => smtc,
     }

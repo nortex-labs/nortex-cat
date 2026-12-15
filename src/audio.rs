@@ -957,8 +957,16 @@ pub fn active_pids(capture: bool) -> Vec<u32> {
     })
 }
 
+/// Плеер: громкость всей системы на `delta`. Возвращает новую.
+pub fn system_volume(delta: f32) -> Option<f32> {
+    let mut e = Ears::new(16)?;
+    let (cur, _) = e.view.out_vol?;
+    e.set_volume(Vol::Out, (cur + delta).clamp(0.0, 1.0));
+    Some((cur + delta).clamp(0.0, 1.0))
+}
+
 /// Плеер: громкость программы с этими exe (в микшере Windows, не всей системы)
-/// на `delta` (−1…1). Не нашли её звук — меняем тем, кто звучит сейчас.
+/// на `delta` (−1…1; 0 — только узнать). Не нашли её звук — меняем тем, кто звучит сейчас.
 /// Возвращает новую громкость.
 pub fn app_volume(exes: &[String], delta: f32) -> Option<f32> {
     ENUM.with(|cell| {
@@ -1013,6 +1021,9 @@ pub fn app_volume(exes: &[String], delta: f32) -> Option<f32> {
             all.iter().filter(|a| a.1).map(|a| &a.0).collect()
         };
         let base = mine.first()?.f32(4).unwrap_or(1.0);
+        if delta == 0.0 {
+            return Some(base);
+        }
         let v = (base + delta).clamp(0.0, 1.0);
         for s in mine {
             s.set_f32(3, v);

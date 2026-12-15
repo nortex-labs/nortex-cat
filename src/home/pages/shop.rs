@@ -109,9 +109,28 @@ impl Home {
             None if icon == "bright" => bright_icon(c, cx, cy, dpi),
             None if icon == "health" => health_icon(c, cx, cy, dpi),
             None if icon == "news" => news_icon(c, cx, cy, dpi),
+            None if icon == "music" => music_icon(c, cx, cy, dpi),
             None => c.paw(cx as f32, cy as f32, p(13) as f32, self.pal.accent),
         }
     }
+}
+
+/// Значок «Плеер»: пластинка с оранжевой серединкой и нотка.
+fn music_icon(c: &mut Canvas, cx: i32, cy: i32, dpi: u32) {
+    let p = |v: f32| v * dpi as f32 / 96.0;
+    let (x, y) = (cx as f32 - p(2.0), cy as f32 + p(1.0));
+    // пластинка с бороздками
+    c.ellipse(x, y, p(9.5), p(9.5), 0xFF2E_2A33);
+    c.ellipse(x, y, p(7.2), p(7.2), 0xFF45_3F4C);
+    c.ellipse(x, y, p(6.2), p(6.2), 0xFF2E_2A33);
+    c.ellipse(x, y, p(3.6), p(3.6), 0xFFD9_7757);
+    c.ellipse(x, y, p(1.0), p(1.0), 0xFFF4_EEE2);
+    c.ellipse(x - p(3.0), y - p(4.5), p(1.6), p(1.0), 0x55FF_FFFF);
+    // нотка справа сверху
+    let (nx, ny) = (cx as f32 + p(7.0), cy as f32 - p(1.0));
+    c.ellipse(nx, ny + p(5.0), p(2.6), p(2.1), 0xFFFF_B26B);
+    c.round_rect((nx + p(1.4)) as i32, (ny - p(8.0)) as i32, p(1.6).max(1.0) as i32, p(13.0) as i32, p(0.8), 0xFFFF_B26B);
+    c.poly(&[(nx + p(3.0), ny - p(8.0)), (nx + p(7.0), ny - p(5.0)), (nx + p(3.0), ny - p(3.5))], 0xFFFF_B26B);
 }
 
 /// Значок «Кот на клавиатуре»: клавиатура с зелёным огоньком.

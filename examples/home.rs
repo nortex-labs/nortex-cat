@@ -138,10 +138,10 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
-    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Tips, "tips"), (Page::Updates, "updates"), (Page::Shop, "shop"), (Page::Ai, "ai"), (Page::Health, "health"), (Page::Week, "week"), (Page::Prefs, "prefs"), (Page::Tools, "tools")];
+    let pages = [(Page::Meter, "meter"), (Page::Eye, "eye"), (Page::Ears, "ears"), (Page::Cat, "cat"), (Page::Fleas, "fleas"), (Page::Litter, "litter"), (Page::Alarm, "alarm"), (Page::Tg, "tg"), (Page::Switch, "switch"), (Page::Tips, "tips"), (Page::Updates, "updates"), (Page::Shop, "shop"), (Page::Ai, "ai"), (Page::Health, "health"), (Page::Week, "week"), (Page::Prefs, "prefs"), (Page::Tools, "tools"), (Page::Player, "player")];
     // витрина: часть игрушек включена
     let mut toys = claudecat::toys::Toys::default();
-    for t in [claudecat::toys::Toy::Claude, claudecat::toys::Toy::Weather, claudecat::toys::Toy::Holidays, claudecat::toys::Toy::Health, claudecat::toys::Toy::Fleas, claudecat::toys::Toy::Week, claudecat::toys::Toy::Tools, claudecat::toys::Toy::Picker, claudecat::toys::Toy::Ocr, claudecat::toys::Toy::Drop] {
+    for t in [claudecat::toys::Toy::Claude, claudecat::toys::Toy::Weather, claudecat::toys::Toy::Holidays, claudecat::toys::Toy::Health, claudecat::toys::Toy::Fleas, claudecat::toys::Toy::Week, claudecat::toys::Toy::Tools, claudecat::toys::Toy::Picker, claudecat::toys::Toy::Ocr, claudecat::toys::Toy::Drop, claudecat::toys::Toy::Player] {
         toys.set(t, true);
     }
     claudecat::toys::publish(&toys);

@@ -1,0 +1,132 @@
+//! Плеер: где стоит плашка, стиль, размер, что показывать, колесо, тишина.
+
+use crate::home::*;
+use crate::plate::{self, Masks, STYLES};
+
+impl Home {
+    pub(in crate::home) fn player_page(&mut self, c: &mut Canvas) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let (x0, cw) = self.area(c.w);
+        let mut y = self.header(c, x0, "Плеер", "Плашка на панели задач: что играет, кнопки, громкость колесом. Всё меняется сразу.");
+        let gap = p(14);
+        let pad = p(16);
+        let lw = p(330);
+        let pl = self.pl.clone();
+        let bh = p(34);
+        let bw2 = (lw - 2 * pad - p(8)) / 2;
+        let top_right = y;
+
+        // где стоит
+        let h1 = p(178);
+        card(c, &self.pal, x0, y, lw, h1, dpi);
+        text(c, "Где стоит", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        let names = ["Слева", "Правее значков", "Рядом с котиком", "Своё место"];
+        for (i, name) in names.iter().enumerate() {
+            let bx = x0 + pad + (i as i32 % 2) * (bw2 + p(8));
+            let by = y + p(42) + (i as i32 / 2) * (bh + p(8));
+            self.button(c, bx, by, bw2, bh, name, pl.place == i as u8, Hit::PlPlace(i as u8));
+        }
+        para(c, "Или просто перетащи плашку мышью — встанет, куда поставишь.", self.fonts.small, x0 + pad, y + p(42) + 2 * (bh + p(8)) - p(2), lw - 2 * pad, self.pal.sub);
+        y += h1 + gap;
+
+        // размер
+        let h2 = p(90);
+        card(c, &self.pal, x0, y, lw, h2, dpi);
+        text(c, "Ширина", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        let bw3 = (lw - 2 * pad - 2 * p(8)) / 3;
+        for (i, name) in ["Узкая", "Обычная", "Широкая"].iter().enumerate() {
+            self.button(c, x0 + pad + i as i32 * (bw3 + p(8)), y + p(42), bw3, bh, name, pl.size == i as u8, Hit::PlSize(i as u8));
+        }
+        y += h2 + gap;
+
+        // что показывать
+        let flags = [("Кнопки: назад, пауза, вперёд", pl.buttons), ("Бегущая строка, если название длинное", pl.scroll), ("Карточка при наведении: время, громкость", pl.card)];
+        let h3 = p(48) + flags.len() as i32 * p(32);
+        card(c, &self.pal, x0, y, lw, h3, dpi);
+        text(c, "Что показывать", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        for (i, (name, on)) in flags.iter().enumerate() {
+            let ix = x0 + pad;
+            let iy = y + p(42) + i as i32 * p(32);
+            let hot = self.hit(ix - p(4), iy - p(4), lw - 2 * pad + p(8), p(28), Hit::PlFlag(i as u8));
+            if hot {
+                c.round_rect(ix - p(4), iy - p(4), lw - 2 * pad + p(8), p(28), p(8) as f32, self.pal.hover);
+            }
+            let bs = p(18);
+            let by = iy + p(1);
+            if *on {
+                c.round_rect(ix, by, bs, bs, p(5) as f32, self.pal.accent);
+                c.paw((ix + bs / 2) as f32, (by + bs / 2) as f32, p(12) as f32, self.pal.on_accent);
+            } else {
+                c.round_rect(ix, by, bs, bs, p(5) as f32, self.pal.border);
+                c.round_rect(ix + p(2), by + p(2), bs - p(4), bs - p(4), p(3) as f32, self.pal.card);
+            }
+            let m = mask_of(name, self.fonts.body, lw - 2 * pad - bs - p(10));
+            c.mask(&m, ix + bs + p(8), by + (bs - m.h) / 2, self.pal.text);
+        }
+        y += h3 + gap;
+
+        // колесо
+        let wheel_txt = match pl.wheel {
+            0 => "Меняется громкость самой программы в микшере Windows (как ползунок программы в «Громкости»). Ползунок на сайте или в плеере при этом стоит на месте: итоговая громкость — это ползунок сайта × громкость программы × громкость компьютера. Если браузер играет несколько вкладок, тише станут все.",
+            1 => "Меняется громкость всего компьютера — как клавишами громкости.",
+            _ => "Колесо над плашкой ничего не делает.",
+        };
+        let wt_h = para_h(wheel_txt, self.fonts.small, lw - 2 * pad);
+        let h4 = p(42) + 3 * (bh + p(8)) + wt_h + p(10);
+        card(c, &self.pal, x0, y, lw, h4, dpi);
+        text(c, "Колесо мыши над плашкой", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        for (i, name) in ["Громкость плеера", "Громкость компьютера", "Ничего"].iter().enumerate() {
+            self.button(c, x0 + pad, y + p(42) + i as i32 * (bh + p(8)), lw - 2 * pad, bh, name, pl.wheel == i as u8, Hit::PlWheel(i as u8));
+        }
+        para(c, wheel_txt, self.fonts.small, x0 + pad, y + p(42) + 3 * (bh + p(8)), lw - 2 * pad, self.pal.sub);
+        y += h4 + gap;
+
+        // тишина
+        let h5 = p(42) + 3 * (bh + p(8)) + p(8);
+        card(c, &self.pal, x0, y, lw, h5, dpi);
+        text(c, "Когда ничего не играет", self.fonts.head, x0 + pad, y + pad, self.pal.sub);
+        for (i, name) in ["Прятать через 15 минут тишины", "Прятать через минуту без музыки", "Не прятать"].iter().enumerate() {
+            self.button(c, x0 + pad, y + p(42) + i as i32 * (bh + p(8)), lw - 2 * pad, bh, name, pl.quiet == i as u8, Hit::PlQuiet(i as u8));
+        }
+        let left_bottom = y + h5;
+
+        // стили с живым предпросмотром
+        let rx = x0 + lw + p(24);
+        let rw = cw - lw - p(24);
+        let mut ry = top_right;
+        let (_, hh) = text(c, "Стиль — выбери, что нравится", self.fonts.head, rx, ry, self.pal.sub);
+        ry += hh + p(8);
+        let light_bar = crate::win::light_taskbar();
+        let strip = if light_bar { 0xFFEEEEEE } else { 0xFF1C1C1C };
+        let bar_h = p(48);
+        let mut masks = Masks::default();
+        for (i, (name, about)) in STYLES.iter().enumerate() {
+            let on = pl.style == i as u8;
+            let item_h = bar_h + p(52);
+            let hot = self.hit(rx, ry, rw, item_h, Hit::PlStyle(i as u8));
+            card(c, &self.pal, rx, ry, rw, item_h, dpi);
+            if on {
+                c.round_rect(rx, ry, rw, item_h, p(12) as f32, self.pal.accent);
+                c.round_rect(rx + p(2), ry + p(2), rw - p(4), item_h - p(4), p(10) as f32, self.pal.card);
+            } else if hot {
+                c.round_rect(rx + 1, ry + 1, rw - 2, item_h - 2, p(11) as f32, self.pal.hover);
+            }
+            // кусочек панели задач с плашкой
+            let (sx, sy, sw) = (rx + p(10), ry + p(10), rw - p(20));
+            c.round_rect(sx, sy, sw, bar_h, p(6) as f32, strip);
+            let demo = crate::config::Player { style: i as u8, scroll: false, ..pl.clone() };
+            let w = p(plate::width(&demo)).min(sw - p(16));
+            let img = plate::preview(&demo, w, bar_h, dpi, light_bar, &mut masks);
+            let clip = RECT { left: sx, top: sy, right: sx + sw, bottom: sy + bar_h };
+            blit(c, &img, sx + p(8), sy, clip);
+            let ty = sy + bar_h + p(8);
+            let (nw, _) = text(c, name, self.fonts.bold, rx + p(14), ty, if on { self.pal.accent } else { self.pal.text });
+            let m = mask_of(about, self.fonts.small, rw - nw - p(40));
+            c.mask(&m, rx + p(14) + nw + p(10), ty + p(2), self.pal.sub);
+            ry += item_h + p(10);
+        }
+        left_bottom.max(ry)
+    }
+}
+

@@ -195,7 +195,7 @@ pub const ALL: &[Card] = &[
         code: "player",
         name: "Плеер",
         about: "Плашка на панели задач: что играет в Spotify, Яндекс Музыке, браузере и других плеерах — обложка, название, кнопки назад, пауза, вперёд. Колесо мыши над плашкой — громкость этой программы. Ничего не играет 15 минут — прячется.",
-        icon: "ears",
+        icon: "music",
     },
     Card {
         toy: Toy::Tools,
@@ -245,7 +245,7 @@ pub const SHELVES: &[Shelf] = &[
     },
     Shelf { code: "switch", name: "Мяу-свитчер", about: ALL[4].about, icon: "keys", toys: &[Toy::Switch], tag: 1 },
     Shelf { code: "tools", name: "Инструменты", about: ALL[ALL.len() - 1].about, icon: "tools", toys: &[Toy::Tools], tag: 1 },
-    Shelf { code: "player", name: "Плеер", about: ALL[ALL.len() - 2].about, icon: "ears", toys: &[Toy::Player], tag: 1 },
+    Shelf { code: "player", name: "Плеер", about: ALL[ALL.len() - 2].about, icon: "music", toys: &[Toy::Player], tag: 1 },
     Shelf { code: "tg", name: "Telegram", about: ALL[6].about, icon: "tg", toys: &[Toy::Telegram], tag: 2 },
     Shelf { code: "eye", name: "Котоглаз", about: ALL[9].about, icon: "eye", toys: &[Toy::Eye], tag: 0 },
     Shelf { code: "claude", name: "Нейросети за работой", about: ALL[10].about, icon: "ai", toys: &[Toy::Claude], tag: 2 },

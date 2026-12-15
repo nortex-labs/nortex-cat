@@ -2315,6 +2315,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 11 => Some(home::Page::Health),
                 12 => Some(home::Page::Week),
                 13 => Some(home::Page::Tools),
+                14 => Some(home::Page::Player),
                 _ => None,
             });
             return 0;
@@ -3691,6 +3692,24 @@ pub(crate) fn cat_pref(i: u8) {
     with_app(|a| a.menu_command(cmd));
 }
 
+/// Настройки плеера на панели задач.
+pub(crate) fn player_cfg() -> Option<crate::config::Player> {
+    with_app(|a| a.cfg.player.clone())
+}
+
+/// Меняет настройки плеера, сохраняет и сразу перерисовывает плашку.
+pub(crate) fn change_player(f: impl FnOnce(&mut crate::config::Player)) {
+    let c = with_app(|a| {
+        f(&mut a.cfg.player);
+        a.cfg.save();
+        a.cfg.player.clone()
+    });
+    if let Some(c) = c {
+        crate::plate::set_cfg(&c);
+        home::player_changed();
+    }
+}
+
 /// Настройки Котоглаза и удалось ли занять его горячую клавишу.
 pub(crate) fn overlay_state() -> Option<(crate::config::Overlay, bool)> {
     with_app(|a| (a.cfg.overlay.clone(), a.hotkey_ok))
@@ -3753,6 +3772,7 @@ fn page_code(p: &str) -> usize {
         "health" => 11,
         "week" => 12,
         "tools" => 13,
+        "player" => 14,
         _ => 0,
     }
 }
@@ -3906,6 +3926,7 @@ pub fn run_with(demo: bool, open_home: bool) {
                 crate::litter::start();
             }
             crate::toys::publish(&a.cfg.toys);
+            crate::plate::set_cfg(&a.cfg.player);
             if a.cfg.toys.has(Toy::Player) {
                 crate::player::start();
             }

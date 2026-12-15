@@ -93,6 +93,7 @@ pub enum Page {
     Week,
     Prefs,
     Tools,
+    Player,
 }
 
 /// Разделы боковой панели. Без страницы — «скоро».
@@ -106,6 +107,7 @@ const SECTIONS: &[(Option<Page>, &str, &str, &[crate::toys::Toy])] = &[
     (Some(Page::Eye), "Котоглаз", "eye", &[crate::toys::Toy::Eye]),
     (Some(Page::Litter), "Лоток", "litter", &[crate::toys::Toy::Litter]),
     (Some(Page::Ears), "Уши", "ears", &[crate::toys::Toy::Ears]),
+    (Some(Page::Player), "Плеер", "music", &[crate::toys::Toy::Player]),
     (Some(Page::Switch), "Мяу-свитчер", "keys", &[crate::toys::Toy::Switch]),
     (Some(Page::Tools), "Инструменты", "tools", &[crate::toys::Toy::Tools]),
     (Some(Page::Ai), "Нейросети", "ai", &[crate::toys::Toy::Claude]),
@@ -319,6 +321,13 @@ enum Hit {
     NewsDay(i8),
     NewsHour(i8),
     HealthFix(u16),
+    /// Плеер: место, стиль, ширина, флажок (кнопки, строка, карточка), колесо, тишина.
+    PlPlace(u8),
+    PlStyle(u8),
+    PlSize(u8),
+    PlFlag(u8),
+    PlWheel(u8),
+    PlQuiet(u8),
 }
 
 // ---------------------------------------------------------------- цвета и шрифты
@@ -637,6 +646,8 @@ struct Home {
     hist: History,
     ready: bool,
     eye: EyeCfg,
+    /// Настройки плеера (копия из котика).
+    pl: crate::config::Player,
     hotkey_ok: bool,
     hits: Vec<(i32, i32, i32, i32, Hit)>,
     hover: Option<Hit>,
@@ -826,6 +837,18 @@ pub fn upgrade_changed() {
 }
 
 /// Настройки Котоглаза поменялись (горячей клавишей или здесь).
+/// Поменялись настройки плеера (со страницы или перетаскиванием плашки).
+pub fn player_changed() {
+    with_home(|h| {
+        if let Some(c) = crate::app::player_cfg() {
+            h.pl = c;
+        }
+        if h.page == Page::Player {
+            h.invalidate();
+        }
+    });
+}
+
 pub fn eye_changed() {
     with_home(|h| {
         h.refresh_eye();
@@ -929,6 +952,7 @@ impl Home {
             Page::Week => self.week_page(&mut c),
             Page::Prefs => self.prefs_page(&mut c),
             Page::Tools => self.tools_page(&mut c),
+            Page::Player => self.player_page(&mut c),
         };
         self.content_h = bottom + self.scroll + self.p(28);
         if self.content_h > h {
@@ -1481,6 +1505,7 @@ pub fn open(page: Option<Page>) {
             hist: History::default(),
             ready: false,
             eye: EyeCfg::default(),
+            pl: crate::app::player_cfg().unwrap_or_default(),
             hotkey_ok: true,
             hits: Vec::new(),
             hover: None,
@@ -1944,6 +1969,16 @@ fn click(hit: Hit) {
         Hit::Dx(d) => crate::app::change_overlay(|o| o.dx = (o.dx + d).clamp(0, 600)),
         Hit::Dy(d) => crate::app::change_overlay(|o| o.dy = (o.dy + d).clamp(0, 600)),
         Hit::Row(r) => crate::app::change_overlay(|o| o.row = r),
+        Hit::PlPlace(v) => crate::app::change_player(|c| c.place = v),
+        Hit::PlStyle(v) => crate::app::change_player(|c| c.style = v),
+        Hit::PlSize(v) => crate::app::change_player(|c| c.size = v),
+        Hit::PlWheel(v) => crate::app::change_player(|c| c.wheel = v),
+        Hit::PlQuiet(v) => crate::app::change_player(|c| c.quiet = v),
+        Hit::PlFlag(i) => crate::app::change_player(|c| match i {
+            0 => c.buttons = !c.buttons,
+            1 => c.scroll = !c.scroll,
+            _ => c.card = !c.card,
+        }),
         Hit::Big(b) => crate::app::change_overlay(|o| o.big = b),
         Hit::Item(i) => {
             let key = OVERLAY_ITEMS[i].0;
@@ -2528,6 +2563,7 @@ pub fn render_page(
         hist: hist.clone(),
         ready: true,
         eye: eye.clone(),
+        pl: Default::default(),
         hotkey_ok: true,
         hits: Vec::new(),
         hover: None,
@@ -2642,6 +2678,7 @@ pub fn render_page(
         Page::Week => h.week_page(&mut c),
         Page::Prefs => h.prefs_page(&mut c),
         Page::Tools => h.tools_page(&mut c),
+        Page::Player => h.player_page(&mut c),
     };
     let full = (bottom + px(28, dpi)).max(hh);
     let mut c = Canvas::new(w, full, h.pal.bg);
@@ -2664,6 +2701,7 @@ pub fn render_page(
         Page::Week => h.week_page(&mut c),
         Page::Prefs => h.prefs_page(&mut c),
         Page::Tools => h.tools_page(&mut c),
+        Page::Player => h.player_page(&mut c),
     };
     h.draw_tip(&mut c);
     h.sidebar(&mut c, full);
