@@ -1,0 +1,284 @@
+//! Опечатки и мелочи при наборе — правила для Мяу-свитчера.
+//! Здесь только текст: что заменить и на что. Словарь передаётся снаружи
+//! (`ok(язык, слово)` — словари проверки орфографии Windows), без интернета.
+
+use crate::switcher::Lang;
+
+/// Слово без знаков по краям: (знаки до, слово, знаки после).
+pub fn split(token: &str) -> (&str, &str, &str) {
+    let core = token.trim_matches(|c: char| !c.is_alphanumeric());
+    let a = token.find(core).unwrap_or(0);
+    (&token[..a], core, &token[a + core.len()..])
+}
+
+/// Заглавная, как в набранном: «Првиет» → «Привет».
+pub fn match_case(orig: &str, sugg: &str) -> String {
+    if orig.chars().next().is_some_and(char::is_uppercase) {
+        cap(sugg)
+    } else {
+        sugg.to_string()
+    }
+}
+
+fn cap(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// Сколько букв поменять, чтобы из одного слова получить другое (без учёта регистра).
+pub fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.to_lowercase().chars().collect();
+    let b: Vec<char> = b.to_lowercase().chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut prev2 = prev.clone();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            // переставленные соседние буквы («пирвет») — одна ошибка
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                cur[j] = cur[j].min(prev2[j - 2] + 1);
+            }
+        }
+        prev2 = std::mem::replace(&mut prev, cur);
+    }
+    prev[b.len()]
+}
+
+/// Буква той раскладки, в которой набрано слово.
+fn own_letter(c: char, lang: Lang) -> bool {
+    match lang {
+        Lang::En => c.is_ascii_alphabetic(),
+        Lang::Ru => matches!(c.to_lowercase().next().unwrap_or(c), 'а'..='я' | 'ё'),
+    }
+}
+
+/// Слово можно исправлять: от трёх букв своей раскладки (дефис внутри можно),
+/// строчными или с одной заглавной. «iPhone», «НАСА», «abc123» не трогаем.
+pub fn candidate(core: &str, lang: Lang) -> bool {
+    core.chars().filter(|c| c.is_alphabetic()).count() >= 3
+        && core.chars().all(|c| own_letter(c, lang) || c == '-')
+        && core.chars().skip(1).all(|c| !c.is_uppercase())
+}
+
+/// Клавиша, на которой буква (строка, место): русские — по месту на английской раскладке.
+fn key_pos(c: char) -> Option<(i32, i32)> {
+    let c = c.to_lowercase().next().unwrap_or(c);
+    let k = if c.is_ascii() { c } else { crate::switcher::convert_char(c, Lang::Ru) };
+    const ROWS: [&str; 3] = ["qwertyuiop[]", "asdfghjkl;'", "zxcvbnm,./"];
+    // в четвертях клавиши: ряды сдвинуты друг относительно друга
+    ROWS.iter().enumerate().find_map(|(r, row)| row.find(k).map(|i| (r as i32, i as i32 * 4 + [0, 1, 3][r])))
+}
+
+/// Похожие звуки, которые путают на слух.
+fn alike(a: char, b: char) -> bool {
+    // «е»/«и» сюда не входят: так «приет» стало бы «преет», а не «привет»
+    const PAIRS: [(char, char); 13] = [
+        ('з', 'с'), ('б', 'п'), ('д', 'т'), ('в', 'ф'), ('г', 'к'), ('ж', 'ш'), ('а', 'о'),
+        ('е', 'ё'), ('и', 'ы'), ('ь', 'ъ'), ('е', 'э'), ('ц', 'с'), ('ю', 'у'),
+    ];
+    let (a, b) = (a.to_lowercase().next().unwrap_or(a), b.to_lowercase().next().unwrap_or(b));
+    PAIRS.iter().any(|&(x, y)| (x, y) == (a, b) || (y, x) == (a, b))
+}
+
+/// Соседние клавиши: промахнулся пальцем.
+fn near(a: char, b: char) -> bool {
+    match (key_pos(a), key_pos(b)) {
+        (Some((ra, xa)), Some((rb, xb))) => (ra - rb).abs() <= 1 && (xa - xb).abs() <= 4,
+        _ => false,
+    }
+}
+
+/// Насколько правдоподобна такая опечатка (меньше — правдоподобнее). Десятые доли ошибки:
+/// похожий звук 5; переставленные буквы, пропущенная буква или пробел 6,
+/// соседняя клавиша 7, лишняя буква 8 (повтор соседней — 4), совсем другая 10.
+pub fn cost(typed: &str, word: &str) -> u32 {
+    let a: Vec<char> = typed.to_lowercase().chars().collect();
+    let b: Vec<char> = word.to_lowercase().chars().collect();
+    let mut d = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+    for i in 1..=a.len() {
+        d[i][0] = d[i - 1][0] + if i > 1 && a[i - 1] == a[i - 2] { 4 } else { 8 };
+    }
+    for j in 1..=b.len() {
+        d[0][j] = d[0][j - 1] + 6;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let sub = if a[i - 1] == b[j - 1] {
+                0
+            } else if alike(a[i - 1], b[j - 1]) {
+                5
+            } else if near(a[i - 1], b[j - 1]) {
+                7
+            } else {
+                10
+            };
+            let extra = if i > 1 && a[i - 1] == a[i - 2] { 4 } else { 8 };
+            let mut v = (d[i - 1][j - 1] + sub).min(d[i - 1][j] + extra).min(d[i][j - 1] + 6);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 6);
+            }
+            d[i][j] = v;
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// Варианты Windows, близкие к набранному, — от самого правдоподобного.
+/// Далёкие отбрасываются: это не опечатка, а другое слово.
+pub fn rank(core: &str, suggestions: &[String]) -> Vec<(String, u32)> {
+    let max = if core.chars().count() <= 4 { 1 } else { 2 };
+    let mut v: Vec<(String, u32)> = suggestions
+        .iter()
+        .filter(|s| !s.is_empty() && distance(core, s) <= max)
+        .map(|s| (match_case(core, s), cost(core, s)))
+        .collect();
+    v.sort_by_key(|x| x.1); // при равенстве — как предложила Windows
+    v
+}
+
+/// Лучший вариант для лапки.
+pub fn pick(core: &str, suggestions: &[String]) -> Option<String> {
+    rank(core, suggestions).into_iter().next().map(|x| x.0)
+}
+
+/// Вариант, который можно поставить без вопроса: одна ошибка, от четырёх букв,
+/// и других правдоподобных вариантов нет.
+pub fn sure(core: &str, suggestions: &[String]) -> Option<String> {
+    let r = rank(core, suggestions);
+    let best = r.first()?;
+    let clear = r.get(1).is_none_or(|second| second.1 >= best.1 + 4);
+    (core.chars().count() >= 4 && best.1 <= 10 && clear).then(|| best.0.clone())
+}
+
+/// Мелочи после законченного слова. `prev` — текст поля до слова, `token` — слово
+/// со знаками. Ответ: сколько знаков перед словом заменить вместе с ним и на что.
+pub fn tidy(prev: &str, token: &str, lang: Lang, mut ok: impl FnMut(Lang, &str) -> bool) -> Option<(usize, String)> {
+    let before = prev.trim_end();
+    let spaced = prev.len() > before.len();
+    let after_word = before.chars().last().is_some_and(char::is_alphanumeric);
+
+    // «это - тест» → «это — тест»
+    if (token == "-" || token == "--") && spaced && after_word {
+        return Some((0, "—".to_string()));
+    }
+    // «привет , как» → «привет, как»
+    if !token.is_empty() && token.chars().all(|c| ",.!?;:".contains(c)) && prev.ends_with(' ') && !prev.ends_with("  ") && after_word {
+        return Some((1, token.to_string()));
+    }
+    let (pre, core, post) = split(token);
+    // «i think» → «I think»
+    if lang == Lang::En && pre.is_empty() && ["i", "i'm", "i've", "i'll", "i'd"].contains(&core) {
+        return Some((0, format!("{}{post}", cap(core))));
+    }
+    // «привет,как» → «привет, как»; «конец.начало» → «конец. Начало»
+    let chars: Vec<char> = token.chars().collect();
+    for i in 1..chars.len().saturating_sub(1) {
+        let p = chars[i];
+        if !",;!?.".contains(p) || !chars[i - 1].is_alphabetic() || !chars[i + 1].is_alphabetic() {
+            continue;
+        }
+        // точка между латинскими словами — скорее адрес сайта или файл
+        if p == '.' && lang != Lang::Ru {
+            break;
+        }
+        let left: String = chars[..i].iter().collect();
+        let right: String = chars[i + 1..].iter().collect();
+        let (lw, rw) = (split(&left).1.to_string(), split(&right).1.to_string());
+        let words = |w: &str| w.chars().count() >= 2 && w.chars().all(char::is_alphabetic);
+        if !words(&lw) || !words(&rw) || !ok(lang, &lw) || !ok(lang, &rw) {
+            break;
+        }
+        let right = if ".!?".contains(p) { cap(&right) } else { right };
+        return Some((0, format!("{left}{p} {right}")));
+    }
+    // заглавная в начале предложения: «конец. начало» → «конец. Начало»
+    if spaced && pre.is_empty() && core.chars().next().is_some_and(char::is_lowercase) {
+        let last = before.rsplit(' ').next().unwrap_or("");
+        let ends = last.ends_with(['.', '!', '?']) && !last.ends_with("..");
+        let (_, lcore, _) = split(last);
+        // «т.е.», «др.», «5.» — не конец предложения
+        let real = lcore.chars().count() >= 3 && lcore.chars().all(char::is_alphabetic);
+        if ends && real && core.chars().all(char::is_alphabetic) && ok(lang, core) {
+            return Some((0, format!("{}{post}", cap(core))));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dict(l: Lang, w: &str) -> bool {
+        let w = w.to_lowercase();
+        match l {
+            Lang::Ru => ["привет", "как", "конец", "начало", "дела", "люди"].contains(&w.as_str()),
+            Lang::En => ["hello", "think", "google", "com", "end", "start"].contains(&w.as_str()),
+        }
+    }
+
+    #[test]
+    fn splits_and_cases() {
+        assert_eq!(split("«Првиет!»"), ("«", "Првиет", "!»"));
+        assert_eq!(split("слово"), ("", "слово", ""));
+        assert_eq!(match_case("Првиет", "привет"), "Привет");
+        assert_eq!(match_case("првиет", "привет"), "привет");
+    }
+
+    #[test]
+    fn distances() {
+        assert_eq!(distance("привет", "привет"), 0);
+        assert_eq!(distance("приет", "привет"), 1);
+        assert_eq!(distance("пирвет", "привет"), 1);
+        assert_eq!(distance("зделать", "сделать"), 1);
+        assert_eq!(distance("ghjlevnfm", "glamour"), 7);
+    }
+
+    #[test]
+    fn picks_close_words() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(pick("Приет", &s(&["привет", "приют"])).as_deref(), Some("Привет"));
+        assert_eq!(pick("ghjlevnf", &s(&["glamour"])), None);
+        // Windows ставит первым «преет» и «заделать» — правдоподобнее пропущенная «в» и «з» вместо «с»
+        assert_eq!(pick("приет", &s(&["преет", "прият", "приют", "привет", "придёт"])).as_deref(), Some("привет"));
+        assert_eq!(pick("зделать", &s(&["заделать", "сделать", "делать"])).as_deref(), Some("сделать"));
+        assert_eq!(pick("alot", &s(&["a lot", "allot", "alto"])).as_deref(), Some("a lot"));
+        assert_eq!(pick("пожалуста", &s(&["пожалуйста", "пожал уста"])).as_deref(), Some("пожалуйста"));
+        assert_eq!(sure("recieve", &s(&["receive"])).as_deref(), Some("receive"));
+        assert_eq!(sure("приет", &s(&["преет", "привет"])).as_deref(), Some("привет"));
+        assert_eq!(sure("зделать", &s(&["заделать", "сделать"])), None);
+        assert_eq!(sure("кек", &s(&["как"])), None);
+        assert_eq!(pick("teh", &s(&["the", "ten", "tea", "tee"])).as_deref(), Some("the"));
+        assert!(candidate("приет", Lang::Ru));
+        assert!(!candidate("iPhone", Lang::En));
+        assert!(!candidate("НАСА", Lang::Ru));
+        assert!(!candidate("ab", Lang::En));
+        assert!(!candidate("abc1", Lang::En));
+    }
+
+    #[test]
+    fn tidies() {
+        let t = |prev: &str, tok: &str, l: Lang| tidy(prev, tok, l, dict);
+        assert_eq!(t("это ", "-", Lang::Ru), Some((0, "—".into())));
+        assert_eq!(t("", "-", Lang::Ru), None);
+        assert_eq!(t("привет ", ",", Lang::Ru), Some((1, ",".into())));
+        assert_eq!(t("", "i", Lang::En), Some((0, "I".into())));
+        assert_eq!(t("so ", "i'm", Lang::En), Some((0, "I'm".into())));
+        assert_eq!(t("", "привет,как", Lang::Ru), Some((0, "привет, как".into())));
+        assert_eq!(t("", "конец.начало", Lang::Ru), Some((0, "конец. Начало".into())));
+        assert_eq!(t("", "google.com", Lang::En), None);
+        assert_eq!(t("", "привет,кек", Lang::Ru), None);
+        assert_eq!(t("конец. ", "начало", Lang::Ru), Some((0, "Начало".into())));
+        assert_eq!(t("конец! ", "дела,", Lang::Ru), Some((0, "Дела,".into())));
+        assert_eq!(t("т.е. ", "люди", Lang::Ru), None);
+        assert_eq!(t("и др. ", "люди", Lang::Ru), None);
+        assert_eq!(t("так... ", "люди", Lang::Ru), None);
+        assert_eq!(t("конец ", "начало", Lang::Ru), None);
+        assert_eq!(t("", "hello", Lang::En), None);
+    }
+}

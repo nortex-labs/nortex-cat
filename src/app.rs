@@ -1022,7 +1022,7 @@ impl App {
     /// Передать настройки Мяу-свитчера его потокам.
     fn sync_switcher(&self) {
         let combo = crate::keys::Combo::parse(&self.cfg.sw_hotkey);
-        crate::switcher::configure(self.cfg.sw_on && self.cfg.toys.has(Toy::Switch), &self.cfg.sw_skip, combo);
+        crate::switcher::configure(self.cfg.sw_on && self.cfg.toys.has(Toy::Switch), self.cfg.sw_typos, self.cfg.sw_auto, &self.cfg.sw_skip, combo);
     }
 
     /// Погода в Telegram: утренняя сводка и «скоро дождь».
@@ -3368,6 +3368,24 @@ pub(crate) fn sw_state() -> Option<(bool, Vec<String>, crate::keys::Combo)> {
             .expect("сочетание по умолчанию разбирается");
         (a.cfg.sw_on, a.cfg.sw_skip.clone(), combo)
     })
+}
+
+/// Для страницы: (опечатки, мелочи).
+pub(crate) fn sw_opts() -> Option<(bool, bool)> {
+    with_app(|a| (a.cfg.sw_typos, a.cfg.sw_auto))
+}
+
+/// Включить или выключить опечатки (`auto` = false) или мелочи (`auto` = true).
+pub(crate) fn sw_set_opt(auto: bool, on: bool) {
+    with_app(|a| {
+        if auto {
+            a.cfg.sw_auto = on;
+        } else {
+            a.cfg.sw_typos = on;
+        }
+        a.cfg.save();
+        a.sync_switcher();
+    });
 }
 
 pub(crate) fn sw_set_on(on: bool) {

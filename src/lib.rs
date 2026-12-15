@@ -53,6 +53,7 @@ pub mod text;
 pub mod tgweather;
 pub mod tips;
 pub mod toys;
+pub mod typo;
 pub mod updates;
 pub mod upgrade;
 pub mod watch;

@@ -6,6 +6,7 @@ impl Home {
     pub(in crate::home) fn refresh_switch(&mut self) {
         if let Some(st) = crate::app::sw_state() {
             self.sw = st;
+            self.sw_opts = crate::app::sw_opts().unwrap_or(self.sw_opts);
             self.sw_seen = crate::switcher::seen();
         }
     }
@@ -14,7 +15,7 @@ impl Home {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let mut y = self.header(c, x0, "Мяу-свитчер", "Котик замечает текст в неправильной раскладке и исправляет его по Tab.");
+        let mut y = self.header(c, x0, "Мяу-свитчер", "Котик замечает неправильную раскладку и опечатки и исправляет их по Tab.");
         let (gap, pad) = (p(14), p(16));
         let tw = cw - 2 * pad;
         let (small, body) = (self.fonts.small, self.fonts.body);
@@ -48,6 +49,31 @@ impl Home {
             self.button(c, x0 + pad, yy, p(200), p(30), "Языки в Параметрах", false, Hit::SwLang);
         }
         y += h1 + gap;
+
+        // опечатки и мелочи
+        let rows = [
+            (Hit::SwTypos, "Опечатки", "«приет» → у курсора лапка «Tab → привет». Вариант — из словаря Windows.", self.sw_opts.0),
+            (Hit::SwAuto, "Мелочи — сразу, без лапки", "Пробел после запятой, заглавная после точки, «i» → «I», тире вместо дефиса и опечатки, где вариант один («recieve» → «receive»).", self.sw_opts.1),
+        ];
+        let sw_w = tw - p(60);
+        let hs: Vec<i32> = rows.iter().map(|r| p(44) + para_h(r.2, small, sw_w)).collect();
+        let h_t: i32 = hs.iter().sum();
+        card(c, &self.pal, x0, y, cw, h_t, dpi);
+        let mut ry = y;
+        for (i, (hit, title, sub, val)) in rows.into_iter().enumerate() {
+            let rh = hs[i];
+            if i > 0 {
+                c.fill_rect(x0 + pad, ry, tw, 1, self.pal.border);
+            }
+            if self.hit(x0, ry, cw, rh, hit) {
+                c.round_rect(x0 + 1, ry + 1, cw - 2, rh - 2, p(11) as f32, self.pal.hover);
+            }
+            text(c, title, self.fonts.bold, x0 + pad, ry + p(12), if on { self.pal.text } else { self.pal.sub });
+            para(c, sub, small, x0 + pad, ry + p(34), sw_w, self.pal.sub);
+            self.switch(c, x0 + cw - pad - p(44), ry + (rh - p(24)) / 2, val && on);
+            ry += rh;
+        }
+        y += h_t + gap;
 
         // выделенный текст
         let capture = self.key_capture && self.capture_sw;

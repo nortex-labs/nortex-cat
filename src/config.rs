@@ -95,6 +95,9 @@ pub struct Config {
     pub upd_seen: String,
     /// Мяу-свитчер: включён ли, программы-исключения (имя exe), сочетание для выделенного.
     pub sw_on: bool,
+    /// Лапка с вариантом для опечаток; мелочи (пробелы, заглавные, «i» → «I») — сразу.
+    pub sw_typos: bool,
+    pub sw_auto: bool,
     pub sw_skip: Vec<String>,
     pub sw_hotkey: String,
     /// Котик мяукает сам (Claude закончил, ждёт, ошибка, важное о ПК) вместо сигналов Windows.
@@ -403,6 +406,8 @@ impl Config {
             upd_auto: v["upd_auto"].as_bool().unwrap_or(true),
             upd_seen: v["upd_seen"].as_str().unwrap_or("").to_string(),
             sw_on: v["sw_on"].as_bool().unwrap_or(true),
+            sw_typos: v["sw_typos"].as_bool().unwrap_or(true),
+            sw_auto: v["sw_auto"].as_bool().unwrap_or(false),
             sw_skip: v["sw_skip"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             sw_hotkey: v["sw_hotkey"]
                 .as_str()
@@ -486,6 +491,8 @@ impl Config {
             "upd_auto": self.upd_auto,
             "upd_seen": self.upd_seen,
             "sw_on": self.sw_on,
+            "sw_typos": self.sw_typos,
+            "sw_auto": self.sw_auto,
             "sw_skip": self.sw_skip,
             "sw_hotkey": self.sw_hotkey,
             "cat_voice": self.cat_voice,

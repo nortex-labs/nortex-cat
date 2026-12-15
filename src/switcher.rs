@@ -4,6 +4,11 @@
 //! и переключает раскладку. В остальное время Tab работает как обычно.
 //! Выделенный текст переводится в другую раскладку своим сочетанием клавиш.
 //!
+//! Опечатки: слово, которого нет в словаре, — у курсора лапка «Tab → привет»
+//! (вариант берётся из того же словаря Windows). По желанию котик сам правит
+//! мелочи (пробел после запятой, заглавную после точки, «i» → «I», тире)
+//! и опечатки, где вариант один и очевиден («recieve» → «receive»).
+//!
 //! Как узнаём: каждое законченное слово проверяем словарями проверки
 //! орфографии Windows. В своей раскладке не слово, а в другой — слово:
 //! значит, раскладка не та.
@@ -182,6 +187,22 @@ type IsSupported = unsafe extern "system" fn(*mut c_void, *const u16, *mut i32) 
 type CreateChecker = unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32;
 type Check = unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32;
 type Next = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+type Suggest = unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32;
+type EnumNext = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16, *mut u32) -> i32;
+
+/// Строка от COM: прочитать и освободить.
+unsafe fn take_wstr(p: *mut u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut n = 0;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+    windows_sys::Win32::System::Com::CoTaskMemFree(p as _);
+    s
+}
 
 unsafe fn method<T: Copy>(obj: *mut c_void, slot: usize) -> T {
     let vtbl = *(obj as *const *const usize);
@@ -235,13 +256,39 @@ impl Speller {
         }
     }
 
-    /// Слово правильное в этом языке.
-    fn ok(&mut self, lang: Lang, word: &str) -> bool {
+    fn checker(&mut self, lang: Lang) -> *mut c_void {
         self.used = Instant::now();
-        let c = match lang {
+        match lang {
             Lang::Ru => self.ru,
             Lang::En => self.en,
-        };
+        }
+    }
+
+    /// Варианты исправления от Windows (до пяти).
+    fn suggest(&mut self, lang: Lang, word: &str) -> Vec<String> {
+        let c = self.checker(lang);
+        let w = wide(word);
+        let mut out = Vec::new();
+        unsafe {
+            let mut e: *mut c_void = null_mut();
+            if method::<Suggest>(c, 5)(c, w.as_ptr(), &mut e) < 0 || e.is_null() {
+                return out;
+            }
+            while out.len() < 5 {
+                let (mut s, mut got) = (null_mut(), 0u32);
+                if method::<EnumNext>(e, 3)(e, 1, &mut s, &mut got) != 0 || got == 0 {
+                    break;
+                }
+                out.push(take_wstr(s));
+            }
+            release(e);
+        }
+        out
+    }
+
+    /// Слово правильное в этом языке.
+    fn ok(&mut self, lang: Lang, word: &str) -> bool {
+        let c = self.checker(lang);
         let w = wide(word);
         unsafe {
             let mut errs: *mut c_void = null_mut();
@@ -332,6 +379,10 @@ pub fn judge(typed: &str, lang: Lang, mut ok: impl FnMut(Lang, &str) -> bool) ->
 // ---------------------------------------------------------------- снаружи
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// Лапка с вариантом для опечаток.
+static TYPOS: AtomicBool = AtomicBool::new(false);
+/// Мелочи и уверенные замены — сразу, без лапки.
+static AUTO: AtomicBool = AtomicBool::new(false);
 /// «Кошачья неделя» считает нажатия, клики и путь мыши — перехват нужен и без свитчера.
 static COUNT: AtomicBool = AtomicBool::new(false);
 static KEYS_N: AtomicU64 = AtomicU64::new(0);
@@ -364,7 +415,7 @@ static HOTKEY_OK: AtomicU32 = AtomicU32::new(0);
 /// Где появлялась лапка: (exe, сколько раз).
 static SEEN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// Нажатия в текущем поле.
-static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, run: None, odd: None, gen: 0 });
+static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, chain: Chain::NEW, typo: None, gen: 0 });
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -381,6 +432,8 @@ const T_WATCH: usize = 3;
 const HOTKEY_ID: i32 = 7;
 /// Лапка висит столько, если не нажать Tab.
 const PAW_FOR: u32 = 12000;
+/// Лапка с опечаткой — короче: незнакомые слова (имена, сленг) бывают часто, а Tab пока занят.
+const TYPO_FOR: u32 = 6000;
 /// Словари выгружаются, если долго не нужны.
 const SPELLER_IDLE: Duration = Duration::from_secs(180);
 
@@ -419,8 +472,10 @@ fn later(a: u32, b: u32, ms: u32) -> bool {
 }
 
 /// Настройки: включён ли, программы-исключения, сочетание для выделенного.
-pub fn configure(on: bool, skip: &[String], hotkey: Option<crate::keys::Combo>) {
+pub fn configure(on: bool, typos: bool, auto: bool, skip: &[String], hotkey: Option<crate::keys::Combo>) {
     ON.store(on, Ordering::Relaxed);
+    TYPOS.store(typos, Ordering::Relaxed);
+    AUTO.store(auto, Ordering::Relaxed);
     *lock(&SKIP) = skip.iter().map(|s| s.to_lowercase()).collect();
     *lock(&HOTKEY) = hotkey;
     post(&HOOK_THREAD, M_CONFIG);
@@ -493,7 +548,7 @@ impl Key {
 }
 
 /// Цепочка слов в неправильной раскладке: откуда, в какую раскладку надо, сколько букв, самое длинное слово.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Run {
     start: usize,
     to: Lang,
@@ -501,15 +556,130 @@ struct Run {
     longest: usize,
 }
 
+impl Run {
+    /// Хватит, чтобы показать лапку: не одно короткое слово.
+    fn ready(&self) -> bool {
+        self.letters >= 4 && self.longest >= 3
+    }
+}
+
+/// Однобуквенное слово: в другой раскладке оно слово («b» → «и», «z» → «я»)
+/// или нет («a» → «ф»). Знаки и цифры — ни то ни другое.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShortKind {
+    Word,
+    NotWord,
+    Sign,
+}
+
+/// Однобуквенные слова, которые часто пишут перед словом в неправильной раскладке.
+fn short_kind(typed: &str, lang: Lang) -> ShortKind {
+    let conv = convert(typed, lang);
+    let conv = trim_word(&conv).to_lowercase();
+    if !conv.chars().any(|c| c.is_alphabetic()) {
+        return ShortKind::Sign;
+    }
+    let words: &[&str] = match lang.other() {
+        Lang::Ru => &["а", "в", "и", "к", "о", "с", "у", "я", "ж"],
+        Lang::En => &["a", "i"],
+    };
+    if words.contains(&conv.as_str()) {
+        ShortKind::Word
+    } else {
+        ShortKind::NotWord
+    }
+}
+
+/// Что накопилось из слов в текущем поле.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Chain {
+    /// Цепочка слов в неправильной раскладке.
+    run: Option<Run>,
+    /// Начало непонятных слов (опечаток) перед цепочкой: войдут в исправление,
+    /// если следом пойдут слова в неправильной раскладке.
+    odd: Option<usize>,
+    /// Начало однобуквенных слов перед цепочкой («Steam b gjbuhfq» — «b» это «и»):
+    /// сами по себе ничего не решают, но исправляются вместе с цепочкой.
+    short: Option<usize>,
+}
+
+impl Chain {
+    const NEW: Chain = Chain { run: None, odd: None, short: None };
+
+    fn clear(&mut self) {
+        *self = Chain::NEW;
+    }
+
+    /// Стёрли буквы до `len`: всё, что начиналось дальше, забыть.
+    fn cut(&mut self, len: usize) {
+        if self.run.is_some_and(|r| r.start > len) {
+            self.run = None;
+        }
+        if self.odd.is_some_and(|s| s > len) {
+            self.odd = None;
+        }
+        if self.short.is_some_and(|s| s > len) {
+            self.short = None;
+        }
+    }
+
+    /// Ещё одно законченное слово (с `start`, `letters` букв).
+    fn step(&mut self, v: Verdict, start: usize, letters: usize, short: ShortKind) {
+        match v {
+            Verdict::Wrong(to) => {
+                let r = match self.run {
+                    Some(r) if r.to == to => r,
+                    _ => {
+                        let from = [self.odd, self.short].into_iter().flatten().min().unwrap_or(start);
+                        Run { start: from, to, letters: 0, longest: 0 }
+                    }
+                };
+                self.run = Some(Run { letters: r.letters + letters, longest: r.longest.max(letters), ..r });
+                self.odd = None;
+                self.short = None;
+            }
+            // опечатка или сленг посреди неправильной раскладки — цепочка продолжается
+            Verdict::Odd => {
+                if self.run.is_none() && self.odd.is_none() {
+                    self.odd = Some(start);
+                }
+            }
+            Verdict::Short => match short {
+                ShortKind::Word => {
+                    if self.run.is_none() && self.short.is_none() {
+                        self.short = Some(start);
+                    }
+                }
+                // «a», «I» — слово в своей раскладке: что было до него, не трогаем
+                ShortKind::NotWord => {
+                    if self.run.is_none() {
+                        self.short = None;
+                    }
+                }
+                ShortKind::Sign => {}
+            },
+            Verdict::Right | Verdict::Unknown => self.clear(),
+        }
+    }
+}
+
+/// Замена в поле: `len` нажатий с `start` (там набрано `was`) — на `text`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Swap {
+    start: usize,
+    len: usize,
+    was: String,
+    text: String,
+}
+
 struct Buf {
     keys: Vec<Key>,
     /// Активное окно (как число — чтобы жить в static).
     fg: usize,
     caps: bool,
-    run: Option<Run>,
-    /// Начало непонятных слов (опечаток) перед цепочкой: войдут в исправление,
-    /// если следом пойдут слова в неправильной раскладке.
-    odd: Option<usize>,
+    chain: Chain,
+    /// Опечатка в последнем слове: что предложено на лапке.
+    typo: Option<Swap>,
     /// Растёт при каждом сбросе: рабочий поток так видит, что его слово устарело.
     gen: u64,
 }
@@ -517,8 +687,8 @@ struct Buf {
 impl Buf {
     fn reset(&mut self) {
         self.keys.clear();
-        self.run = None;
-        self.odd = None;
+        self.chain.clear();
+        self.typo = None;
         self.gen += 1;
         if PAW.load(Ordering::Relaxed) {
             post(&WORK_THREAD, M_HIDE);
@@ -547,11 +717,9 @@ impl Buf {
         }
         if vk == VK_BACK as u32 {
             self.keys.pop();
-            if self.run.is_some_and(|r| r.start > self.keys.len()) {
-                self.run = None;
-            }
-            if self.odd.is_some_and(|s| s > self.keys.len()) {
-                self.odd = None;
+            self.chain.cut(self.keys.len());
+            if self.typo.as_ref().is_some_and(|t| t.start + t.len > self.keys.len()) {
+                self.typo = None;
             }
             return;
         }
@@ -569,8 +737,8 @@ impl Buf {
         let shift = down(VK_SHIFT) ^ (letter && self.caps);
         if self.keys.len() >= 300 {
             self.keys.drain(..100);
-            self.run = None;
-            self.odd = None;
+            self.chain.clear();
+            self.typo = None;
         }
         self.keys.push(Key { vk: vk8, shift, lang });
         if vk8 == b' ' {
@@ -621,9 +789,11 @@ fn with_work<R>(f: impl FnOnce(&mut Work) -> R) -> Option<R> {
 impl Work {
     /// Слово закончено — проверить словарём (без блокировки нажатий).
     fn on_word(&mut self) {
-        let (gen, fg, word) = {
+        let (gen, fg, word, prev) = {
             let b = lock(&BUF);
-            (b.gen, b.fg as HWND, b.last_word())
+            let w = b.last_word();
+            let prev: String = w.as_ref().map(|w| b.keys[..w.0].iter().map(|k| k.ch()).collect()).unwrap_or_default();
+            (b.gen, b.fg as HWND, w, prev)
         };
         let Some((start, word, lang)) = word else { return };
         if self.speller.is_none() {
@@ -633,38 +803,64 @@ impl Work {
         let Some(sp) = self.speller.as_mut() else { return };
         let v = judge(&word, lang, |l, w| sp.ok(l, w));
         let letters = trim_word(&word).chars().count();
+        let short = short_kind(&word, lang);
         let run = {
             let mut b = lock(&BUF);
             if b.gen != gen {
                 return; // пока проверяли, поле сменилось
             }
-            match v {
-                Verdict::Wrong(to) => {
-                    let r = match b.run {
-                        Some(r) if r.to == to => r,
-                        _ => Run { start: b.odd.unwrap_or(start), to, letters: 0, longest: 0 },
-                    };
-                    b.run = Some(Run { letters: r.letters + letters, longest: r.longest.max(letters), ..r });
-                    b.odd = None;
+            b.chain.step(v, start, letters, short);
+            b.typo = None;
+            b.chain.run
+        };
+        let len = word.chars().count();
+        let swap = |back: usize, text: String| -> Swap {
+            let was: String = prev.chars().skip(start - back).chain(word.chars()).collect();
+            Swap { start: start - back, len: len + back, was, text }
+        };
+        // опечатки и мелочи — только когда с раскладкой всё в порядке
+        let mut typo = None;
+        if run.is_none() {
+            let (pre, core, post) = crate::typo::split(&word);
+            // не слово; «сабака» — Unknown: в другой раскладке там знаки («cf,frf»)
+            let typo_like = matches!(v, Verdict::Odd | Verdict::Unknown);
+            if AUTO.load(Ordering::Relaxed) {
+                let mut fix = crate::typo::tidy(&prev, &word, lang, |l, w| sp.ok(l, w)).map(|(back, t)| swap(back, t));
+                if fix.is_none() && typo_like && crate::typo::candidate(core, lang) {
+                    let options = sp.suggest(lang, core);
+                    fix = crate::typo::sure(core, &options).map(|r| swap(0, format!("{pre}{r}{post}")));
                 }
-                // опечатка или сленг посреди неправильной раскладки — цепочка продолжается
-                Verdict::Odd => {
-                    if b.run.is_none() && b.odd.is_none() {
-                        b.odd = Some(start);
+                if let Some(f) = fix {
+                    if may_show(fg) {
+                        self.replace(gen, f);
                     }
-                }
-                Verdict::Short => {}
-                Verdict::Right | Verdict::Unknown => {
-                    b.run = None;
-                    b.odd = None;
+                    return;
                 }
             }
-            b.run
-        };
+            if TYPOS.load(Ordering::Relaxed) && typo_like && crate::typo::candidate(core, lang) {
+                let options = sp.suggest(lang, core);
+                if let Some(r) = crate::typo::pick(core, &options) {
+                    typo = Some((swap(0, format!("{pre}{r}{post}")), r));
+                }
+            }
+        }
+        if let Some((t, r)) = typo {
+            {
+                let mut b = lock(&BUF);
+                if b.gen != gen {
+                    return;
+                }
+                b.typo = Some(t);
+            }
+            if may_show(fg) {
+                self.show(fg, &format!("Tab → {r}"), TYPO_FOR);
+            }
+            return;
+        }
         match run {
-            Some(r) if r.letters >= 4 && r.longest >= 3 => {
+            Some(r) if r.ready() => {
                 if may_show(fg) {
-                    self.show(fg);
+                    self.show(fg, "Tab", PAW_FOR);
                 }
             }
             None if PAW.load(Ordering::Relaxed) => self.hide(),
@@ -672,7 +868,38 @@ impl Work {
         }
     }
 
-    fn show(&mut self, fg: HWND) {
+    /// Заменить набранное: стереть от начала замены до курсора, напечатать новое
+    /// и то, что успели набрать после. Набранное за это время не потеряется:
+    /// нажатия пользователя перехват видит раньше, чем наши.
+    fn replace(&mut self, gen: u64, sw: Swap) {
+        self.hide();
+        let mut b = lock(&BUF);
+        if b.gen != gen || b.keys.len() < sw.start + sw.len {
+            return;
+        }
+        let cur: String = b.keys[sw.start..sw.start + sw.len].iter().map(|k| k.ch()).collect();
+        if cur != sw.was {
+            return; // слово успели поправить
+        }
+        let rest: String = b.keys[sw.start + sw.len..].iter().map(|k| k.ch()).collect();
+        let erase = b.keys.len() - sw.start;
+        b.keys.clear();
+        b.chain.clear();
+        b.typo = None;
+        b.gen += 1;
+        let mut inputs: Vec<INPUT> = Vec::new();
+        for _ in 0..erase {
+            inputs.push(vk_input(VK_BACK, false));
+            inputs.push(vk_input(VK_BACK, true));
+        }
+        push_text(&mut inputs, &format!("{}{rest}", sw.text));
+        // под замком: новое нажатие не встрянет между снимком и заменой
+        send(&inputs);
+        drop(b);
+        note_main(NOTE_FIXED);
+    }
+
+    fn show(&mut self, fg: HWND, label: &str, ms: u32) {
         let was = PAW.swap(true, Ordering::Relaxed);
         if !was {
             let exe = fg_exe(fg);
@@ -684,8 +911,8 @@ impl Work {
             drop(seen);
             note_main(NOTE_PAW);
         }
-        self.draw_paw(fg);
-        unsafe { SetTimer(self.paw, T_HIDE, PAW_FOR, None) };
+        self.draw_paw(fg, label);
+        unsafe { SetTimer(self.paw, T_HIDE, ms, None) };
     }
 
     fn hide(&mut self) {
@@ -701,8 +928,15 @@ impl Work {
         self.hide();
         let (seg, to, fg) = {
             let mut b = lock(&BUF);
-            let Some(r) = b.run.take() else { return };
-            b.odd = None;
+            let Some(r) = b.chain.run else {
+                let (gen, typo) = (b.gen, b.typo.take());
+                drop(b);
+                if let Some(t) = typo {
+                    self.replace(gen, t);
+                }
+                return;
+            };
+            b.chain.clear();
             let seg: Vec<Key> = b.keys.get(r.start..).map(|s| s.to_vec()).unwrap_or_default();
             let fg = b.fg as HWND;
             b.keys.clear();
@@ -724,16 +958,16 @@ impl Work {
         note_main(NOTE_FIXED);
     }
 
-    fn draw_paw(&mut self, fg: HWND) {
+    fn draw_paw(&mut self, fg: HWND, label: &str) {
         let (x, y, dpi) = caret_pos(fg);
         let p = |v: i32| px(v, dpi);
-        let (w, h) = (p(64), p(26));
+        let f = font_face("Segoe UI Variable Text", p(13), 700, false);
+        let m = render(label, f, 1000);
+        unsafe { DeleteObject(f as _) };
+        let (w, h) = (p(64).max(p(26) + m.w + p(12)), p(26));
         let mut c = Canvas::new(w, h, 0);
         c.round_rect(0, 0, w, h, (h / 2) as f32, 0xEE2B_2420);
         c.paw(p(14) as f32, (h / 2 + p(1)) as f32, p(15) as f32, 0xFFF0_8A4B);
-        let f = font_face("Segoe UI Variable Text", p(13), 700, false);
-        let m = render("Tab", f, 1000);
-        unsafe { DeleteObject(f as _) };
         c.mask(&m, p(26), (h - m.h) / 2, 0xFFFF_FFFF);
         if let Some(s) = ensure_surface(&mut self.surface, w, h) {
             s.load(&c);
@@ -1339,6 +1573,86 @@ mod tests {
         }
         for w in "hello, world don't (test) it's am".split(' ') {
             assert_eq!(judge(w, Lang::En, |l, x| sp.ok(l, x)), Verdict::Right, "{w}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    /// Набрать фразу в раскладке `lang` и посмотреть, что напечатает лапка (None — лапки нет).
+    fn type_phrase(phrase: &str, lang: Lang, ok: &mut impl FnMut(Lang, &str) -> bool) -> Option<String> {
+        let mut text = String::new();
+        let mut ch = Chain::NEW;
+        for w in phrase.split(' ') {
+            let start = text.chars().count();
+            text.push_str(w);
+            text.push(' ');
+            let v = judge(w, lang, &mut *ok);
+            ch.step(v, start, trim_word(w).chars().count(), short_kind(w, lang));
+        }
+        let r = ch.run.filter(|r| r.ready())?;
+        let head: String = text.chars().take(r.start).collect();
+        let tail: String = text.chars().skip(r.start).collect();
+        Some(format!("{head}{}", convert(&tail, lang)).trim_end().to_string())
+    }
+
+    #[test]
+    fn short_words_join_the_run() {
+        let mut dict = |l: Lang, w: &str| match l {
+            Lang::Ru => ["поиграй", "привет", "пойду", "сделай", "как", "дела"].contains(&w.to_lowercase().as_str()),
+            Lang::En => ["steam", "claude", "a", "i", "open"].contains(&w.to_lowercase().as_str()),
+        };
+        assert_eq!(type_phrase("Steam b gjbuhfq", Lang::En, &mut dict).as_deref(), Some("Steam и поиграй"));
+        assert_eq!(type_phrase("Claude z gjqle", Lang::En, &mut dict).as_deref(), Some("Claude я пойду"));
+        assert_eq!(type_phrase("Claude ghbdtn", Lang::En, &mut dict).as_deref(), Some("Claude привет"));
+        // «a» — английское слово: не трогаем
+        assert_eq!(type_phrase("open a ghbdtn", Lang::En, &mut dict).as_deref(), Some("open a привет"));
+        assert_eq!(type_phrase("b", Lang::En, &mut dict), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_typos() {
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
+        let mut sp = Speller::new().expect("словари Windows");
+        for (lang, w) in [(Lang::Ru, "приет"), (Lang::Ru, "зделать"), (Lang::Ru, "Првиет"), (Lang::Ru, "сабака"), (Lang::Ru, "пожалуста"),
+            (Lang::En, "alot"), (Lang::En, "teh"), (Lang::En, "recieve"), (Lang::En, "definately"), (Lang::Ru, "кек"), (Lang::En, "ghjlevnfm")] {
+            let v = judge(w, lang, |l, x| sp.ok(l, x));
+            let sug = sp.suggest(lang, w);
+            println!("{w:12} {v:?} sure={:?} pick={:?} all={sug:?}", crate::typo::sure(w, &sug), crate::typo::pick(w, &sug));
+            let want = match w {
+                "приет" | "Првиет" => Some("привет"),
+                "зделать" => Some("сделать"),
+                "сабака" => Some("собака"),
+                "alot" => Some("a lot"),
+                "teh" => Some("the"),
+                "recieve" => Some("receive"),
+                "ghjlevnfm" => None,
+                _ => continue,
+            };
+            assert_eq!(crate::typo::pick(w, &sug).map(|x| x.to_lowercase()).as_deref(), want, "{w}");
+            assert!(matches!(v, Verdict::Odd | Verdict::Unknown), "{w}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_english_word_before() {
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
+        let mut sp = Speller::new().expect("словари Windows");
+        let mut ok = |l: Lang, w: &str| sp.ok(l, w);
+        for (typed, want) in [
+            ("Steam b gjbuhfq", "Steam и поиграй"),
+            ("Claude ghbdtn rfr ltkf", "Claude привет как дела"),
+            ("YouTube z gjcvjnh. dbltj", "YouTube я посмотрю видео"),
+            ("Windows c yjdjq dthcbtq", "Windows с новой версией"),
+            ("GitHub r ntkt", "GitHub к теле"),
+            ("Discord yt hf,jnftn", "Discord не работает"),
+        ] {
+            let got = type_phrase(typed, Lang::En, &mut ok);
+            assert_eq!(got.as_deref(), Some(want), "{typed}");
         }
     }
 }
