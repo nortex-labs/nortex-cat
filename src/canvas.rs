@@ -173,6 +173,38 @@ impl Canvas {
         }
     }
 
+    /// Кусок кольца с прямыми краями: от доли `start` до `start + frac` (0…1, от 12 часов по часовой).
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc_seg(&mut self, cx: f32, cy: f32, r: f32, t: f32, start: f32, frac: f32, c: u32) {
+        if frac <= 0.0 || r <= 0.0 {
+            return;
+        }
+        let tau = std::f32::consts::TAU;
+        let (a0, a1) = (start * tau, (start + frac).min(1.0) * tau);
+        let ht = t / 2.0;
+        let ext = r + ht + 1.0;
+        for y in ((cy - ext).floor() as i32).max(0)..((cy + ext).ceil() as i32).min(self.h) {
+            for x in ((cx - ext).floor() as i32).max(0)..((cx + ext).ceil() as i32).min(self.w) {
+                let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let len = (px * px + py * py).sqrt();
+                let radial = (ht - (len - r).abs() + 0.5).clamp(0.0, 1.0);
+                if radial <= 0.0 {
+                    continue;
+                }
+                let mut a = px.atan2(-py);
+                if a < 0.0 {
+                    a += tau;
+                }
+                // края по касательной: расстояние в пикселях до границы куска
+                let edge = ((a - a0).min(a1 - a) * len + 0.5).clamp(0.0, 1.0);
+                let cov = radial * edge;
+                if cov > 0.0 {
+                    self.blend(x, y, c, (cov * 255.0) as u32);
+                }
+            }
+        }
+    }
+
     /// Сглаженный эллипс с центром (cx, cy).
     pub fn ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: u32) {
         if rx <= 0.0 || ry <= 0.0 {
