@@ -1,25 +1,48 @@
 //! Магазин игрушек: включить или выключить то, что не входит в основу котика.
 
 use crate::home::*;
-use crate::toys::SHELVES;
+use crate::toys::{Shelf, SHELVES};
+use super::meter::alpha;
+
+/// Коротко для плитки; целиком — подсказкой при наведении.
+fn short(t: &Shelf) -> &'static str {
+    match t.code {
+        "litter" => "Чистит мусор: корзина, временные файлы, старое в «Загрузках»",
+        "health" => "Ищет беды с доказательствами и прожорливые программы",
+        "care" => "Обновляет программы и советует, что поменять в Windows",
+        "eye" => "Окошко поверх игр: кадры, температура, загрузка",
+        "week" => "Статистика за неделю: время, нажатия, километры мышкой",
+        "switch" => "Сам исправляет «ghbdtn» на «привет»",
+        "tools" => "Пипетка, текст с экрана, яркость и другие мелочи",
+        "player" => "Что играет — на панели задач, с визуализатором",
+        "ears" => "Громкость каждой программы и быстрый выбор наушников",
+        "tg" => "Котик пишет на телефон: звонки, Claude, беды компьютера",
+        "claude" => "Показывает, что делает Claude, Codex, Gemini",
+        _ => t.about,
+    }
+}
 
 impl Home {
     pub(in crate::home) fn shop_page(&mut self, c: &mut Canvas) -> i32 {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let y0 = self.header(c, x0, "Магазин игрушек", "Котик умеет больше. Включи то, что нужно: выключенная игрушка не работает и не тратит ресурсы.");
+        let y0 = self.header(c, x0, "Магазин игрушек", "Включи то, что нужно: выключенная игрушка не работает и не тратит ресурсы");
         let toys = crate::toys::current();
-        let gap = p(14);
-        let pad = p(16);
-        let w2 = (cw - gap) / 2;
-        let text_w2 = w2 - 2 * pad - p(44);
+        let gap = p(12);
+        let pad = p(18);
         // высота ряда — по самому длинному описанию в ряду
         // поиск и категории
         let fw = cw;
-        c.round_rect(x0, y0, fw, p(40), p(10) as f32, self.pal.track);
+        c.round_rect(x0, y0, fw, p(40), p(12) as f32, self.pal.track);
+        c.round_stroke(x0, y0, fw, p(40), p(12) as f32, 1.0, self.pal.border);
+        // лупа
+        let (mx, my) = (x0 + p(20), y0 + p(18));
+        c.arc(mx as f32, my as f32, p(6) as f32, p(2) as f32, 1.0, self.pal.sub);
+        let (a0, a1, d) = ((mx + p(4)) as f32, (mx + p(10)) as f32, p(1) as f32);
+        c.poly(&[(a0 - d, a0 - d + (my - mx) as f32 + d * 2.0), (a0 + d, a0 - d + (my - mx) as f32), (a1 + d, a1 - d + (my - mx) as f32 + d * 2.0), (a1 - d, a1 + d + (my - mx) as f32)], self.pal.sub);
         let eh = p(22);
-        self.edit_want = (x0 + p(14), y0 + (p(40) - eh) / 2, fw - p(28), eh);
+        self.edit_want = (x0 + p(38), y0 + (p(40) - eh) / 2, fw - p(52), eh);
         let q = if self.edit.is_null() {
             String::new()
         } else {
@@ -59,32 +82,55 @@ impl Home {
         let mut y = ty + p(48);
         if list.is_empty() {
             let msg = if q.is_empty() { "Тут пока пусто".to_string() } else { format!("Не нашёл «{q}». Попробуй другое слово или «Все».") };
-            text(c, &msg, self.fonts.body, x0, y, self.pal.sub);
-            return y + p(30);
+            let h = p(60);
+            card(c, &self.pal, x0, y, cw, h, dpi);
+            text_w(c, &msg, self.fonts.body, x0 + pad, y + p(20), cw - 2 * pad, self.pal.sub);
+            return y + h;
         }
-        for row in list.chunks(2) {
-            let h = row.iter().map(|t| p(56) + para_h(t.1.about, self.fonts.small, text_w2)).max().unwrap_or(0) + p(54);
+        // плитки: 4 в ряд, уже — по 3 или 2
+        let cols = if cw >= p(900) { 4 } else if cw >= p(640) { 3 } else { 2 };
+        let tw = (cw - gap * (cols - 1)) / cols;
+        let inner = tw - 2 * pad;
+        let ib = p(48);
+        let small = self.fonts.small;
+        for row in list.chunks(cols as usize) {
+            let h = row.iter().map(|t| pad + ib + p(14) + p(24) + para_h(short(t.1), small, inner) + p(14) + p(16) + pad).max().unwrap_or(0).max(p(190));
             for (i, &(n, t)) in row.iter().enumerate() {
-                let x = x0 + i as i32 * (w2 + gap);
+                let x = x0 + i as i32 * (tw + gap);
                 let on = t.on(&toys);
-                card(c, &self.pal, x, y, w2, h, self.dpi);
-                if on {
-                    c.round_rect(x + 1, y + 1, w2 - 2, h - 2, p(11) as f32, self.pal.accent_soft);
-                }
-                self.toy_icon(c, t.icon, x + pad + p(14), y + pad + p(14));
-                text(c, t.name, self.fonts.bold, x + pad + p(40), y + pad + p(4), self.pal.text);
-                para(c, t.about, self.fonts.small, x + pad + p(40), y + pad + p(30), text_w2, self.pal.sub);
-                // переключатель, как на остальных страницах: нажал — включил, ещё раз — выключил
-                let (sx, sy) = (x + pad + p(40), y + h - pad - p(28));
+                let col = neon(tab_color(t.icon), self.light, self.look.1 == 1);
                 let what = Hit::Shelf(n as u8, !on);
-                let hot = self.hit(sx - p(4), sy - p(6), p(170), p(36), what);
-                self.switch(c, sx, sy, on);
-                let (label, col) = match (on, hot) {
-                    (true, _) => ("Включено", self.pal.accent),
-                    (false, true) => ("Включить", self.pal.text),
-                    (false, false) => ("Выключено", self.pal.sub),
-                };
-                text(c, label, if on { self.fonts.bold } else { self.fonts.body }, sx + p(54), sy + p(2), col);
+                let hot = self.hit(x, y, tw, h, what);
+                card(c, &self.pal, x, y, tw, h, dpi);
+                let r = p(14) as f32;
+                if hot {
+                    c.round_rect(x + 1, y + 1, tw - 2, h - 2, r, self.pal.hover);
+                }
+                if on {
+                    c.round_stroke(x, y, tw, h, r, 1.0, alpha(col, 0x73));
+                } else if hot {
+                    c.round_stroke(x, y, tw, h, r, 1.0, alpha(self.pal.accent, 0x50));
+                }
+                let (bx, by) = (x + pad, y + pad);
+                if on {
+                    c.glow(bx, by, ib, ib, r, p(10), alpha(col, 0x30));
+                    c.round_rect(bx, by, ib, ib, r, alpha(col, 0x24));
+                    c.round_stroke(bx, by, ib, ib, r, 1.0, alpha(col, 0x80));
+                } else {
+                    c.round_rect(bx, by, ib, ib, r, self.pal.track);
+                    c.round_stroke(bx, by, ib, ib, r, 1.0, self.pal.border);
+                }
+                self.toy_icon(c, t.icon, bx + ib / 2, by + ib / 2);
+                self.switch(c, x + tw - pad - p(44), by, on);
+                let mut ty2 = by + ib + p(14);
+                text_w(c, t.name, self.fonts.bold, x + pad, ty2, inner, self.pal.text);
+                ty2 += p(24);
+                para(c, short(t), small, x + pad, ty2, inner, self.pal.sub);
+                let tag = crate::toys::TAGS[t.tag];
+                text_w(c, tag, small, x + pad, y + h - pad - p(16), inner, if on { col } else { alpha(self.pal.sub, 0xA0) });
+                if hot {
+                    self.tip = Some((x + tw, y + h / 2, t.about.to_string()));
+                }
             }
             y += h + gap;
         }
