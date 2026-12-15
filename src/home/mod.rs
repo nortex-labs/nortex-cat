@@ -385,7 +385,6 @@ struct Pal {
     hover: u32,
     warn: u32,
     bad: u32,
-    screen: u32,
 }
 
 /// Палитра страницы: тёмная или светлая основа и неон вкладки как акцент.
@@ -412,7 +411,6 @@ fn base_palette(light: bool) -> Pal {
             hover: 0x0F000000,
             warn: 0xFFB07400,
             bad: 0xFFD2383A,
-            screen: 0xFF3A4654,
         }
     } else {
         Pal {
@@ -429,7 +427,6 @@ fn base_palette(light: bool) -> Pal {
             hover: 0x12FFFFFF,
             warn: 0xFFFFB547,
             bad: 0xFFFF5C5C,
-            screen: 0xFF1D2026,
         }
     }
 }
@@ -1374,19 +1371,6 @@ impl Home {
         text_c(c, label, if on { self.fonts.bold } else { self.fonts.body }, x + w / 2, y + h / 2, fg);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// «подпись [−] значение [+]»; `vw` — место под значение. Возвращает ширину.
-    fn stepper(&mut self, c: &mut Canvas, x: i32, y: i32, label: &str, value: &str, vw: i32, minus: Hit, plus: Hit) -> i32 {
-        let dpi = self.dpi;
-        let p = move |v: i32| px(v, dpi);
-        let (lw, _) = text(c, label, self.fonts.small, x, y + p(6), self.pal.sub);
-        let bx = x + lw + p(10);
-        let bs = p(28);
-        self.button(c, bx, y, bs, bs, "−", false, minus);
-        text_c(c, value, self.fonts.bold, bx + bs + vw / 2, y + bs / 2, self.pal.text);
-        self.button(c, bx + bs + vw, y, bs, bs, "+", false, plus);
-        bx + bs * 2 + vw - x
-    }
 }
 
 /// Булавка (кнопка закрепления): наклонная, шляпка сверху справа.

@@ -287,7 +287,7 @@ impl Home {
 
     /// Кнопка-пилюля «− значение +».
     #[allow(clippy::too_many_arguments)]
-    fn pill_stepper(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, value: &str, minus: Hit, plus: Hit, enabled: bool) {
+    pub(in crate::home) fn pill_stepper(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, value: &str, minus: Hit, plus: Hit, enabled: bool) {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let h = p(34);
