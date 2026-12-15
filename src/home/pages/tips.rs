@@ -8,8 +8,9 @@ impl Home {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (x0, cw) = self.area(c.w);
-        let mut y = self.header(c, x0, "Советы кота", "Котик смотрит компьютер и советует, что поменять. Без твоей кнопки ничего не меняется.");
-        let (gap, pad) = (p(14), p(16));
+        let mut y = self.header(c, x0, "Советы кота", "Что поменять в компьютере. Без твоей кнопки ничего не меняется");
+        let (gap, pad) = (p(12), p(18));
+        y = self.care_hero(c, x0, y, cw) + gap;
         let v = tips::view();
         let undo_n = tips::applied_count();
         let pending = v.tips.iter().filter(|t| !t.applied && matches!(t.kind, Kind::Tweak | Kind::Startup(_))).count();
@@ -68,7 +69,7 @@ impl Home {
             if list.is_empty() {
                 continue;
             }
-            text(c, g.title(), self.fonts.head, x0 + p(4), y, self.pal.sub);
+            text(c, g.title(), self.fonts.bold, x0 + p(4), y, self.pal.text);
             y += p(30);
             for (i, t) in list {
                 y = self.tip_card(c, x0, y, cw, i as u16, t, &v) + p(10);
