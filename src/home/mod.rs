@@ -37,8 +37,8 @@ mod pages;
 
 const CLASS: &str = "ClaudeCatHome";
 /// Размер окна (логические пиксели) и ширина боковой панели.
-const W: i32 = 920;
-const H: i32 = 650;
+const W: i32 = 1280;
+const H: i32 = 800;
 const SIDE: i32 = 212;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Поиск города закончился (результат в коробке) и Enter в поле города.
@@ -130,22 +130,15 @@ fn group_of(p: Page) -> Option<&'static (&'static str, [(Page, &'static str, cra
     GROUPS.iter().find(|g| g.1.iter().any(|t| t.0 == p))
 }
 
-/// Страница раздела для боковой панели: первая вкладка, а если она выключена — вторая.
+/// Страница раздела для боковой панели: всегда первая вкладка.
 fn group_page(p: Page) -> Page {
-    group_of(p).map_or(p, |g| g.1.iter().find(|t| crate::toys::on_any_thread(t.2)).map_or(g.1[0].0, |t| t.0))
+    group_of(p).map_or(p, |g| g.1[0].0)
 }
 
 /// Какие игрушки нужны странице (пусто — основа котика).
 fn page_toys(p: Page) -> &'static [crate::toys::Toy] {
-    if let Some(g) = group_of(p) {
-        let t = g.1.iter().find(|t| t.0 == p).map(|t| t.2);
-        return match t {
-            Some(crate::toys::Toy::Fleas) => &[crate::toys::Toy::Fleas],
-            Some(crate::toys::Toy::Tips) => &[crate::toys::Toy::Tips],
-            Some(crate::toys::Toy::Updates) => &[crate::toys::Toy::Updates],
-            _ => &[crate::toys::Toy::Health],
-        };
-    }
+    // вкладки раздела открыты вместе: хватит любой игрушки раздела
+    let p = group_of(p).map_or(p, |g| g.1[0].0);
     SECTIONS.iter().find(|s| s.0 == Some(p)).map_or(&[], |s| s.3)
 }
 
@@ -1148,7 +1141,7 @@ impl Home {
         let (_, th) = text_w(c, title, self.fonts.title, x, y, cw - room, self.pal.accent);
         let (_, mut sh) = text_w(c, sub, self.fonts.body, x, y + th, cw - room, self.pal.sub);
         // обе вкладки включены — переключатель между ними
-        if let Some(g) = group.filter(|g| g.1.iter().all(|t| crate::toys::on_any_thread(t.2))) {
+        if let Some(g) = group {
             let mut tx = x;
             let ty = y + th + sh + p(12);
             for (pg, label, _) in g.1 {
@@ -1523,7 +1516,8 @@ pub fn open(page: Option<Page>) {
         let dpi = dpi.max(96);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let wa = mi.rcWork;
-        let mut r = RECT { left: 0, top: 0, right: px(W, dpi), bottom: px(H, dpi).min(wa.bottom - wa.top - px(60, dpi)) };
+        // размер как в макете; маленький экран — сколько влезет
+        let mut r = RECT { left: 0, top: 0, right: px(W, dpi).min(wa.right - wa.left - px(40, dpi)), bottom: px(H, dpi).min(wa.bottom - wa.top - px(60, dpi)) };
         AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
         let (ww, wh) = (r.right - r.left, r.bottom - r.top);
         let x = wa.left + ((wa.right - wa.left) - ww) / 2;
