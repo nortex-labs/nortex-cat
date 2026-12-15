@@ -37,7 +37,13 @@
 7. **Расширение**: ChatGPT, Claude и Gemini в браузере. Котик должен видеть «пишет» и «закончил».
 8. **Самообновление**: после выпуска 1.5.0 котик 1.4.0 сам предложит «Обновить».
 
+## VirusTotal (15.12)
+
+[Отчёт](https://www.virustotal.com/gui/file/54119673b4c0c912e82aa75a68d3679f3dbe14c1e8c3213925bdec35efe532ab/detection): **9 из 69**. Microsoft (Защитник), Kaspersky, ESET, Avast/AVG, Malwarebytes, Symantec, Sophos — чисто.
+- 7 из 9 — один движок Bitdefender под разными именами (BitDefender, ALYac, Arcabit, Emsisoft, eScan, GData, VIPRE): `Gen:Variant.Yogi.167486` — общая «похожесть», не конкретный вирус.
+- CTX `Exe.unknown.yogi`, Trapmine `Suspicious.low.ml.score` — машинное обучение.
+- Что делать: отправить ложное срабатывание в Bitdefender (снимет сразу 7), потом перепроверить. 1.4.0 на VirusTotal не проверяли — сравнить не с чем.
+
 ## Перед выпуском (нужно твоё «да»)
 
-- VirusTotal: загрузить exe. Файл станет доступен антивирусным компаниям; для открытой программы это нормально.
 - Версия 1.5.0, README, описание выпуска, push, релиз.
