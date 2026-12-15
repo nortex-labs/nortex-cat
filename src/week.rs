@@ -624,6 +624,12 @@ pub struct Report {
     pub compare: Vec<String>,
     /// Сколько дней с данными.
     pub days: usize,
+    /// Время за компьютером по дням, пн–вс, секунды.
+    pub daily: [u64; 7],
+    /// Большие числа: подпись, значение, изменение к прошлой неделе в % (в среднем за день).
+    pub big: Vec<(&'static str, String, Option<i32>)>,
+    /// Программы, где больше всего времени: имя, секунды.
+    pub top: Vec<(String, u64)>,
 }
 
 /// Неделя (понедельник–воскресенье): 0 — эта, 1 — прошлая…
@@ -663,6 +669,10 @@ fn build(all: &[Day], today: u32, back: u32) -> Report {
     }
     let mut top: Vec<(String, u64)> = apps.into_iter().filter(|(_, s)| *s >= 600).collect();
     top.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
+    r.top = top.iter().take(4).cloned().collect();
+    for d in &w {
+        r.daily[weekday_mon(d.date)] += d.active;
+    }
     if !top.is_empty() {
         r.useful.push(format!("Больше всего времени: {}", top.iter().take(4).map(|(a, s)| format!("{a} — {}", dur(*s))).collect::<Vec<_>>().join(", ")));
     }
@@ -743,6 +753,19 @@ fn build(all: &[Day], today: u32, back: u32) -> Report {
     // сравнение с прошлой неделей
     // в среднем за день: неделя может быть ещё не закончена
     let pd = prev.iter().filter(|d| d.active >= 300).count() as u64;
+    let pct = |now: u64, before: u64| -> Option<i32> {
+        (pd > 0 && before > 0 && now > 0).then(|| ((now as f64 / r.days as f64) / (before as f64 / pd as f64) * 100.0 - 100.0).round() as i32)
+    };
+    let hours = active as f64 / 3600.0;
+    r.big.push(("за компьютером", if hours < 10.0 { format!("{:.1} ч", hours).replace('.', ",") } else { format!("{:.0} ч", hours) }, pct(active, sum(&prev, |d| d.active))));
+    r.big.push(("клавиш нажато", if keys >= 10_000 { format!("{} тыс", keys / 1000) } else { big(keys) }, pct(keys, sum(&prev, |d| d.keys))));
+    r.big.push(("мышкой", dist(mm), pct(mm, sum(&prev, |d| d.mouse_mm))));
+    if fps_secs >= 600 {
+        let h = fps_secs as f64 / 3600.0;
+        r.big.push(("в играх", format!("{:.1} ч", h).replace('.', ","), pct(fps_secs, sum(&prev, |d| d.fps_secs))));
+    } else {
+        r.big.push(("кликов", big(clicks), pct(clicks, sum(&prev, |d| d.clicks))));
+    }
     if pd > 0 {
         let n = r.days as u64;
         if let Some(x) = diff(active / n, sum(&prev, |d| d.active) / pd) {
