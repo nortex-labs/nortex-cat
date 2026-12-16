@@ -2979,6 +2979,10 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
                 }
                 return;
             }
+            if let Some(path) = tag.strip_prefix("img:") {
+                tg_pic_task(&text, path);
+                return;
+            }
             tg_to_claude(&tag, &text);
         }
         // ветка проекта: всё, кроме команд и пульта, — в терминал этого Claude
@@ -3051,7 +3055,26 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
             };
             tg::send(&reply, Kb::None);
         }
-        Incoming::File { chat, id, name, size } if chat == mine => {
+        Incoming::File { chat, id, name, size, caption, reply } if chat == mine => {
+            // картинка с подписью-задачей или ответом на сообщение Claude — отдать Claude
+            let claude_ok = with_app(|a| a.cfg.tg_reply() && a.cfg.toys.has(Toy::Claude)).unwrap_or(false);
+            let to_claude = reply != 0 && tg::tag_of(reply).is_some_and(|t| claude_tag(&t));
+            let drop_on = crate::toys::on(Toy::Drop);
+            if is_picture(&name) && claude_ok && (to_claude || !caption.is_empty() || !drop_on) {
+                if size > tg::GET_LIMIT {
+                    tg::send(&format!("Картинка {} — боты скачивают только до 20 МБ. Пришли её сжатой (как фото).", crate::sensors::fmt_bytes(size)), Kb::None);
+                    return;
+                }
+                std::thread::spawn(move || match tg::get_file(&id).and_then(|b| save_tg_picture(&name, &b)) {
+                    Ok(path) => {
+                        let inc = Box::new(Incoming::Pic { chat, path: path.to_string_lossy().into_owned(), caption, reply });
+                        let main = MAIN.load(Ordering::Relaxed) as HWND;
+                        unsafe { PostMessageW(main, WM_APP_TG, 0, Box::into_raw(inc) as isize) };
+                    }
+                    Err(e) => tg::send(&format!("Не получилось скачать картинку: {e}"), Kb::None),
+                });
+                return;
+            }
             if !crate::toys::on(Toy::Drop) {
                 tg::send("Файлы с телефона котик сохраняет, когда включена игрушка «Перетащи на котика».", Kb::None);
                 return;
@@ -3060,16 +3083,34 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
                 tg::send(&format!("Файл {} — боты скачивают только до 20 МБ. Отправь его частями или через облако.", crate::sensors::fmt_bytes(size)), Kb::None);
                 return;
             }
+            let hint = if is_picture(&name) && claude_ok { "\n\nЧтобы отдать картинку Claude, пришли её с подписью — что сделать." } else { "" };
             std::thread::spawn(move || {
                 let reply = match tg::get_file(&id).and_then(|b| crate::drop::save_download(&name, &b)) {
                     Ok(p) => {
                         crate::mood::note(&format!("telegram: файл сохранён {}", p.display()));
-                        format!("📥 Сохранил в «Загрузки»: {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name))
+                        format!("📥 Сохранил в «Загрузки»: {}{hint}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name))
                     }
                     Err(e) => format!("Не получилось сохранить: {e}"),
                 };
                 tg::send(&reply, Kb::None);
             });
+        }
+        Incoming::Pic { chat, path, caption, reply } if chat == mine => {
+            let cap = caption.split_whitespace().collect::<Vec<_>>().join(" ");
+            // ответ на сообщение Claude — прямо ему в терминал
+            if let Some(tag) = (reply != 0).then(|| tg::tag_of(reply)).flatten().filter(|t| claude_tag(t)) {
+                tg_to_claude(&tag, &pic_task(&cap, &path));
+                return;
+            }
+            if cap.is_empty() {
+                tg::send_tagged(
+                    "🖼 Картинку получил. Что с ней сделать? Напиши ответом на это сообщение — отдам Claude.",
+                    Kb::Force("Например: почини эту ошибку"),
+                    &format!("img:{path}"),
+                );
+                return;
+            }
+            tg_pic_task(&cap, &path);
         }
         Incoming::Other { chat } if chat == mine => {
             tg::send("Голосовые и стикеры не разбираю. Нажми микрофон на клавиатуре телефона и надиктуй — придёт текстом, и я пойму: «через 20 мин чай» или задачу для Claude.", Kb::None);
@@ -3308,6 +3349,56 @@ const TG_AWAY_SECS: u64 = 15 * 60;
 
 /// Задача из чата ждёт, в какой проект её отдать.
 static TG_TASK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Картинка ли это (по имени файла).
+fn is_picture(name: &str) -> bool {
+    let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp")
+}
+
+/// Метка сообщения от Claude («pid|проект»), а не пульта, запуска или картинки.
+fn claude_tag(tag: &str) -> bool {
+    !tag.starts_with("p:") && !tag.starts_with("n:") && !tag.starts_with("img:") && tag.contains('|')
+}
+
+/// Задача для Claude с картинкой: одной строкой (в терминал Enter уходит в конце).
+fn pic_task(text: &str, path: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        format!("Посмотри картинку: {path}")
+    } else {
+        format!("{text} (картинка: {path})")
+    }
+}
+
+/// Картинка с телефона — в папку котика (старше недели убираем), имя латиницей.
+fn save_tg_picture(name: &str, data: &[u8]) -> Result<std::path::PathBuf, String> {
+    let dir = crate::config::data_dir().join("telegram-pics");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("не создать папку: {e}"))?;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for f in rd.flatten() {
+            let old = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > Duration::from_secs(7 * 86400));
+            if old {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+    let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "jpg".into());
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let out = dir.join(format!("tg-{ms}.{ext}"));
+    std::fs::write(&out, data).map_err(|e| format!("не записать файл: {e}"))?;
+    Ok(out)
+}
+
+/// Задача с картинкой: спросить, в какой проект отдать Claude.
+fn tg_pic_task(text: &str, path: &str) {
+    use crate::telegram::{self as tg, Kb};
+    let cap = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match tg_task_kb(&pic_task(&cap, path)) {
+        Some(kb) => tg::send(&format!("Отправить Claude?\n\n«{cap}» + 🖼 картинка\n\nВыбери проект:"), kb),
+        None => tg::send("Задачи для Claude из Telegram выключены — включи «Claude из Telegram» на странице «Telegram».", Kb::None),
+    }
+}
 
 /// Кнопки «в какой проект отдать задачу» (None — Claude из Telegram выключен).
 fn tg_task_kb(text: &str) -> Option<crate::telegram::Kb> {
@@ -4192,6 +4283,14 @@ fn pc_critical(s: &crate::sensors::Snapshot) -> (Option<u8>, Vec<(String, u64)>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_task_for_claude() {
+        assert!(is_picture("фото 1.jpg") && is_picture("Скрин.PNG") && !is_picture("отчёт.pdf") && !is_picture("видео.mp4"));
+        assert!(claude_tag("1234|ClaudeCat") && !claude_tag("p:menu") && !claude_tag("n:Сайт\u{1f}C:\\x\u{1f}y") && !claude_tag("img:C:\\a|b.jpg"));
+        assert_eq!(pic_task(" почини\n эту  ошибку ", r"C:\pics\tg-1.jpg"), r"почини эту ошибку (картинка: C:\pics\tg-1.jpg)");
+        assert_eq!(pic_task("", "x.png"), "Посмотри картинку: x.png");
+    }
 
     #[test]
     fn question_buttons() {

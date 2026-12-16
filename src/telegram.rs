@@ -77,8 +77,11 @@ pub enum Incoming {
     Text { chat: i64, text: String, reply: i64, thread: i64 },
     /// Голосовое, стикер…
     Other { chat: i64 },
-    /// Файл, фото, видео или музыка с телефона: `file_id`, имя, размер.
-    File { chat: i64, id: String, name: String, size: u64 },
+    /// Файл, фото, видео или музыка с телефона: `file_id`, имя, размер, подпись,
+    /// на какое сообщение котика ответили (0 — ни на какое).
+    File { chat: i64, id: String, name: String, size: u64, caption: String, reply: i64 },
+    /// Картинка с телефона уже скачана в `path` (котик шлёт это себе сам после загрузки).
+    Pic { chat: i64, path: String, caption: String, reply: i64 },
     /// Нажали кнопку под сообщением.
     Button { chat: i64, query: String, data: String, msg: i64, thread: i64 },
 }
@@ -669,7 +672,14 @@ fn incoming_file(m: &Value, chat: i64) -> Option<Incoming> {
         return None;
     };
     let name = name.unwrap_or_else(|| format!("файл {date}"));
-    Some(Incoming::File { chat, id: f["file_id"].as_str()?.to_string(), name, size: f["file_size"].as_u64().unwrap_or(0) })
+    Some(Incoming::File {
+        chat,
+        id: f["file_id"].as_str()?.to_string(),
+        name,
+        size: f["file_size"].as_u64().unwrap_or(0),
+        caption: m["caption"].as_str().unwrap_or("").trim().to_string(),
+        reply: m["reply_to_message"]["message_id"].as_i64().unwrap_or(0),
+    })
 }
 
 /// Telegram отдаёт боту файлы до 20 МБ.
@@ -985,6 +995,15 @@ mod tests {
         assert_eq!(parse_update(&msg(json!("чай"), "group", now), now), None);
         assert_eq!(parse_update(&msg(json!("чай"), "private", now - 3600), now), None);
         assert_eq!(parse_update(&msg(Value::Null, "private", now), now), Some(Incoming::Other { chat: 42 }));
+        // фото с подписью-задачей в ответ на сообщение Claude
+        let mut ph = msg(Value::Null, "private", now);
+        ph["message"]["photo"] = json!([{"file_id": "small", "file_size": 10}, {"file_id": "big", "file_size": 900}]);
+        ph["message"]["caption"] = json!(" почини эту ошибку ");
+        ph["message"]["reply_to_message"] = json!({"message_id": 31});
+        assert_eq!(
+            parse_update(&ph, now),
+            Some(Incoming::File { chat: 42, id: "big".into(), name: format!("фото {now}.jpg"), size: 900, caption: "почини эту ошибку".into(), reply: 31 })
+        );
         let cb = json!({"update_id": 2, "callback_query": {"id": "q1", "data": "d:7", "message": {"message_id": 9, "chat": {"id": 42}}}});
         assert_eq!(parse_update(&cb, now), Some(Incoming::Button { chat: 42, query: "q1".into(), data: "d:7".into(), msg: 9, thread: 0 }));
     }
