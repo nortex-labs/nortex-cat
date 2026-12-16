@@ -4,6 +4,54 @@ use crate::home::*;
 use super::meter::alpha;
 
 impl Home {
+    /// Котик в кружке: кольцо мягко «дышит», котик раз в 5 секунд моргает (пока открыт Кошкин дом).
+    pub(in crate::home) fn cat_hero(&self, c: &mut Canvas, ccx: i32, ccy: i32, cr: i32) {
+        let p = |v: i32| px(v, self.dpi);
+        let life = self.anim.born.map(|b| b.elapsed().as_millis()).unwrap_or(0);
+        let breath = 0.5 - 0.5 * (life as f32 / BREATHE_MS * std::f32::consts::TAU).cos();
+        let glow_a = if self.anim.born.is_some() { 0x18 + (0x60 as f32 * breath) as u32 } else { 0x30 };
+        c.glow(ccx - cr, ccy - cr, cr * 2, cr * 2, cr as f32, p(9) + (p(5) as f32 * breath) as i32, alpha(self.pal.accent, glow_a));
+        c.ellipse(ccx as f32, ccy as f32, cr as f32, cr as f32, self.pal.card);
+        c.arc(ccx as f32, ccy as f32, cr as f32 - 1.0, 2.0, 1.0, self.pal.accent);
+        let blink = self.anim.born.is_some() && life % BLINK_EVERY > BLINK_EVERY - BLINK_MS;
+        let img = if blink { self.cat_blink.as_ref().or(self.cat.as_ref()) } else { self.cat.as_ref() };
+        if let Some(img) = img {
+            c.image(img, ccx - img.w / 2, ccy - img.h / 2);
+        }
+    }
+
+    /// Кадр «дыхания»: перерисовать только кружок с котиком, а не всё окно.
+    pub(in crate::home) fn paint_cat(&mut self) {
+        let Some((ccx, ccy, cr, (kx, ky, kw, kh))) = self.anim.cat_at else { return };
+        if self.page != Page::Cat || self.tour.is_some() || self.tip.is_some() {
+            return self.invalidate();
+        }
+        // свечение не дальше p(14) от кольца, подпись ниже на p(16) — её не задеваем
+        let half = cr + self.p(15);
+        let (x0, y0, s) = (ccx - half, ccy - half, half * 2);
+        let mut c = Canvas::new(s, s, self.pal.bg);
+        card(&mut c, &self.pal, kx - x0, ky - y0, kw, kh, self.dpi);
+        self.cat_hero(&mut c, half, half, cr);
+        // не залезть на боковую панель
+        let sw = self.p(SIDE);
+        let cut = (sw - x0).max(0);
+        if cut >= s {
+            return;
+        }
+        unsafe {
+            let dc = GetDC(self.hwnd);
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = s;
+            bi.bmiHeader.biHeight = -s;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB as _;
+            SetDIBitsToDevice(dc, x0 + cut, y0, (s - cut) as u32, s as u32, cut, 0, 0, s as u32, c.px.as_ptr() as _, &bi, DIB_RGB_COLORS);
+            ReleaseDC(self.hwnd, dc);
+        }
+    }
+
     pub(in crate::home) fn refresh_kitty(&mut self) {
         if !self.hwnd.is_null() {
             self.kitty = crate::app::cat_state();
@@ -79,12 +127,8 @@ impl Home {
         } else {
             (x0 + pad + cr + p(6), y + hero_h / 2, x0 + pad + cr * 2 + p(30), y + (hero_h - p(24) - p(20) - p(12) - p(34)) / 2, false)
         };
-        c.glow(ccx - cr, ccy - cr, cr * 2, cr * 2, cr as f32, p(16), alpha(self.pal.accent, 0x30));
-        c.ellipse(ccx as f32, ccy as f32, cr as f32, cr as f32, self.pal.card);
-        c.arc(ccx as f32, ccy as f32, cr as f32 - 1.0, 2.0, 1.0, self.pal.accent);
-        if let Some(img) = self.cat.as_ref().map(clone_img) {
-            c.image(&img, ccx - img.w / 2, ccy - img.h / 2);
-        }
+        self.anim.cat_at = Some((ccx, ccy, cr, (x0, y, hw, hero_h)));
+        self.cat_hero(c, ccx, ccy, cr);
         let lines: Vec<(String, HFONT, u32)> = [
             Some(("Котик".to_string(), self.fonts.mid, self.pal.text)),
             born.as_ref().map(|b| (b.0.clone(), self.fonts.small, self.pal.sub)),

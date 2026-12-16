@@ -72,6 +72,56 @@ const MONTHS: [&str; 12] = [
 ];
 /// Таймер живых индикаторов на странице «Уши».
 const T_EARS: usize = 7;
+/// Таймер анимаций: крутится, только пока что-то движется.
+const T_ANIM: usize = 8;
+/// Сколько длится: появление страницы, разгорание пункта меню, ход выключателя (мс).
+const PAGE_MS: f32 = 150.0;
+const HOVER_MS: f32 = 160.0;
+const SWITCH_MS: f32 = 160.0;
+/// Котик на своей странице моргает раз в столько, кольцо «дышит» с таким периодом (мс).
+const BLINK_EVERY: u128 = 5000;
+const BLINK_MS: u128 = 170;
+const BREATHE_MS: f32 = 3200.0;
+
+/// Плавный конец движения (0..1 → 0..1).
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+}
+
+/// Смешать два цвета ARGB: k = 0 — первый, 1 — второй.
+fn mix(a: u32, b: u32, k: f32) -> u32 {
+    let k = k.clamp(0.0, 1.0);
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 0xFF) as f32, ((b >> s) & 0xFF) as f32);
+        ((x + (y - x) * k).round() as u32) << s
+    };
+    ch(24) | ch(16) | ch(8) | ch(0)
+}
+
+/// Ослабить прозрачность цвета в k раз.
+fn fade(c: u32, k: f32) -> u32 {
+    let a = ((c >> 24) as f32 * k.clamp(0.0, 1.0)).round() as u32;
+    (c & 0x00FF_FFFF) | (a << 24)
+}
+
+/// Что сейчас движется в Кошкином доме.
+#[derive(Default)]
+struct Anim {
+    /// Когда открыли страницу (проявляется).
+    page_at: Option<Instant>,
+    /// Пункты меню, что разгораются (true) или гаснут (false) под курсором.
+    fades: Vec<(Hit, Instant, bool)>,
+    /// Выключатели на странице: где стоит → (включён, когда щёлкнули).
+    switches: HashMap<(i32, i32), (bool, Option<Instant>)>,
+    /// Кнопка, которую сейчас держат нажатой.
+    pressed: Option<Hit>,
+    /// Когда открыли Кошкин дом (для моргания котика).
+    born: Option<Instant>,
+    /// Где нарисован котик на своей странице: центр, радиус и его карточка.
+    cat_at: Option<(i32, i32, i32, (i32, i32, i32, i32))>,
+    timer: bool,
+}
 const EARS_MS: u32 = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -780,6 +830,9 @@ struct Home {
     ai_note: Vec<(crate::agents::Agent, String)>,
     /// Установка расширения: браузер, шаги (или ошибка) и что скопировано.
     ext_guide: Option<(crate::browser::Browser, Vec<String>, String)>,
+    /// Котик моргает (второй кадр «idle»).
+    cat_blink: Option<Img>,
+    anim: Anim,
 }
 
 thread_local! {
@@ -901,6 +954,7 @@ impl Home {
         let face = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) } - 2;
         let sprites = Sprites::new(px(58, dpi), face);
         self.cat = sprites.frame("idle", 0).map(clone_img);
+        self.cat_blink = sprites.frame("idle", 1).map(clone_img);
         self.icons = icons(px(22, dpi));
         let icon = sprites.frame("face_happy", 0).map(make_icon).unwrap_or(null_mut());
         if !icon.is_null() {
@@ -957,6 +1011,7 @@ impl Home {
         self.tracks.clear();
         self.tip = None;
         self.marks.clear();
+        self.anim.cat_at = None;
         let max_scroll = (self.content_h - h).max(0);
         self.scroll = self.scroll.clamp(0, max_scroll);
         let bottom = match self.page {
@@ -988,8 +1043,19 @@ impl Home {
             let ty = p(8) + (track_h - th) * self.scroll / (self.content_h - h).max(1);
             c.round_rect(w - p(8), ty, p(4), th, p(2) as f32, self.pal.border);
         }
+        // страница проявляется после перехода
+        if let Some(t0) = self.anim.page_at {
+            let k = t0.elapsed().as_secs_f32() * 1000.0 / PAGE_MS;
+            if k < 1.0 {
+                let sw = self.p(SIDE);
+                c.fill_rect(sw, 0, w - sw, h, fade(self.pal.bg | 0xFF00_0000, 1.0 - ease_out(k)));
+            } else {
+                self.anim.page_at = None;
+            }
+        }
         self.draw_tip(&mut c);
         self.sidebar(&mut c, h);
+        self.anim_timer();
         if self.draw_tour(&mut c) {
             // цель подсказки за краем — прокрутили, рисуем заново
             self.invalidate();
@@ -1004,6 +1070,58 @@ impl Home {
             bi.bmiHeader.biCompression = BI_RGB as _;
             SetDIBitsToDevice(dc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, c.px.as_ptr() as _, &bi, DIB_RGB_COLORS);
         }
+    }
+
+    /// Насколько подсвечен пункт под курсором: 0 — нет, 1 — полностью (разгорается плавно).
+    fn hover_k(&self, what: Hit) -> f32 {
+        match self.anim.fades.iter().find(|f| f.0 == what) {
+            Some(&(_, t0, on)) => {
+                let k = ease_out(t0.elapsed().as_secs_f32() * 1000.0 / HOVER_MS);
+                if on { k } else { 1.0 - k }
+            }
+            None => (self.hover == Some(what)) as u8 as f32,
+        }
+    }
+
+    /// Курсор перешёл с одного пункта на другой: старый гаснет, новый разгорается.
+    fn hover_moved(&mut self, from: Option<Hit>, to: Option<Hit>) {
+        let now = Instant::now();
+        self.anim.fades.retain(|f| f.1.elapsed().as_secs_f32() * 1000.0 < HOVER_MS);
+        for (h, on) in [(from, false), (to, true)] {
+            if let Some(h @ Hit::Nav(_)) = h {
+                // гаснет с того места, где была подсветка
+                let k = self.hover_k(h);
+                let back = Duration::from_secs_f32(HOVER_MS / 1000.0 * if on { k } else { 1.0 - k });
+                self.anim.fades.retain(|f| f.0 != h);
+                self.anim.fades.push((h, now.checked_sub(back).unwrap_or(now), on));
+            }
+        }
+    }
+
+    /// Сейчас идёт короткое движение (страница, меню, выключатель) — рисуем всё окно.
+    fn anim_fast(&self) -> bool {
+        let ms = |t: &Instant| t.elapsed().as_secs_f32() * 1000.0;
+        self.anim.page_at.is_some()
+            || self.anim.fades.iter().any(|f| ms(&f.1) < HOVER_MS)
+            || self.anim.switches.values().any(|s| s.1.is_some_and(|t| ms(&t) < SWITCH_MS))
+    }
+
+    /// Что-то движется — перерисовывать часто; котик на своей странице — пореже; иначе таймер стоит.
+    fn anim_timer(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let fast = self.anim_fast();
+        let slow = self.page == Page::Cat && unsafe { IsIconic(self.hwnd) } == 0;
+        let every = if fast { 15 } else if slow { 66 } else { 0 };
+        unsafe {
+            if every > 0 {
+                SetTimer(self.hwnd, T_ANIM, every, None);
+            } else if self.anim.timer {
+                KillTimer(self.hwnd, T_ANIM);
+            }
+        }
+        self.anim.timer = every > 0;
     }
 
     fn hit(&mut self, x: i32, y: i32, w: i32, h: i32, what: Hit) -> bool {
@@ -1084,7 +1202,9 @@ impl Home {
             Some(pg) => {
                 // вкладки раздела подсвечивают сам раздел
                 let active = self.page == pg || group_of(self.page).is_some_and(|g| g.1[0].0 == pg);
-                let hot = self.hit(x, y, iw, ih, Hit::Nav(pg));
+                self.hit(x, y, iw, ih, Hit::Nav(pg));
+                let k = if active { 0.0 } else { self.hover_k(Hit::Nav(pg)) };
+                let hot = k > 0.0;
                 // у каждой вкладки свой неон: активная — заливка и рамка, под курсором — только рамка
                 let tc = neon(tab_color(icon), self.light, self.look.1 == 1);
                 let rgb = tc & 0x00FF_FFFF;
@@ -1094,20 +1214,21 @@ impl Home {
                     c.round_rect(x, y, iw, ih, r, rgb | 0x2400_0000);
                     c.round_stroke(x, y, iw, ih, r, 1.0, rgb | 0x8C00_0000);
                 } else if hot {
-                    c.glow(x, y, iw, ih, r, p(9), rgb | 0x2800_0000);
-                    c.round_rect(x, y, iw, ih, r, rgb | 0x1F00_0000);
-                    c.round_stroke(x, y, iw, ih, r, 1.0, rgb | 0x7300_0000);
+                    c.glow(x, y, iw, ih, r, p(9), fade(rgb | 0x2800_0000, k));
+                    c.round_rect(x, y, iw, ih, r, fade(rgb | 0x1F00_0000, k));
+                    c.round_stroke(x, y, iw, ih, r, 1.0, fade(rgb | 0x7300_0000, k));
                 }
                 // контурный значок в цвете вкладки; у выбранной — со свечением
                 let isz = p(18);
                 let (ix, iy) = ((x + p(10)) as f32, (y + (ih - isz) / 2) as f32);
                 let d = crate::icons::path(icon);
+                let k = if active { 1.0 } else { k };
                 if active || hot {
-                    crate::icons::draw(c, d, ix, iy, isz as f32, 4.5, rgb | 0x3000_0000);
+                    crate::icons::draw(c, d, ix, iy, isz as f32, 4.5, fade(rgb | 0x3000_0000, k));
                 }
-                crate::icons::draw(c, d, ix, iy, isz as f32, 1.8, if active || hot { tc } else { rgb | 0xCC00_0000 });
+                crate::icons::draw(c, d, ix, iy, isz as f32, 1.8, mix(rgb | 0xCC00_0000, tc, k));
                 let f = if active { self.fonts.bold } else { self.fonts.body };
-                let col = if active || hot { tc } else { self.pal.sub };
+                let col = mix(self.pal.sub, tc, k);
                 let m = mask_of(label, f, 4000);
                 c.mask(&m, x + p(40), y + (ih - m.h) / 2, col);
             }
@@ -1312,25 +1433,44 @@ impl Home {
     }
 
     /// Переключатель как в Windows.
-    fn switch(&self, c: &mut Canvas, x: i32, y: i32, on: bool) {
+    fn switch(&mut self, c: &mut Canvas, x: i32, y: i32, on: bool) {
         let dpi = self.dpi;
         let p = move |v: i32| px(v, dpi);
         let (tw, th) = (p(44), p(24));
-        // контур дорожки и кружок: включён — в неоне вкладки и со свечением
-        let line = if on { self.pal.accent } else { self.pal.border };
-        c.round_stroke(x, y, tw, th, th as f32 / 2.0, p(2).max(1) as f32 * 0.75, line);
-        let kx = if on { x + tw - th / 2 } else { x + th / 2 };
-        let r = (th / 2 - p(4)) as f32;
-        if on {
-            let g = r as i32;
-            c.glow(kx - g, y + th / 2 - g, 2 * g, 2 * g, r, p(7), (self.pal.accent & 0x00FF_FFFF) | 0x8000_0000);
+        // щёлкнули — ручка скользит, цвет переливается
+        let key = (x, y + self.scroll);
+        let s = self.anim.switches.entry(key).or_insert((on, None));
+        if s.0 != on {
+            *s = (on, Some(Instant::now()));
         }
-        c.ellipse(kx as f32, (y + th / 2) as f32, r, r, if on { self.pal.accent } else { self.pal.sub });
+        let k = match s.1 {
+            Some(t0) => ease_out(t0.elapsed().as_secs_f32() * 1000.0 / SWITCH_MS),
+            None => 1.0,
+        };
+        let k = if on { k } else { 1.0 - k };
+        // контур дорожки и кружок: включён — в неоне вкладки и со свечением
+        let line = mix(self.pal.border, self.pal.accent, k);
+        c.round_stroke(x, y, tw, th, th as f32 / 2.0, p(2).max(1) as f32 * 0.75, line);
+        let (x0, x1) = (x + th / 2, x + tw - th / 2);
+        let kx = x0 + ((x1 - x0) as f32 * k).round() as i32;
+        let r = (th / 2 - p(4)) as f32;
+        if k > 0.0 {
+            let g = r as i32;
+            c.glow(kx - g, y + th / 2 - g, 2 * g, 2 * g, r, p(7), fade((self.pal.accent & 0x00FF_FFFF) | 0x8000_0000, k));
+        }
+        c.ellipse(kx as f32, (y + th / 2) as f32, r, r, mix(self.pal.sub, self.pal.accent, k));
     }
 
     #[allow(clippy::too_many_arguments)]
     fn button(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, label: &str, on: bool, what: Hit) {
         let hot = self.hit(x, y, w, h, what);
+        // держат нажатой — чуть вжимается
+        let (x, y, w, h) = if self.anim.pressed == Some(what) {
+            let (dx, dy) = ((w as f32 * 0.025).round().max(1.0) as i32, (h as f32 * 0.04).round().max(1.0) as i32);
+            (x + dx, y + dy, w - 2 * dx, h - 2 * dy)
+        } else {
+            (x, y, w, h)
+        };
         // круглые края; главная — неоновый контур и текст, под курсором светится
         let r = (h / 2).min(self.p(18)) as f32;
         let soft = |a: u32| (self.pal.accent & 0x00FF_FFFF) | a;
@@ -1617,6 +1757,8 @@ pub fn open(page: Option<Page>) {
             tool_note: (String::new(), false),
             ai_note: Vec::new(),
             ext_guide: None,
+            cat_blink: None,
+            anim: Anim { born: Some(Instant::now()), ..Default::default() },
         };
         home.set_dpi(dpi);
         home.apply_theme();
@@ -1662,7 +1804,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 let now = h.hit_at(x, y);
                 if now != h.hover {
+                    let was = h.hover;
+                    h.hover_moved(was, now);
                     h.hover = now;
+                    // ушли с нажатой кнопки — отжать
+                    if h.anim.pressed.is_some() && h.anim.pressed != now {
+                        h.anim.pressed = None;
+                    }
                     h.invalidate();
                 }
             });
@@ -1671,7 +1819,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => {
             with_home(|h| {
                 h.tracking = false;
-                if h.hover.take().is_some() {
+                h.anim.pressed = None;
+                if let Some(was) = h.hover.take() {
+                    h.hover_moved(Some(was), None);
                     h.invalidate();
                 }
             });
@@ -1690,6 +1840,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     h.slide(x);
                     true
                 }
+                Some(hit) => {
+                    h.anim.pressed = Some(hit);
+                    h.invalidate();
+                    false
+                }
                 _ => false,
             });
             if grabbed == Some(true) {
@@ -1703,6 +1858,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ReleaseCapture();
                 return 0;
             }
+            with_home(|h| {
+                if h.anim.pressed.take().is_some() {
+                    h.invalidate();
+                }
+            });
             if let Some(hit) = with_home(|h| h.hit_at(x, y)).flatten() {
                 click(hit);
             }
@@ -1741,6 +1901,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     h.scroll -= delta * h.p(56) / 120;
                 }
                 h.invalidate();
+            });
+            return 0;
+        }
+        WM_TIMER if wp == T_ANIM => {
+            with_home(|h| {
+                if h.anim_fast() || h.page != Page::Cat {
+                    h.invalidate();
+                } else if IsIconic(hwnd) != 0 {
+                    // свёрнуто — не тратить процессор; развернут — перерисуется и заведёт снова
+                    KillTimer(hwnd, T_ANIM);
+                    h.anim.timer = false;
+                } else {
+                    h.paint_cat();
+                }
             });
             return 0;
         }
@@ -1999,7 +2173,12 @@ fn click(hit: Hit) {
         }
         Hit::Nav(p) => {
             with_home(|h| {
-                h.page = if page_open(p) { p } else { group_page(p) };
+                let to = if page_open(p) { p } else { group_page(p) };
+                if to != h.page {
+                    h.anim.page_at = Some(Instant::now());
+                    h.anim.switches.clear();
+                }
+                h.page = to;
                 h.scroll = 0;
                 h.content_h = 0;
                 h.sync_page();
@@ -2711,6 +2890,8 @@ pub fn render_page(
         tool_note: (String::new(), false),
         ai_note: Vec::new(),
         ext_guide: None,
+        cat_blink: None,
+        anim: Anim::default(),
     };
     // предпросмотр подсказки у булавки: CLAUDECAT_PREVIEW_PIN=1
     if std::env::var_os("CLAUDECAT_PREVIEW_PIN").is_some() {
