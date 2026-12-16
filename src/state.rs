@@ -271,6 +271,25 @@ impl State {
         Some(Live { need: matches!(s.phase, Phase::Need(_)).then_some(s.need_no), working: s.phase == Phase::Working, prompts: s.prompts })
     }
 
+    /// Claude, что взялся за задачу в папке `dir` не раньше `since` (новая задача из Telegram).
+    pub fn pid_in_dir(&self, dir: &str, since: Instant) -> Option<u32> {
+        let norm = |d: &str| d.trim_end_matches(['\\', '/']).to_lowercase();
+        self.sessions
+            .values()
+            .filter(|s| s.claude && s.pid != 0 && norm(&s.dir) == norm(dir) && s.turn_start >= since)
+            .max_by_key(|s| s.last)
+            .map(|s| s.pid)
+    }
+
+    /// Остановили из Telegram (Esc): Claude Code об этом не сообщает — считаем, что он свободен.
+    pub fn stopped(&mut self, pid: u32) {
+        for s in self.sessions.values_mut().filter(|s| pid != 0 && s.pid == pid && s.phase != Phase::Idle) {
+            s.phase = Phase::Idle;
+            s.tool = None;
+        }
+        self.expect.remove(&pid);
+    }
+
     pub fn pid_of(&self, project: &str) -> Option<u32> {
         self.sessions.values().filter(|s| s.claude && s.pid != 0 && s.project == project).max_by_key(|s| s.last).map(|s| s.pid)
     }
@@ -897,6 +916,27 @@ mod tests {
         // следующий короткий ход — снова молча
         st.apply(&e("UserPromptSubmit"), t + Duration::from_secs(4));
         assert!(st.apply(&e("Stop"), t + Duration::from_secs(6)).is_none());
+    }
+
+    #[test]
+    fn stop_from_telegram_finds_new_claude_by_folder() {
+        let mut st = State::new();
+        let t = Instant::now();
+        // старый Claude в той же папке работал до запуска — его не трогаем
+        let old = Ev { cp: 11, cd: r"C:\Proj".into(), s: "OLD".into(), ..ev("UserPromptSubmit", "", "") };
+        st.apply(&old, t);
+        let launched = t + Duration::from_secs(5);
+        assert_eq!(st.pid_in_dir(r"c:\proj\", launched), None);
+        let new = Ev { cp: 22, cd: r"C:\Proj".into(), s: "NEW".into(), ..ev("UserPromptSubmit", "", "") };
+        st.apply(&new, launched + Duration::from_secs(2));
+        assert_eq!(st.pid_in_dir(r"c:\proj\", launched), Some(22));
+        assert!(st.live(22).unwrap().working);
+        // остановили — свободен, и запоздалый Stop не шлёт «закончил»
+        st.expect_reply(22);
+        st.stopped(22);
+        assert!(!st.live(22).unwrap().working);
+        assert!(st.live(11).unwrap().working);
+        assert!(st.apply(&Ev { cp: 22, cd: r"C:\Proj".into(), s: "NEW".into(), ..ev("Stop", "", "") }, launched + Duration::from_secs(9)).is_none());
     }
 
     #[test]

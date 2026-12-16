@@ -2995,7 +2995,8 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
             if task.is_empty() {
                 tg::send(&format!("Напиши: /claude <что сделать> — открою новый Claude в «{project}»."), Kb::None);
             } else {
-                tg::send(&tg_launch(&project, &dir, &task), Kb::None);
+                let (text, kb) = tg_launch(&project, &dir, &task);
+                tg::send(&text, kb);
             }
         }
         Incoming::Text { chat, text, .. } if chat == mine => {
@@ -3007,7 +3008,11 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
             }
             let cmd = text.split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("").to_lowercase();
             let reply = match cmd.as_str() {
-                "/claude" | "/c" => tg_claude_task(text.split_once(char::is_whitespace).map_or("", |r| r.1)),
+                "/claude" | "/c" => {
+                    let (reply, kb) = tg_claude_task(text.split_once(char::is_whitespace).map_or("", |r| r.1));
+                    tg::send(&reply, kb);
+                    return;
+                }
                 "/list" | "список" | "/список" => tg_list(),
                 "/weather" | "погода" | "/погода" if text.split_whitespace().count() == 1 => {
                     tg_weather_now();
@@ -3074,10 +3079,14 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
                 tg_claude_key(&query, key, msg);
                 return;
             }
+            if let Some(id) = data.strip_prefix("cx:") {
+                tg_stop_new(&query, id.parse().unwrap_or(0), msg);
+                return;
+            }
             if let Some(key) = data.strip_prefix("t:") {
                 tg::answer(&query, "");
-                let text = tg_task_pick(key);
-                tg::edit_kb(msg, &text, Kb::None);
+                let (text, kb) = tg_task_pick(key);
+                tg::edit_kb(msg, &text, kb);
                 return;
             }
             if data == "cn" {
@@ -3087,7 +3096,8 @@ fn tg_incoming_here(inc: crate::telegram::Incoming) {
                     Some(t) => {
                         let mut it = t.splitn(3, '\u{1f}');
                         let (project, dir, task) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
-                        tg::send(&tg_launch(project, dir, task), Kb::None);
+                        let (text, kb) = tg_launch(project, dir, task);
+                        tg::send(&text, kb);
                     }
                     None => tg::send("Не помню, что запускать (котик перезапускался). Напиши задачу ещё раз.", Kb::None),
                 }
@@ -3315,12 +3325,13 @@ fn tg_task_kb(text: &str) -> Option<crate::telegram::Kb> {
 }
 
 /// Нажали проект под «Отправить Claude?»: открыть Claude с задачей.
-fn tg_task_pick(key: &str) -> String {
+fn tg_task_pick(key: &str) -> (String, crate::telegram::Kb) {
+    use crate::telegram::Kb;
     let Some(task) = TG_TASK.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        return "Эта задача уже ушла или устарела — напиши её ещё раз.".into();
+        return ("Эта задача уже ушла или устарела — напиши её ещё раз.".into(), Kb::None);
     };
     match key {
-        "n" => format!("Ладно, не отправляю: «{task}»"),
+        "n" => (format!("Ладно, не отправляю: «{task}»"), Kb::None),
         "h" => {
             let dir = with_app(|a| a.cfg.start_dir.clone()).unwrap_or_default();
             let dir = if dir.is_empty() { std::env::var("USERPROFILE").unwrap_or_default() } else { dir };
@@ -3328,28 +3339,90 @@ fn tg_task_pick(key: &str) -> String {
         }
         i => match i.parse::<usize>().ok().and_then(|i| Config::load().projects.get(i).cloned()) {
             Some(p) => tg_launch(&p.name, &p.path, &task),
-            None => "Такого проекта больше нет.".into(),
+            None => ("Такого проекта больше нет.".into(), Kb::None),
         },
     }
 }
 
 /// Открыть Claude Code с задачей в папке проекта; ответ — что вышло.
-fn tg_launch(project: &str, dir: &str, task: &str) -> String {
+fn tg_launch(project: &str, dir: &str, task: &str) -> (String, crate::telegram::Kb) {
+    use crate::telegram::Kb;
     if !with_app(|a| a.cfg.tg_reply()).unwrap_or(false) {
-        return "Задачи для Claude из Telegram выключены — включи «Claude из Telegram» на странице «Telegram».".into();
+        return ("Задачи для Claude из Telegram выключены — включи «Claude из Telegram» на странице «Telegram».".into(), Kb::None);
     }
     let dir = project_dir(project, dir);
     if dir.is_empty() {
-        return format!("Папки проекта «{project}» больше нет.");
+        return (format!("Папки проекта «{project}» больше нет."), Kb::None);
     }
+    let at = Instant::now();
     let ok = with_app(|a| a.open_claude_task(&dir, task)).unwrap_or(false);
     crate::mood::note(&format!("telegram: задача для Claude в «{project}»"));
     if ok {
         tg_mark(0, &dir);
-        format!("🚀 Claude в «{project}» взялся: {task}\nНапишу сюда, когда закончит.")
+        (format!("🚀 Claude в «{project}» взялся: {task}\nНапишу сюда, когда закончит."), stop_kb(project, &dir, at))
     } else {
-        "Не получилось открыть терминал с Claude.".into()
+        ("Не получилось открыть терминал с Claude.".into(), Kb::None)
     }
+}
+
+/// Новые задачи из Telegram: номер кнопки «Остановить» → (папка, проект, когда запустили).
+static TG_LAUNCHED: std::sync::Mutex<Vec<(u32, String, String, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Кнопка «Остановить» под «Claude взялся»: номер процесса узнаем, когда Claude начнёт работу.
+fn stop_kb(project: &str, dir: &str, at: Instant) -> crate::telegram::Kb {
+    let mut g = TG_LAUNCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let id = g.last().map_or(1, |l| l.0 + 1);
+    g.retain(|l| l.3.elapsed() < Duration::from_secs(12 * 3600));
+    g.push((id, dir.to_string(), project.to_string(), at));
+    crate::telegram::Kb::Rows(vec![vec![("⏹ Остановить".into(), format!("cx:{id}"))]])
+}
+
+/// Нажали «Остановить» под новой задачей: найти этого Claude и нажать ему Esc.
+fn tg_stop_new(query: &str, id: u32, msg: i64) {
+    use crate::telegram as tg;
+    let found = TG_LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.0 == id).cloned();
+    let Some((_, dir, project, at)) = found else {
+        tg::answer(query, "Котик перезапускался — останови в терминале");
+        tg::strip(msg);
+        return;
+    };
+    let pid = with_app(|a| a.state.pid_in_dir(&dir, at)).flatten();
+    let Some(pid) = pid.filter(|p| crate::win::is_claude_exe(&crate::win::process_name(*p))) else {
+        if at.elapsed() < Duration::from_secs(60) {
+            tg::answer(query, "Claude ещё запускается — нажми через пару секунд");
+        } else {
+            tg::answer(query, &format!("Claude в «{project}» уже закрыт"));
+            tg::strip(msg);
+        }
+        return;
+    };
+    let live = with_app(|a| a.state.live(pid)).flatten();
+    if !live.is_some_and(|l| l.working || l.need.is_some()) {
+        tg::answer(query, "Уже не актуально: эта задача закончилась");
+        tg::strip(msg);
+        return;
+    }
+    tg::strip(msg);
+    stop_claude(query, pid, &project);
+}
+
+/// Нажать Claude Esc (прервать работу) и написать, что остановили; ответом можно дать новую задачу.
+fn stop_claude(query: &str, pid: u32, project: &str) {
+    use crate::telegram::{self as tg, Kb};
+    crate::mood::note(&format!("telegram: остановить Claude ({project})"));
+    with_app(|a| a.state.stopped(pid));
+    let (query, project) = (query.to_string(), project.to_string());
+    std::thread::spawn(move || match crate::win::esc_into_console(pid) {
+        Ok(()) => {
+            tg::answer(&query, "Остановил");
+            tg::send_tagged(
+                &format!("⏹ Остановил Claude в «{project}». Что сделать вместо этого? Напиши ответом на это сообщение."),
+                Kb::Force("Например: сделай иначе — …"),
+                &format!("{pid}|{project}"),
+            );
+        }
+        Err(e) => tg::answer(&query, &format!("Не вышло: {e}")),
+    });
 }
 
 /// Кнопка под сообщением Claude: цифра варианта (с Enter) или Esc.
@@ -3376,6 +3449,11 @@ fn tg_claude_key(query: &str, key: &str, msg: i64) {
         return;
     }
     let key = key.split(':').next().unwrap_or("").to_string();
+    if key == "s" {
+        tg::strip(msg);
+        stop_claude(query, pid, project);
+        return;
+    }
     let (query, project) = (query.to_string(), project.to_string());
     crate::mood::note(&format!("telegram: кнопка «{key}» для Claude ({project})"));
     if key != "e" && key != "s" {
@@ -3416,19 +3494,20 @@ fn stale_key(key: &str, live: Option<crate::state::Live>) -> Option<&'static str
 /// `/claude <проект> <задача>`: открыть Claude Code в папке проекта с задачей.
 /// Проект — из списка проектов котика (двойной клик → «Добавить проект»).
 /// Ответ Claude придёт сюда же, как обычное «Claude закончил».
-fn tg_claude_task(args: &str) -> String {
-    let Some((on, done, projects)) = with_app(|a| (a.cfg.tg_reply(), a.cfg.tg_done(), Config::load().projects)) else { return String::new() };
+fn tg_claude_task(args: &str) -> (String, crate::telegram::Kb) {
+    use crate::telegram::Kb;
+    let Some((on, done, projects)) = with_app(|a| (a.cfg.tg_reply(), a.cfg.tg_done(), Config::load().projects)) else { return (String::new(), Kb::None) };
     if !on {
-        return "Задачи для Claude из Telegram выключены — включи «Claude из Telegram» на странице «Telegram» в Кошкином доме.".into();
+        return ("Задачи для Claude из Telegram выключены — включи «Claude из Telegram» на странице «Telegram» в Кошкином доме.".into(), Kb::None);
     }
     if projects.is_empty() {
-        return "Проектов пока нет. На компьютере: двойной клик по котику → «Добавить проект…».".into();
+        return ("Проектов пока нет. На компьютере: двойной клик по котику → «Добавить проект…».".into(), Kb::None);
     }
     let names: Vec<String> = projects.iter().map(|p| format!("• {}", p.name)).collect();
     let usage = format!("Напиши: /claude <проект> <что сделать>\nНапример: /claude {} добавь тесты\n\nПроекты:\n{}", projects[0].name, names.join("\n"));
     let args = args.trim();
     if args.is_empty() {
-        return usage;
+        return (usage, Kb::None);
     }
     let low = args.to_lowercase();
     // самое длинное имя проекта, с которого начинается текст (имена бывают из нескольких слов)
@@ -3442,24 +3521,25 @@ fn tg_claude_task(args: &str) -> String {
     let (project, task) = match found {
         Some(p) => (p.clone(), args.get(p.name.len()..).unwrap_or("").trim().to_string()),
         None if projects.len() == 1 => (projects[0].clone(), args.to_string()),
-        None => return format!("🤔 Не нашёл такой проект.\n\n{usage}"),
+        None => return (format!("🤔 Не нашёл такой проект.\n\n{usage}"), Kb::None),
     };
     if task.is_empty() {
-        return format!("Что сделать в «{}»? Например: /claude {} добавь тесты", project.name, project.name);
+        return (format!("Что сделать в «{}»? Например: /claude {} добавь тесты", project.name, project.name), Kb::None);
     }
     if !std::path::Path::new(&project.path).is_dir() {
-        return format!("Папки проекта «{}» больше нет: {}", project.name, project.path);
+        return (format!("Папки проекта «{}» больше нет: {}", project.name, project.path), Kb::None);
     }
+    let at = Instant::now();
     let ok = with_app(|a| a.open_claude_task(&project.path, &task)).unwrap_or(false);
     if ok {
         tg_mark(0, &project.path);
     }
     crate::mood::note(&format!("telegram: задача для Claude в «{}»", project.name));
     if !ok {
-        return "Не получилось открыть терминал с Claude.".into();
+        return ("Не получилось открыть терминал с Claude.".into(), Kb::None);
     }
     let tail = if done { "Напишу, когда закончит, — ответом можно дать следующую задачу." } else { "Включи «Claude закончил» на странице «Telegram», чтобы узнать, когда он закончит." };
-    format!("🚀 Claude в «{}» взялся: {task}\n{tail}", project.name)
+    (format!("🚀 Claude в «{}» взялся: {task}\n{tail}", project.name), stop_kb(&project.name, &project.path, at))
 }
 
 /// Что стоит — для /list.
