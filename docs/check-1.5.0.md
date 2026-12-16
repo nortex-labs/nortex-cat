@@ -37,7 +37,11 @@
 7. **Расширение**: ChatGPT, Claude и Gemini в браузере. Котик должен видеть «пишет» и «закончил».
 8. **Самообновление**: после выпуска 1.5.0 котик 1.4.0 сам предложит «Обновить».
 
-## VirusTotal (15.12)
+## VirusTotal итоговой сборки (16.12)
+
+Файл выпуска `NortexCat.exe` (17 МБ, SHA-256 `3601F0BE…1A11`) загружен владельцем: [отчёт](https://www.virustotal.com/gui/file/3601f0be0a94a2a425358309d67d9dca3145c6fc949d3cb44734cf0d2a8b1a11/detection). Защитник Windows — чисто. Цифры отчёта сюда не переписаны.
+
+## VirusTotal ранней сборки (15.12)
 
 [Отчёт](https://www.virustotal.com/gui/file/54119673b4c0c912e82aa75a68d3679f3dbe14c1e8c3213925bdec35efe532ab/detection): **9 из 69**. Microsoft (Защитник), Kaspersky, ESET, Avast/AVG, Malwarebytes, Symantec, Sophos — чисто.
 - 7 из 9 — один движок Bitdefender под разными именами (BitDefender, ALYac, Arcabit, Emsisoft, eScan, GData, VIPRE): `Gen:Variant.Yogi.167486` — общая «похожесть», не конкретный вирус.
