@@ -1241,6 +1241,10 @@ impl App {
                 return;
             }
             let ev = Ev::from_json(&v);
+            // писали из Telegram — ответ пришлём, даже если он быстрый (короче «не беспокоить до N секунд»)
+            if matches!(ev.e.as_str(), "Stop" | "StopFailure") && tg_asked(ev.cp, &ev.cd) {
+                self.state.expect_reply(ev.cp);
+            }
             let before = self.state.live(ev.cp);
             let n = self.state.apply(&ev, now);
             // ответили на компьютере или ход кончился — старые кнопки в Telegram убрать
