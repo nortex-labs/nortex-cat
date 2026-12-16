@@ -912,7 +912,12 @@ impl App {
         if matches!(n, Notice::Need { .. }) && from.ask.is_empty() {
             from.transcript.clear();
         }
-        if !want || !self.tg_can() {
+        // задачу или ответ дали из Telegram — ответ этого Claude туда же, всегда
+        let asked = tg_asked(from.pid, &from.dir);
+        if !asked && (!want || !self.tg_can()) {
+            return;
+        }
+        if asked && !crate::telegram::ready() {
             return;
         }
         let (head, project) = match n {
@@ -3179,6 +3184,7 @@ fn tg_to_claude(tag: &str, text: &str) {
     }
     let (pid, project) = tag.split_once('|').map_or((0, ""), |(p, n)| (p.parse::<u32>().unwrap_or(0), n));
     let project = project.to_string();
+    tg_mark(pid, "");
     // процесс с этим номером должен быть всё ещё Claude: иначе текст уйдёт в обычную командную строку
     if pid == 0 || !crate::win::is_claude_exe(&crate::win::process_name(pid)) {
         tg::send(&format!("Claude в «{project}» уже закрыт — некуда отправить."), Kb::None);
@@ -3251,6 +3257,38 @@ fn project_dir(project: &str, dir: &str) -> String {
     Config::load().projects.into_iter().find(|p| p.name.eq_ignore_ascii_case(project) && std::path::Path::new(&p.path).is_dir()).map(|p| p.path).unwrap_or_default()
 }
 
+/// Claude, которым писали из Telegram: номера процессов и папки новых задач (с часом запуска).
+static TG_ASKED: std::sync::Mutex<(Vec<u32>, Vec<(String, Instant)>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+/// Запомнить: этому Claude писали из Telegram.
+fn tg_mark(pid: u32, dir: &str) {
+    let mut g = TG_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if pid != 0 && !g.0.contains(&pid) {
+        g.0.push(pid);
+    }
+    if !dir.is_empty() {
+        g.1.retain(|(d, t)| !d.eq_ignore_ascii_case(dir) && t.elapsed() < Duration::from_secs(12 * 3600));
+        g.1.push((dir.to_string(), Instant::now()));
+    }
+}
+
+/// Этому Claude писали из Telegram? Новую задачу узнаём по папке и привязываем к процессу.
+fn tg_asked(pid: u32, dir: &str) -> bool {
+    let mut g = TG_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if pid != 0 && g.0.contains(&pid) {
+        return true;
+    }
+    let norm = |d: &str| d.trim_end_matches(['\\', '/']).to_lowercase();
+    if let Some(i) = g.1.iter().position(|(d, t)| norm(d) == norm(dir) && t.elapsed() < Duration::from_secs(12 * 3600)) {
+        g.1.remove(i);
+        if pid != 0 {
+            g.0.push(pid);
+        }
+        return true;
+    }
+    false
+}
+
 /// «Только когда тебя нет»: столько секунд без мыши и клавиатуры — значит, ушёл.
 const TG_AWAY_SECS: u64 = 15 * 60;
 
@@ -3303,6 +3341,7 @@ fn tg_launch(project: &str, dir: &str, task: &str) -> String {
     let ok = with_app(|a| a.open_claude_task(&dir, task)).unwrap_or(false);
     crate::mood::note(&format!("telegram: задача для Claude в «{project}»"));
     if ok {
+        tg_mark(0, &dir);
         format!("🚀 Claude в «{project}» взялся: {task}\nНапишу сюда, когда закончит.")
     } else {
         "Не получилось открыть терминал с Claude.".into()
@@ -3318,6 +3357,7 @@ fn tg_claude_key(query: &str, key: &str, msg: i64) {
         return;
     };
     let (pid, project) = tag.split_once('|').map_or((0, ""), |(p, n)| (p.parse::<u32>().unwrap_or(0), n));
+    tg_mark(pid, "");
     if pid == 0 || !crate::win::is_claude_exe(&crate::win::process_name(pid)) {
         tg::answer(query, &format!("Claude в «{project}» уже закрыт"));
         tg::strip(msg);
@@ -3407,6 +3447,9 @@ fn tg_claude_task(args: &str) -> String {
         return format!("Папки проекта «{}» больше нет: {}", project.name, project.path);
     }
     let ok = with_app(|a| a.open_claude_task(&project.path, &task)).unwrap_or(false);
+    if ok {
+        tg_mark(0, &project.path);
+    }
     crate::mood::note(&format!("telegram: задача для Claude в «{}»", project.name));
     if !ok {
         return "Не получилось открыть терминал с Claude.".into();
