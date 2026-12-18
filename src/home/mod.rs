@@ -373,6 +373,8 @@ enum Hit {
     SwSkip(u16),
     SwLang,
     SwForget,
+    SwWordAdd,
+    SwWordDel(u16),
     TgTest,
     TgOff,
     TipScan,
@@ -737,6 +739,10 @@ struct Home {
     edit: HWND,
     edit_want: (i32, i32, i32, i32),
     edit_at: (i32, i32, i32, i32),
+    /// Второе поле: «Не исправлять» на странице «Мяу-свитчер».
+    edit2: HWND,
+    edit2_want: (i32, i32, i32, i32),
+    edit2_at: (i32, i32, i32, i32),
     found: Vec<City>,
     note: String,
     searching: bool,
@@ -822,6 +828,8 @@ struct Home {
     sw_seen: Vec<(String, u32)>,
     sw_note: (String, bool),
     sw_rows: Vec<String>,
+    /// Слова, которые котик не исправляет: (слово, вписали сами).
+    sw_words: Vec<(String, bool)>,
     /// Для чего ждём сочетание: 0 — голос, 1 — свитчер, 2 — пипетка, 3 — текст с экрана.
     capture_for: u8,
     /// Что сказать про сочетания на странице «Инструменты».
@@ -981,6 +989,9 @@ impl Home {
         }
         if !self.edit.is_null() {
             unsafe { InvalidateRect(self.edit, null(), 1) };
+        }
+        if !self.edit2.is_null() {
+            unsafe { InvalidateRect(self.edit2, null(), 1) };
         }
         let cref = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
         let dark: i32 = (!self.light) as i32;
@@ -1373,6 +1384,24 @@ impl Home {
                 DestroyWindow(self.edit);
                 self.edit = null_mut();
             }
+            let want2 = self.page == Page::Switch && !self.hwnd.is_null();
+            if want2 && self.edit2.is_null() {
+                let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+                let cls = wide("EDIT");
+                let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32;
+                self.edit2 = CreateWindowExW(0, cls.as_ptr(), null(), style, 0, 0, 1, 1, self.hwnd, null_mut(), hinst, null());
+                if !self.edit2.is_null() {
+                    SendMessageW(self.edit2, WM_SETFONT, self.fonts.body as usize, 1);
+                    SendMessageW(self.edit2, 0x1501 /* EM_SETCUEBANNER */, 1, wide("Впиши слово: ютуб").as_ptr() as isize);
+                    let old = SetWindowLongPtrW(self.edit2, GWLP_WNDPROC, edit_proc as *const () as isize);
+                    EDIT_OLD.with(|o| o.set(old));
+                    self.edit2_at = (0, 0, 0, 0);
+                }
+            } else if !want2 && !self.edit2.is_null() {
+                DestroyWindow(self.edit2);
+                self.edit2 = null_mut();
+            }
+            crate::switcher::set_quiet(self.edit2 as usize);
         }
     }
 
@@ -1430,6 +1459,14 @@ impl Home {
         }
         self.edit_at = self.edit_want;
         Some((self.edit, self.edit_want))
+    }
+
+    fn edit2_move(&mut self) -> Option<(HWND, (i32, i32, i32, i32))> {
+        if self.edit2.is_null() || self.edit2_want == self.edit2_at {
+            return None;
+        }
+        self.edit2_at = self.edit2_want;
+        Some((self.edit2, self.edit2_want))
     }
 
     /// Переключатель как в Windows.
@@ -1701,6 +1738,9 @@ pub fn open(page: Option<Page>) {
             edit: null_mut(),
             edit_want: (0, 0, 0, 0),
             edit_at: (0, 0, 0, 0),
+            edit2: null_mut(),
+            edit2_want: (0, 0, 0, 0),
+            edit2_at: (0, 0, 0, 0),
             found: Vec::new(),
             note: String::new(),
             searching: false,
@@ -1753,6 +1793,7 @@ pub fn open(page: Option<Page>) {
             sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
             sw_note: (String::new(), false),
             sw_rows: Vec::new(),
+            sw_words: Vec::new(),
             capture_for: 0,
             tool_note: (String::new(), false),
             ai_note: Vec::new(),
@@ -1781,6 +1822,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             EndPaint(hwnd, &ps);
             // поле города едет вместе со страницей
             if let Some((edit, (x, y, w, h))) = with_home(|h| h.edit_move()).flatten() {
+                SetWindowPos(edit, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if let Some((edit, (x, y, w, h))) = with_home(|h| h.edit2_move()).flatten() {
                 SetWindowPos(edit, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             return 0;
@@ -1983,6 +2027,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_home(|h| match h.page {
                 Page::Alarm => h.add_alarm(),
                 Page::Cat => h.start_search(),
+                Page::Switch if wp != 0 && wp == h.edit2 as usize => h.add_word(),
                 _ => {}
             });
             return 0;
@@ -2021,7 +2066,7 @@ thread_local! {
 /// Поле города: Enter — искать (и без писка Windows).
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_KEYDOWN && wp as u16 == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN {
-        PostMessageW(GetParent(hwnd), WM_APP_SEARCH, 0, 0);
+        PostMessageW(GetParent(hwnd), WM_APP_SEARCH, hwnd as usize, 0);
         return 0;
     }
     if msg == WM_CHAR && wp == 13 {
@@ -2568,7 +2613,25 @@ fn click(hit: Hit) {
             });
         }
         Hit::SwLang => crate::win::open_uri("ms-settings:regionlanguage"),
-        Hit::SwForget => crate::switcher::forget(),
+        Hit::SwForget => {
+            crate::switcher::forget();
+            with_home(|h| {
+                h.refresh_switch();
+                h.invalidate();
+            });
+        }
+        Hit::SwWordAdd => {
+            with_home(|h| h.add_word());
+        }
+        Hit::SwWordDel(i) => {
+            if let Some((w, _)) = with_home(|h| h.sw_words.get(i as usize).cloned()).flatten() {
+                crate::switcher::keep_remove(&w);
+            }
+            with_home(|h| {
+                h.refresh_switch();
+                h.invalidate();
+            });
+        }
         Hit::TgBotFather => crate::win::open_uri("https://t.me/BotFather"),
         Hit::TgNext | Hit::TgBack => {
             with_home(|h| {
@@ -2833,6 +2896,9 @@ pub fn render_page(
         edit: null_mut(),
         edit_want: (0, 0, 0, 0),
         edit_at: (0, 0, 0, 0),
+        edit2: null_mut(),
+        edit2_want: (0, 0, 0, 0),
+        edit2_at: (0, 0, 0, 0),
         found: Vec::new(),
         note: String::new(),
         searching: false,
@@ -2886,6 +2952,7 @@ pub fn render_page(
         sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
         sw_note: (String::new(), false),
         sw_rows: Vec::new(),
+        sw_words: [("ютуб", true), ("мурчалка", true), ("github", true), ("приве т", false), ("гошан", false), ("котэ", false)].map(|(w, m)| (w.to_string(), m)).to_vec(),
         capture_for: 0,
         tool_note: (String::new(), false),
         ai_note: Vec::new(),

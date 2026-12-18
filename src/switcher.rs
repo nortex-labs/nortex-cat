@@ -15,7 +15,8 @@
 //! значит, раскладка не та.
 //!
 //! Что помним: только нажатия в текущем поле — в памяти, до клика мышью,
-//! Enter, стрелок или смены окна. Ничего не пишем на диск и не отправляем.
+//! Enter, стрелок или смены окна. На диск — только слова из списка
+//! «Не исправлять» (вписал сам или 3 раза вернул). Никуда не отправляем.
 //! В полях паролей, играх и программах-исключениях лапка не появляется.
 //!
 //! Всё живёт в своём потоке: перехват клавиатуры не должен ждать котика,
@@ -306,6 +307,9 @@ impl Speller {
 }
 
 impl crate::typo::Dict for Speller {
+    fn keep(&self, word: &str) -> bool {
+        kept(word)
+    }
     fn ok(&mut self, lang: Lang, word: &str) -> bool {
         Speller::ok(self, lang, word)
     }
@@ -383,6 +387,10 @@ pub fn judge(typed: &str, lang: Lang, mut ok: impl FnMut(Lang, &str) -> bool) ->
         return if own_word && ok(lang, orig) { Verdict::Right } else { Verdict::Odd };
     }
     if own_word && ok(lang, orig) {
+        return Verdict::Right;
+    }
+    // «ютуб» в английской — «.ne,»: без знаков остаётся «ne», а это уже не то слово
+    if conv_n < orig.chars().count() && crate::words::rank(lang, orig).is_some() {
         return Verdict::Right;
     }
     if ok(lang.other(), conv) {
@@ -471,6 +479,7 @@ pub fn start(main: usize, msg: u32) {
     MAIN.store(main, Ordering::Relaxed);
     MAIN_MSG.store(msg, Ordering::Relaxed);
     TEST.store(std::env::var_os("CLAUDECAT_DATA_DIR").is_some(), Ordering::Relaxed);
+    load_learned();
     std::thread::spawn(work_main);
     spawn_hook();
 }
@@ -854,16 +863,20 @@ impl Buf {
 
 /// Столько раз вернуть одну правку — и котик запомнит слово навсегда.
 const LEARN_AFTER: u32 = 3;
-/// Сколько слов котик запомнил навсегда (для страницы).
-static LEARNED_N: AtomicU32 = AtomicU32::new(0);
-const M_FORGET: u32 = WM_APP + 46;
+/// Слово вписали сами на странице: столько «возвратов» набрать нельзя.
+/// Старые версии прочтут это как «вернули много раз» — тоже не тронут.
+const MANUAL: u32 = 1000;
+/// Слова, которые котик не исправляет (или уже возвращали 1–2 раза): слово → сколько раз.
+static WORDS: Mutex<std::collections::BTreeMap<String, u32>> = Mutex::new(std::collections::BTreeMap::new());
+/// Поле, где котик молчит: туда вписывают слова, которые не исправлять.
+static QUIET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn learned_path() -> std::path::PathBuf {
     crate::config::data_dir().join("switcher-learned.txt")
 }
 
 /// Строки «3<Tab>слово».
-fn parse_learned(text: &str) -> std::collections::HashMap<String, u32> {
+fn parse_learned(text: &str) -> std::collections::BTreeMap<String, u32> {
     text.lines()
         .filter_map(|l| {
             let (n, w) = l.split_once('\t')?;
@@ -873,17 +886,12 @@ fn parse_learned(text: &str) -> std::collections::HashMap<String, u32> {
         .collect()
 }
 
-fn load_learned() -> std::collections::HashMap<String, u32> {
-    let m = parse_learned(&std::fs::read_to_string(learned_path()).unwrap_or_default());
-    LEARNED_N.store(m.values().filter(|n| **n >= LEARN_AFTER).count() as u32, Ordering::Relaxed);
-    m
+fn load_learned() {
+    *lock(&WORDS) = parse_learned(&std::fs::read_to_string(learned_path()).unwrap_or_default());
 }
 
-fn save_learned(m: &std::collections::HashMap<String, u32>) {
-    LEARNED_N.store(m.values().filter(|n| **n >= LEARN_AFTER).count() as u32, Ordering::Relaxed);
-    let mut v: Vec<_> = m.iter().collect();
-    v.sort();
-    let text: String = v.iter().map(|(w, n)| format!("{n}\t{w}\n")).collect();
+fn save_learned(m: &std::collections::BTreeMap<String, u32>) {
+    let text: String = m.iter().map(|(w, n)| format!("{n}\t{w}\n")).collect();
     let _ = std::fs::create_dir_all(crate::config::data_dir());
     if text.is_empty() {
         let _ = std::fs::remove_file(learned_path());
@@ -892,14 +900,106 @@ fn save_learned(m: &std::collections::HashMap<String, u32>) {
     }
 }
 
-/// Сколько слов котик запомнил навсегда.
-pub fn learned() -> u32 {
-    LEARNED_N.load(Ordering::Relaxed)
+/// Слова, которые котик не исправляет: (слово, вписали сами). Сначала свои.
+pub fn kept_words() -> Vec<(String, bool)> {
+    let m = lock(&WORDS);
+    let mut v: Vec<_> = m.iter().filter(|(_, n)| **n >= LEARN_AFTER).map(|(w, n)| (w.clone(), *n >= MANUAL)).collect();
+    v.sort_by_key(|x| !x.1);
+    v
 }
 
-/// Забыть всё, что запомнил.
+/// Вписать слова (через пробел или запятую). Возвращает, сколько слов поняли.
+pub fn keep_add(text: &str) -> usize {
+    let mut m = lock(&WORDS);
+    let mut n = 0;
+    for w in words_in(text) {
+        m.insert(w, MANUAL);
+        n += 1;
+    }
+    if n > 0 {
+        save_learned(&m);
+    }
+    n
+}
+
+fn words_in(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .map(|w| crate::typo::split(w).1.to_lowercase())
+        .filter(|w| w.chars().any(char::is_alphabetic))
+        .collect()
+}
+
+/// Убрать слово из списка — котик снова его исправляет.
+pub fn keep_remove(word: &str) {
+    let mut m = lock(&WORDS);
+    if m.remove(word).is_some() {
+        save_learned(&m);
+    }
+}
+
+/// Забыть всё, что запомнил сам. Вписанные руками слова остаются.
 pub fn forget() {
-    post(&WORK_THREAD, M_FORGET);
+    let mut m = lock(&WORDS);
+    m.retain(|_, n| *n >= MANUAL);
+    save_learned(&m);
+}
+
+/// В этом поле (окно) котик ничего не исправляет.
+pub fn set_quiet(hwnd: usize) {
+    QUIET.store(hwnd, Ordering::Relaxed);
+}
+
+/// Это слово не исправлять: оно в списке — само или, если вписано руками, в другом падеже.
+pub fn kept(word: &str) -> bool {
+    let w = word.to_lowercase();
+    let core = crate::typo::split(&w).1;
+    let m = lock(&WORDS);
+    kept_in(&m, &w) || (core != w && kept_in(&m, core))
+}
+
+fn kept_in(m: &std::collections::BTreeMap<String, u32>, w: &str) -> bool {
+    if w.is_empty() {
+        return false;
+    }
+    m.get(w).is_some_and(|n| *n >= LEARN_AFTER) || m.iter().any(|(k, n)| *n >= MANUAL && same_word(k, w))
+}
+
+/// «ютуб» и «ютуба», «ютубом» — одно слово (только русские, от 4 букв).
+fn same_word(base: &str, w: &str) -> bool {
+    const ENDS: &[&str] = &[
+        "", "а", "я", "о", "е", "и", "ы", "у", "ю", "й", "ь", "ом", "ем", "ой", "ей", "ов", "ев", "ам", "ям", "ах", "ях", "ами", "ями",
+    ];
+    if base.chars().count() < 4 || !base.chars().all(|c| ('а'..='я').contains(&c) || c == 'ё') {
+        return false;
+    }
+    let stem = base.strip_suffix(['а', 'я', 'о', 'е', 'й', 'ь']).unwrap_or(base);
+    w.strip_prefix(stem).is_some_and(|end| ENDS.contains(&end))
+}
+
+/// Правку вернули Backspace'ом. Три раза — запомнить навсегда (`switcher-learned.txt`).
+fn learn(word: String) {
+    if word.is_empty() {
+        return;
+    }
+    let mut m = lock(&WORDS);
+    let n = m.entry(word).or_insert(0);
+    if *n < MANUAL - 1 {
+        *n += 1;
+        save_learned(&m);
+    }
+}
+
+/// Какие слова вернули: при замене слово на слово — только те, что котик менял.
+fn undone(was: &str, now: &str) -> Vec<String> {
+    let core = |w: &str| crate::typo::split(w).1.to_lowercase();
+    let (a, b): (Vec<&str>, Vec<&str>) = (was.split(' ').collect(), now.split(' ').collect());
+    if a.len() == b.len() {
+        let v: Vec<String> = a.iter().zip(&b).map(|(x, y)| (core(x), core(y))).filter(|(x, y)| x != y && !x.is_empty()).map(|x| x.0).collect();
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    vec![core(was)]
 }
 
 // ---------------------------------------------------------------- рабочий поток
@@ -915,10 +1015,6 @@ struct Work {
     rehooked: Option<Instant>,
     /// Когда последний раз писали в журнал: [пропал, завис].
     logged: [Option<Instant>; 2],
-    /// Слова, исправление которых вернули Backspace'ом: больше не трогаем.
-    ignored: std::collections::HashSet<String>,
-    /// Сколько раз возвращали каждое слово (хранится в файле).
-    learned: std::collections::HashMap<String, u32>,
     fix_hotkey: Option<crate::keys::Combo>,
     /// Искорки над исправленным словом.
     fx: HWND,
@@ -977,7 +1073,8 @@ impl Work {
         let Some(sp) = self.speller.as_mut() else { return };
         let mut v = judge(&word, lang, |l, w| sp.ok(l, w));
         // слово, исправление которого возвращали, — для котика правильное
-        if self.ignored.contains(&word.to_lowercase()) || self.ignored.contains(&crate::typo::split(&word).1.to_lowercase()) {
+        let keep = kept(&word);
+        if keep {
             v = Verdict::Right;
         }
         let letters = trim_word(&word).chars().count();
@@ -1003,14 +1100,14 @@ impl Work {
             if TYPOS.load(Ordering::Relaxed) {
                 if let Some((ps, shown, typed)) = &before {
                     let pair = format!("{} {}", crate::typo::split(shown).1, core).to_lowercase();
-                    if !self.ignored.contains(&pair) {
+                    if !keep && !kept(&pair) && !kept(shown) {
                         if let Some(j) = crate::typo::join(typed, &word, lang, sp) {
                             fix = Some(swap(start - ps, j));
                         }
                     }
                 }
             }
-            if fix.is_none() && AUTO.load(Ordering::Relaxed) {
+            if fix.is_none() && !keep && AUTO.load(Ordering::Relaxed) {
                 fix = crate::typo::tidy(&prev, &word, lang, |l, w| sp.ok(l, w)).map(|(back, t)| swap(back, t));
             }
             // не слово; «сабака» — Unknown: в другой раскладке там знаки («cf,frf»)
@@ -1022,7 +1119,7 @@ impl Work {
                 && typo_like
                 && !name
                 && crate::typo::candidate(core, lang)
-                && !self.ignored.contains(&core.to_lowercase())
+                && !keep
             {
                 // свой подбор по частоте и прошлому слову + варианты Windows
                 let left = prev.split_whitespace().last();
@@ -1040,7 +1137,7 @@ impl Work {
                         if ppost.is_empty()
                             && !pname
                             && crate::typo::candidate(pcore, lang)
-                            && !self.ignored.contains(&pcore.to_lowercase())
+                            && !kept(pcore)
                             && !sp.ok(lang, pcore)
                         {
                             let options = sp.suggest(lang, pcore);
@@ -1280,33 +1377,14 @@ impl Work {
             drop(g);
             // раскладку здесь возвращают в третий раз — это твои слова, не трогать
             for w in u.was.split(' ').map(|w| crate::typo::split(w).1.to_lowercase()).filter(|w| !w.is_empty()) {
-                self.learn(w, false);
+                learn(w);
             }
         } else {
             // вернул в третий раз — слово твоё, больше не трогаем (случайное не запоминаем)
-            self.learn(crate::typo::split(&u.was).1.to_lowercase(), false);
+            for w in undone(&u.was, &u.now) {
+                learn(w);
+            }
         }
-    }
-
-    /// Правку вернули Backspace'ом. `now` — сразу не трогать до перезапуска.
-    /// Три раза — запомнить навсегда (`switcher-learned.txt`).
-    fn learn(&mut self, word: String, now: bool) {
-        if word.is_empty() {
-            return;
-        }
-        let n = self.learned.entry(word.clone()).or_insert(0);
-        *n += 1;
-        if now || *n >= LEARN_AFTER {
-            self.ignored.insert(word);
-        }
-        save_learned(&self.learned);
-    }
-
-    /// «Забыть»: всё, что котик запомнил, — снова исправлять.
-    fn forget(&mut self) {
-        self.learned.clear();
-        self.ignored.clear();
-        save_learned(&self.learned);
     }
 
     /// Исправить выделенный текст целиком: раскладку, опечатки, мелочи.
@@ -1441,6 +1519,10 @@ fn fixed_text(seg: &[Key], to: Lang) -> String {
 /// Здесь можно показывать лапку: не пароль, не игра, не исключение.
 fn may_show(fg: HWND) -> bool {
     if GAME.load(Ordering::Relaxed) {
+        return false;
+    }
+    let quiet = QUIET.load(Ordering::Relaxed);
+    if quiet != 0 && focused(fg) as usize == quiet {
         return false;
     }
     let exe = fg_exe(fg);
@@ -1874,6 +1956,16 @@ const IID_IUIAUTOMATION: windows_sys::core::GUID = windows_sys::core::GUID::from
 
 /// Сейчас в фокусе поле пароля: обычное поле Windows со звёздочками или
 /// (браузеры и прочие) по UI Automation.
+/// Поле с фокусом в этом окне.
+fn focused(fg: HWND) -> HWND {
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let tid = GetWindowThreadProcessId(fg, null_mut());
+        if GetGUIThreadInfo(tid, &mut info) != 0 { info.hwndFocus } else { null_mut() }
+    }
+}
+
 fn focused_password(fg: HWND) -> bool {
     use windows_sys::Win32::System::Com::*;
     unsafe {
@@ -2227,11 +2319,7 @@ fn work_main() {
         let fx = CreateWindowExW(ex, cls.as_ptr(), fx_title.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null());
         SetTimer(paw, T_IDLE, 30_000, None);
         SetTimer(paw, T_WATCH, 3000, None);
-        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None, ping: None, rehooked: None, logged: [None; 2], ignored: Default::default(), learned: Default::default(), fix_hotkey: None, fx, fx_surface: None, fx_anim: None }));
-        with_work(|w| {
-            w.learned = load_learned();
-            w.ignored = w.learned.iter().filter(|(_, n)| **n >= LEARN_AFTER).map(|(k, _)| k.clone()).collect();
-        });
+        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None, ping: None, rehooked: None, logged: [None; 2], fix_hotkey: None, fx, fx_surface: None, fx_anim: None }));
         with_work(|w| w.sync());
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -2245,9 +2333,6 @@ fn work_main() {
                     }
                     M_HIDE => {
                         with_work(|w| w.hide());
-                    }
-                    M_FORGET => {
-                        with_work(|w| w.forget());
                     }
                     M_CONFIG => {
                         with_work(|w| w.sync());
@@ -2284,6 +2369,30 @@ mod tests {
         assert_eq!(guess_lang("руддщ"), Lang::Ru);
         assert_eq!(key_char(0xBC, false, Lang::Ru), Some('б'));
         assert_eq!(key_char(b'2', true, Lang::Ru), Some('"'));
+    }
+
+    #[test]
+    fn keeps_words() {
+        let m = parse_learned("1000\tютуб\n3\tприве\n2\tкотек\n1000\tабв\n");
+        for w in ["ютуб", "ютуба", "ютубом", "ютубе", "приве", "абв"] {
+            assert!(kept_in(&m, w), "{w}");
+        }
+        // запомненное сам — только точно; вернули 2 раза — ещё исправляем; короткое — без падежей
+        for w in ["ютубер", "приветы", "привеа", "котек", "абва", "ют", ""] {
+            assert!(!kept_in(&m, w), "{w}");
+        }
+        assert!(same_word("телега", "телегой") && !same_word("телега", "телевизор"));
+        assert_eq!(words_in(" Ютуб, мурчалка; 12 — GitHub!"), ["ютуб", "мурчалка", "github"]);
+        // по следующему слову: запомнить то, что меняли, а не пару
+        assert_eq!(undone("етеб дела", "тебе дела"), ["етеб"]);
+        assert_eq!(undone("приве т", "привет"), ["приве т"]);
+        assert_eq!(undone("ютуба", "клуба"), ["ютуба"]);
+    }
+
+    #[test]
+    fn known_word_is_not_layout() {
+        let dict = |l: Lang, w: &str| l == Lang::En && w.eq_ignore_ascii_case("ne");
+        assert_eq!(judge("ютуб", Lang::Ru, dict), Verdict::Right);
     }
 
     #[test]

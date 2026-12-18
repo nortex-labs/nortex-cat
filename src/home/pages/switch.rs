@@ -9,7 +9,49 @@ impl Home {
             self.sw = st;
             self.sw_opts = crate::app::sw_opts().unwrap_or(self.sw_opts);
             self.sw_seen = crate::switcher::seen();
+            self.sw_words = crate::switcher::kept_words();
         }
+    }
+
+    /// Enter или «Добавить»: вписать слова в «Не исправлять».
+    pub(in crate::home) fn add_word(&mut self) {
+        if self.edit2.is_null() {
+            return;
+        }
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetWindowTextW(self.edit2, buf.as_mut_ptr(), buf.len() as i32) };
+        let q = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        if crate::switcher::keep_add(&q) > 0 {
+            unsafe { SetWindowTextW(self.edit2, wide("").as_ptr()) };
+            self.refresh_switch();
+            self.invalidate();
+        }
+    }
+
+    /// Слова плашками с крестиком; `own` — вписанные руками. Возвращает высоту.
+    fn word_chips(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, own: bool, draw: bool) -> i32 {
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let (h, gap) = (p(30), p(8));
+        let (mut cx, mut cy) = (x, y);
+        for (i, (word, _)) in self.sw_words.clone().iter().enumerate().filter(|(_, s)| s.1 == own) {
+            let tw = mask_of(word, self.fonts.body, w - p(44)).w;
+            let cw = tw + p(44);
+            if cx > x && cx + cw > x + w {
+                cx = x;
+                cy += h + gap;
+            }
+            if draw {
+                let hot = self.hit(cx, cy, cw, h, Hit::SwWordDel(i as u16));
+                let r = h as f32 / 2.0;
+                c.round_rect(cx, cy, cw, h, r, if hot { self.pal.hover } else { self.pal.track });
+                c.round_stroke(cx, cy, cw, h, r, 1.0, if hot { self.pal.accent } else { self.pal.border });
+                text_w(c, word, self.fonts.body, cx + p(14), cy + p(6), w - p(44), self.pal.text);
+                text_c(c, "×", self.fonts.bold, cx + cw - p(17), cy + h / 2, if hot { self.pal.accent } else { self.pal.sub });
+            }
+            cx += cw + gap;
+        }
+        cy + h - y
     }
 
     /// Сочетание клавиш «как клавиша» и кнопка «Сменить». Возвращает высоту строки.
@@ -63,7 +105,6 @@ impl Home {
         let h_try = pad + p(28) + p(52) + p(12) + para_h(how, small, inner) + dict_h + pad;
 
         // ---- правила
-        let learned = crate::switcher::learned();
         let rules = [
             (Hit::SwOn, "Раскладка", "русский ↔ английский", "ghbdtn", "привет", on, true),
             (Hit::SwTypos, "Опечатки — сами", "короткие слова и имена не трогает", "приет", "привет", self.sw_opts.0, on),
@@ -71,7 +112,7 @@ impl Home {
             (Hit::SwLayoutAuto, "Раскладка без Tab", "проба: сразу, без лапки", "руддщ", "hello", self.sw_opts.2, on),
         ];
         let rr = p(62);
-        let h_rules_min = pad + rules.len() as i32 * rr + if learned > 0 { p(64) } else { 0 } + p(4);
+        let h_rules_min = pad + rules.len() as i32 * rr + p(4);
 
         // ---- сочетания
         let capture = self.key_capture && self.capture_for == 1;
@@ -165,21 +206,41 @@ impl Home {
             }
             self.switch(c, rx + half - pad - p(44), iy + (rr - p(24)) / 2, val && enabled);
         }
-        if learned > 0 {
-            let iy = ry + p(6) + rules.len() as i32 * rr;
-            c.fill_rect(rx + pad, iy, inner, 1, self.pal.border);
-            let n = learned as u64;
-            let word = plural(n, "слово", "слова", "слов");
-            let (tw0, _) = text(c, "Запомнил ", self.fonts.bold, rx + pad, iy + p(12), self.pal.text);
-            let (nw, _) = text(c, &n.to_string(), self.fonts.num, rx + pad + tw0, iy + p(13), self.pal.accent);
-            text(c, &format!(" {word}"), self.fonts.bold, rx + pad + tw0 + nw, iy + p(12), self.pal.text);
-            let bw = mask_of("Забыть", self.fonts.body, 4000).w + p(28);
-            text_w(c, "ты трижды возвращал — больше не трогает", small, rx + pad, iy + p(33), inner - bw - p(10), self.pal.sub);
-            self.button(c, rx + half - pad - bw, iy + p(16), bw, p(30), "Забыть", false, Hit::SwForget);
-        }
-
         // ---- где не работает и что помнит
-        let y2 = if wide { y + h_rules + gap } else { ry + h_rules + gap };
+        let yw = if wide { y + h_rules + gap } else { ry + h_rules + gap };
+
+        // ---- «Не исправлять»: вписанные слова и те, что котик запомнил сам
+        let full = cw - 2 * pad;
+        let own = self.sw_words.iter().any(|w| w.1);
+        let auto = self.sw_words.iter().any(|w| !w.1);
+        let about = "Эти слова котик оставит как есть, в любом падеже. Нажми на слово — уберёт из списка";
+        let h_own = if own { self.word_chips(c, 0, 0, full, true, false) + p(14) } else { 0 };
+        let h_auto = p(40) + if auto { self.word_chips(c, 0, 0, full, false, false) } else { p(16) };
+        let h_words = pad + p(28) + para_h(about, small, full) + p(12) + p(40) + p(14) + h_own + h_auto + pad;
+        card(c, &self.pal, x0, yw, cw, h_words, dpi);
+        text(c, "Не исправлять", self.fonts.bold, x0 + pad, yw + pad, self.pal.text);
+        let mut yy = yw + pad + p(28);
+        yy += para(c, about, small, x0 + pad, yy, full, self.pal.sub) + p(12);
+        let bw = mask_of("Добавить", self.fonts.body, 4000).w + p(32);
+        let fw = (full - bw - p(10)).min(p(420));
+        c.round_rect(x0 + pad, yy, fw, p(40), p(12) as f32, self.pal.track);
+        c.round_stroke(x0 + pad, yy, fw, p(40), p(12) as f32, 1.0, self.pal.border);
+        self.edit2_want = (x0 + pad + p(14), yy + (p(40) - eh) / 2, fw - p(28), eh);
+        self.button(c, x0 + pad + fw + p(10), yy + p(3), bw, p(34), "Добавить", true, Hit::SwWordAdd);
+        yy += p(40) + p(14);
+        if own {
+            yy += self.word_chips(c, x0 + pad, yy, full, true, true) + p(14);
+        }
+        c.fill_rect(x0 + pad, yy, full, 1, self.pal.border);
+        text(c, "Запомнил сам — ты 3 раза вернул", self.fonts.bold, x0 + pad, yy + p(12), self.pal.text);
+        if auto {
+            let bw = mask_of("Забыть все", self.fonts.body, 4000).w + p(28);
+            self.button(c, x0 + cw - pad - bw, yy + p(7), bw, p(28), "Забыть все", false, Hit::SwForget);
+            self.word_chips(c, x0 + pad, yy + p(40), full, false, true);
+        } else {
+            text_w(c, "Пока пусто. Вернуть слово — Backspace сразу после исправления", small, x0 + pad, yy + p(36), full, self.pal.sub);
+        }
+        let y2 = yw + h_words + gap;
         let mut rows: Vec<(String, u32, bool)> = self.sw_seen.iter().map(|(e, n)| (e.clone(), *n, skip.contains(e))).collect();
         for e in &skip {
             if !rows.iter().any(|r| r.0 == *e) {
@@ -190,7 +251,7 @@ impl Home {
         self.sw_rows = rows.iter().map(|r| r.0.clone()).collect();
         let rh = p(50);
         let h_apps = pad + p(28) + if rows.is_empty() { p(30) } else { rows.len() as i32 * rh } + p(4);
-        let privacy = "Котик держит в памяти только последние слова в текущем поле — до клика мышью, Enter или смены окна. Ничего не записывает на диск и никуда не отправляет. Слова проверяет словарями Windows, без интернета.";
+        let privacy = "Котик держит в памяти только последние слова в текущем поле — до клика мышью, Enter или смены окна. На диск пишет только слова, которые ты вернул или вписал в «Не исправлять». Никуда не отправляет. Слова проверяет словарями Windows, без интернета.";
         let h_priv = pad + p(28) + para_h(privacy, small, inner) + pad;
         let hrow = if wide { h_apps.max(h_priv) } else { h_apps };
         card(c, &self.pal, x0, y2, half, hrow, dpi);

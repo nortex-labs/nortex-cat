@@ -555,6 +555,10 @@ pub fn sentence_start(prev: &str) -> bool {
 pub trait Dict {
     fn ok(&mut self, lang: Lang, word: &str) -> bool;
     fn suggest(&mut self, lang: Lang, word: &str) -> Vec<String>;
+    /// Слово из списка «Не исправлять».
+    fn keep(&self, _word: &str) -> bool {
+        false
+    }
 }
 
 /// Исправить готовый текст целиком (выделенное): раскладку, опечатки, мелочи.
@@ -576,7 +580,7 @@ pub fn fix_text(text: &str, d: &mut dyn Dict) -> String {
         if parts[i].0 && parts[i + 1].1 == " " && parts[i + 2].0 {
             let (l, r) = (&parts[i].1, &parts[i + 2].1);
             let lang = guess_lang(l);
-            if guess_lang(r) == lang {
+            if guess_lang(r) == lang && !d.keep(l) && !d.keep(r) {
                 if let Some(j) = join(l, r, lang, d) {
                     parts[i].1 = j;
                     parts.drain(i + 1..i + 3);
@@ -591,7 +595,7 @@ pub fn fix_text(text: &str, d: &mut dyn Dict) -> String {
         .map(|(w, s)| {
             w.then(|| {
                 let l = guess_lang(s);
-                (l, judge(s, l, |a, b| d.ok(a, b)))
+                (l, if d.keep(s) { Verdict::Right } else { judge(s, l, |a, b| d.ok(a, b)) })
             })
         })
         .collect();
@@ -621,7 +625,8 @@ pub fn fix_text(text: &str, d: &mut dyn Dict) -> String {
             }
             Verdict::Odd | Verdict::Unknown => {
                 let (pre, core, post) = split(s);
-                if candidate(core, lang) {
+                // «ютуб», «щас» — так пишут: варианты Windows тут только портят
+                if candidate(core, lang) && crate::words::rank(lang, core).is_none() {
                     let opts = d.suggest(lang, core);
                     let pos = words.iter().position(|&k| k == i).unwrap_or(0);
                     let ctx = Ctx {
@@ -634,6 +639,10 @@ pub fn fix_text(text: &str, d: &mut dyn Dict) -> String {
                 }
             }
             Verdict::Right => {}
+        }
+        if d.keep(s) {
+            out.push_str(&t);
+            continue;
         }
         if let Some((back, nt)) = tidy(&out, &t, tl, |a, b| d.ok(a, b)) {
             for _ in 0..back {
