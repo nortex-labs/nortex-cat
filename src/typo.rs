@@ -398,11 +398,52 @@ pub fn best(core: &str, lang: Lang, windows: &[String]) -> Option<String> {
 
 /// То же с соседними словами: «скажи как етеб» → «тебе», а не «тебя».
 pub fn best_in(core: &str, lang: Lang, windows: &[String], ctx: Ctx) -> Option<String> {
-    let n = core.chars().count();
-    if n < 4 || crate::words::rank(lang, core).is_some() {
-        return None; // так пишут: «щас», «норм», «гошан» и т.п.
+    weigh(core, lang, windows, ctx).0
+}
+
+/// Исправить самому или спросить: (уверенный вариант, варианты для вопроса). Есть первый —
+/// второго нет. Оба пустые — слово похоже не на опечатку, а на своё (сленг, название).
+pub fn weigh(core: &str, lang: Lang, windows: &[String], ctx: Ctx) -> (Option<String>, Vec<String>) {
+    if core.chars().count() < 4 || crate::words::rank(lang, core).is_some() {
+        return (None, Vec::new()); // так пишут: «щас», «норм», «гошан» и т.п.
     }
     let opts = options(core, lang, windows, ctx);
+    match decide(core, &opts) {
+        Some(w) => (Some(w), Vec::new()),
+        None => (None, unsure(core, &opts)),
+    }
+}
+
+/// Сколько вариантов показывать: правильного нет среди трёх — быстрее перепечатать.
+pub const ASK: usize = 3;
+
+/// Варианты для вопроса: похожие на набранное и не редкие, лучшие первыми.
+fn unsure(core: &str, opts: &[Cand]) -> Vec<String> {
+    let n = core.chars().count();
+    let (typo, score) = match n {
+        0..=4 => (10, 30),
+        5 => (12, 34),
+        6..=7 => (15, 38),
+        _ => (20, 44),
+    };
+    let good = |o: &&Cand| o.typo <= typo && o.score <= score;
+    let Some(first) = opts.iter().find(good) else { return Vec::new() };
+    let mut v: Vec<String> = Vec::new();
+    for o in opts.iter().filter(good).filter(|o| o.score <= first.score + 14) {
+        let w = match_case(core, &o.word);
+        if !v.contains(&w) {
+            v.push(w);
+        }
+        if v.len() == ASK {
+            break;
+        }
+    }
+    v
+}
+
+/// Вариант, который можно поставить без вопроса.
+fn decide(core: &str, opts: &[Cand]) -> Option<String> {
+    let n = core.chars().count();
     // сколько ошибок можно: короткое слово — одну, длинное — две; и насколько редкое слово
     let (limit, most) = match n {
         0..=4 => (10, 26),

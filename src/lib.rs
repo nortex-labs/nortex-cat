@@ -18,6 +18,7 @@ pub mod canvas;
 pub mod icons;
 pub mod config;
 pub mod crash;
+pub mod doubt;
 pub mod drop;
 pub mod event;
 pub mod fleas;

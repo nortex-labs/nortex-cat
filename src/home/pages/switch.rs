@@ -108,6 +108,7 @@ impl Home {
         let rules = [
             (Hit::SwOn, "Раскладка", "русский ↔ английский", "ghbdtn", "привет", on, true),
             (Hit::SwTypos, "Опечатки — сами", "короткие слова и имена не трогает", "приет", "привет", self.sw_opts.0, on),
+            (Hit::SwAsk, "Не уверен — спросит", "мордочка над словом, щелчок — варианты", "етеб", "тебе?", self.sw_opts.3, on && self.sw_opts.0),
             (Hit::SwAuto, "Мелочи — сами", "пробел после запятой, заглавная, тире", ",а", ", а", self.sw_opts.1, on),
             (Hit::SwLayoutAuto, "Раскладка без Tab", "проба: сразу, без лапки", "руддщ", "hello", self.sw_opts.2, on),
         ];
@@ -232,7 +233,7 @@ impl Home {
             yy += self.word_chips(c, x0 + pad, yy, full, true, true) + p(14);
         }
         c.fill_rect(x0 + pad, yy, full, 1, self.pal.border);
-        text(c, "Запомнил сам — ты 3 раза вернул", self.fonts.bold, x0 + pad, yy + p(12), self.pal.text);
+        text(c, "Запомнил сам — 3 раза вернул или нажал крестик", self.fonts.bold, x0 + pad, yy + p(12), self.pal.text);
         if auto {
             let bw = mask_of("Забыть все", self.fonts.body, 4000).w + p(28);
             self.button(c, x0 + cw - pad - bw, yy + p(7), bw, p(28), "Забыть все", false, Hit::SwForget);
@@ -251,7 +252,7 @@ impl Home {
         self.sw_rows = rows.iter().map(|r| r.0.clone()).collect();
         let rh = p(50);
         let h_apps = pad + p(28) + if rows.is_empty() { p(30) } else { rows.len() as i32 * rh } + p(4);
-        let privacy = "Котик держит в памяти только последние слова в текущем поле — до клика мышью, Enter или смены окна. На диск пишет только слова, которые ты вернул или вписал в «Не исправлять». Никуда не отправляет. Слова проверяет словарями Windows, без интернета.";
+        let privacy = "Котик держит в памяти только последние слова в текущем поле — до клика мышью, Enter или смены окна. На диск пишет только слова, которые ты вернул, отметил крестиком или вписал в «Не исправлять». Никуда не отправляет. Слова проверяет словарями Windows, без интернета.";
         let h_priv = pad + p(28) + para_h(privacy, small, inner) + pad;
         let hrow = if wide { h_apps.max(h_priv) } else { h_apps };
         card(c, &self.pal, x0, y2, half, hrow, dpi);

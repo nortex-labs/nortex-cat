@@ -405,6 +405,8 @@ pub fn judge(typed: &str, lang: Lang, mut ok: impl FnMut(Lang, &str) -> bool) ->
 static ON: AtomicBool = AtomicBool::new(false);
 /// Опечатки — сами, пока печатаешь.
 static TYPOS: AtomicBool = AtomicBool::new(false);
+/// Не уверен, как исправить, — спросить: мордочка над словом и список вариантов.
+static ASK: AtomicBool = AtomicBool::new(false);
 /// Мелочи — сами.
 static AUTO: AtomicBool = AtomicBool::new(false);
 /// Раскладка — сама, без Tab.
@@ -444,7 +446,7 @@ static HOTKEY_OK: AtomicU32 = AtomicU32::new(0);
 /// Где появлялась лапка: (exe, сколько раз).
 static SEEN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// Нажатия в текущем поле.
-static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, chain: Chain::NEW, undo: None, undo_now: None, no_layout: false, fixed: None, gen: 0 });
+static BUF: Mutex<Buf> = Mutex::new(Buf { keys: Vec::new(), fg: 0, caps: false, chain: Chain::NEW, undo: None, undo_now: None, no_layout: false, fixed: None, doubts: Vec::new(), gen: 0 });
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -457,10 +459,17 @@ const M_HIDE: u32 = WM_APP + 43;
 const M_REHOOK: u32 = WM_APP + 44;
 /// Backspace сразу после исправления — вернуть как было.
 const M_UNDO: u32 = WM_APP + 45;
+/// Сомнения изменились или исчезли.
+const M_DOUBT: u32 = WM_APP + 46;
+/// Щёлкнули по котику на панели задач: открыть список.
+const M_OPEN: u32 = WM_APP + 47;
+/// Esc при открытом списке.
+const M_CLOSE: u32 = WM_APP + 48;
 const T_HIDE: usize = 1;
 const T_IDLE: usize = 2;
 const T_WATCH: usize = 3;
 const T_FX: usize = 4;
+const T_DOUBT: usize = 5;
 const HOTKEY_ID: i32 = 7;
 const FIX_HOTKEY_ID: i32 = 8;
 /// Лапка висит столько, если не нажать Tab.
@@ -473,6 +482,10 @@ pub const NOTE_PAW: usize = 1;
 pub const NOTE_FIXED: usize = 2;
 /// Исправил опечатку или склеил слово.
 pub const NOTE_TYPO: usize = 3;
+/// Сомневается, а показать у слова или в углу негде: котик кричит сам (`doubt_text`).
+pub const NOTE_DOUBT: usize = 4;
+/// Все сомнения с котика разобраны.
+pub const NOTE_DONE: usize = 5;
 
 /// Запуск при старте котика.
 pub fn start(main: usize, msg: u32) {
@@ -512,11 +525,14 @@ pub struct Auto {
     pub typos: bool,
     pub tidy: bool,
     pub layout: bool,
+    /// Спрашивать, когда не уверен.
+    pub ask: bool,
 }
 
 pub fn configure(on: bool, auto: Auto, skip: &[String], hotkey: Option<crate::keys::Combo>, fix_hotkey: Option<crate::keys::Combo>) {
     ON.store(on, Ordering::Relaxed);
     TYPOS.store(auto.typos, Ordering::Relaxed);
+    ASK.store(auto.typos && auto.ask, Ordering::Relaxed);
     AUTO.store(auto.tidy, Ordering::Relaxed);
     LAYOUT_AUTO.store(auto.layout, Ordering::Relaxed);
     *lock(&FIX_HOTKEY) = fix_hotkey;
@@ -734,6 +750,32 @@ struct Swap {
     text: String,
 }
 
+/// Слово, которое котик не решился исправить сам.
+#[derive(Clone, Debug, PartialEq)]
+struct Doubt {
+    id: u64,
+    /// Где начинается (в нажатиях) и что набрано — без знаков по краям.
+    start: usize,
+    word: String,
+    opts: Vec<String>,
+    born: Instant,
+    /// Следующее слово уже набрано: сам котик его больше не исправит — можно спрашивать.
+    ripe: bool,
+    /// Нажали крестик.
+    off: bool,
+}
+
+impl Doubt {
+    fn end(&self) -> usize {
+        self.start + self.word.chars().count()
+    }
+}
+
+/// Больше вопросов разом не держим: самые старые забываются.
+const DOUBTS_MAX: usize = 8;
+/// Последнее слово: ждём, не станет ли понятно по следующему, и только потом спрашиваем.
+const DOUBT_WAIT: Duration = Duration::from_millis(900);
+
 struct Buf {
     keys: Vec<Key>,
     /// Активное окно (как число — чтобы жить в static).
@@ -749,13 +791,56 @@ struct Buf {
     /// Слово, которое котик только что исправил: (начало, как набрали, как стало).
     /// Нужно, чтобы склеить его со следующим: «Приве» → «Привет», потом «т».
     fixed: Option<(usize, String, String)>,
+    /// Слова, о которых надо спросить, — по порядку в тексте.
+    doubts: Vec<Doubt>,
     /// Растёт при каждом сбросе: рабочий поток так видит, что его слово устарело.
     gen: u64,
 }
 
 impl Buf {
+    /// Текст с `start` длиной `len` заменили на `new` букв: сдвинуть вопросы после него.
+    fn doubts_moved(&mut self, start: usize, len: usize, new: usize) {
+        self.doubts.retain(|d| d.end() <= start || d.start >= start + len);
+        for d in self.doubts.iter_mut().filter(|d| d.start >= start + len) {
+            d.start = d.start + new - len;
+        }
+    }
+
+    /// Вопросы больше не про это место.
+    fn forget_doubts(&mut self) {
+        if !self.doubts.is_empty() {
+            self.doubts.clear();
+            post(&WORK_THREAD, M_DOUBT);
+        }
+    }
+
+    /// Вопрос о слове с `start`: новый или обновить варианты старого. Нет вариантов — убрать.
+    fn doubt(&mut self, start: usize, word: &str, opts: Vec<String>, ripe: bool) {
+        if let Some(i) = self.doubts.iter().position(|d| d.start == start && d.word == word) {
+            if opts.is_empty() {
+                self.doubts.remove(i);
+            } else {
+                self.doubts[i].opts = opts;
+                self.doubts[i].ripe |= ripe;
+            }
+            return;
+        }
+        if opts.is_empty() {
+            return;
+        }
+        static ID: AtomicU64 = AtomicU64::new(1);
+        let d = Doubt { id: ID.fetch_add(1, Ordering::Relaxed), start, word: word.to_string(), opts, born: Instant::now(), ripe, off: false };
+        self.doubts.retain(|o| o.end() <= d.start || o.start >= d.end());
+        let at = self.doubts.iter().position(|o| o.start > start).unwrap_or(self.doubts.len());
+        self.doubts.insert(at, d);
+        if self.doubts.len() > DOUBTS_MAX {
+            self.doubts.remove(0);
+        }
+    }
+
     fn reset(&mut self) {
         self.keys.clear();
+        self.forget_doubts();
         self.chain.clear();
         self.undo = None;
         self.no_layout = false;
@@ -792,6 +877,7 @@ impl Buf {
             if let Some(u) = self.undo.take() {
                 self.undo_now = Some(u);
                 self.keys.clear();
+                self.forget_doubts();
                 self.chain.clear();
                 self.fixed = None;
                 self.gen += 1;
@@ -803,6 +889,12 @@ impl Buf {
             }
             self.keys.pop();
             self.chain.cut(self.keys.len());
+            // слово правят руками — вопрос снят
+            let n = self.keys.len();
+            if self.doubts.last().is_some_and(|d| d.end() >= n) {
+                self.doubts.retain(|d| d.end() < n);
+                post(&WORK_THREAD, M_DOUBT);
+            }
             return;
         }
         self.undo = None;
@@ -820,6 +912,10 @@ impl Buf {
         let shift = down(VK_SHIFT) ^ (letter && self.caps);
         if self.keys.len() >= 300 {
             self.keys.drain(..100);
+            self.doubts.retain(|d| d.start >= 100);
+            for d in &mut self.doubts {
+                d.start -= 100;
+            }
             self.chain.clear();
         }
         self.keys.push(Key { vk: vk8, shift, lang });
@@ -1020,6 +1116,8 @@ struct Work {
     fx: HWND,
     fx_surface: Option<Surface>,
     fx_anim: Option<Fx>,
+    /// Мордочки над словами, табличка и список вариантов.
+    doubt: crate::doubt::Ui,
 }
 
 /// Эффект над исправленным словом: где (как поняли по курсору) и когда начался.
@@ -1096,6 +1194,8 @@ impl Work {
         if run.is_none() {
             let (pre, core, post) = crate::typo::split(&word);
             let mut fix = None;
+            // о чём спросить: (начало в нажатиях, слово, варианты, уже пора)
+            let mut doubts: Vec<(usize, String, Vec<String>, bool)> = Vec::new();
             // слово разорвали пробелом: «Приве т», «ес ли»
             if TYPOS.load(Ordering::Relaxed) {
                 if let Some((ps, shown, typed)) = &before {
@@ -1125,7 +1225,9 @@ impl Work {
                 let left = prev.split_whitespace().last();
                 let options = sp.suggest(lang, core);
                 let ctx = crate::typo::Ctx { prev: left, next: None };
-                fix = crate::typo::best_in(core, lang, &options, ctx).map(|r| swap(0, format!("{pre}{r}{post}")));
+                let (sure, maybe) = crate::typo::weigh(core, lang, &options, ctx);
+                fix = sure.map(|r| swap(0, format!("{pre}{r}{post}")));
+                doubts.push((start + pre.chars().count(), core.to_string(), maybe, false));
             }
             // прошлое слово было непонятным — теперь видно следующее: «как етеб» → ждём, «как етеб дела» → «тебе»
             if fix.is_none() && TYPOS.load(Ordering::Relaxed) {
@@ -1142,9 +1244,11 @@ impl Work {
                         {
                             let options = sp.suggest(lang, pcore);
                             let ctx = crate::typo::Ctx { prev: head.split_whitespace().last(), next: Some(core) };
-                            if let Some(r) = crate::typo::best_in(pcore, lang, &options, ctx) {
+                            let (sure, maybe) = crate::typo::weigh(pcore, lang, &options, ctx);
+                            if let Some(r) = sure {
                                 fix = Some(swap(start - ps, format!("{ppre}{r} {word}")));
                             }
+                            doubts.push((ps + ppre.chars().count(), pcore.to_string(), maybe, true));
                         }
                     }
                 }
@@ -1154,6 +1258,20 @@ impl Work {
                     self.replace(gen, f);
                 }
                 return;
+            }
+            let any = doubts.iter().any(|d| !d.2.is_empty()) || !lock(&BUF).doubts.is_empty();
+            if any && ASK.load(Ordering::Relaxed) && may_show(fg) {
+                let mut b = lock(&BUF);
+                if b.gen == gen {
+                    for d in b.doubts.iter_mut().filter(|d| d.end() < start) {
+                        d.ripe = true;
+                    }
+                    for (at, w, opts, ripe) in doubts {
+                        b.doubt(at, &w, opts, ripe);
+                    }
+                }
+                drop(b);
+                self.doubt_soon(30);
             }
         }
         match run {
@@ -1192,7 +1310,9 @@ impl Work {
         let lang = b.keys[sw.start].lang;
         match lang.and_then(|l| keys_for(&sw.text, l)) {
             Some(nk) => {
+                let new = nk.len();
                 b.keys.splice(sw.start..sw.start + sw.len, nk);
+                b.doubts_moved(sw.start, sw.len, new);
                 let typed = match &b.fixed {
                     // «Приве» → «Привет» → (+«т») «Привет»: набрано было «Приве т»
                     Some((fs, was, _)) if *fs == sw.start => format!("{was}{}", sw.was.chars().skip_while(|c| *c != ' ').collect::<String>()),
@@ -1202,6 +1322,7 @@ impl Work {
             }
             None => {
                 b.keys.clear();
+                b.forget_doubts();
                 b.fixed = None;
             }
         }
@@ -1287,6 +1408,112 @@ impl Work {
         unsafe { ShowWindow(self.fx, SW_SHOWNOACTIVATE) };
     }
 
+    /// Обновить вопросы через `ms`.
+    fn doubt_soon(&mut self, ms: u32) {
+        unsafe { SetTimer(self.paw, T_DOUBT, ms, None) };
+    }
+
+    /// Показать мордочки там, где слова сейчас (прокрутили, сдвинули окно — переехали).
+    fn doubt_tick(&mut self) {
+        unsafe { KillTimer(self.paw, T_DOUBT) };
+        let (fg, len, all) = {
+            let b = lock(&BUF);
+            let v: Vec<Doubt> = b.doubts.iter().filter(|d| !d.off).cloned().collect();
+            (b.fg as HWND, b.keys.len(), v)
+        };
+        let active = ASK.load(Ordering::Relaxed) && !GAME.load(Ordering::Relaxed) && unsafe { GetForegroundWindow() } == fg;
+        let items: Vec<crate::doubt::Item> = all
+            .iter()
+            .filter(|d| active && d.end() < len && (d.ripe || d.born.elapsed() >= DOUBT_WAIT))
+            .map(|d| crate::doubt::Item { id: d.id, from: len - d.start, to: len - d.end(), word: d.word.clone(), opts: d.opts.clone() })
+            .collect();
+        let t = self.doubt.tick(fg, len, &items, || word_spots(fg, &items));
+        if let crate::doubt::Shout::Doubt(w) = t.shout {
+            *lock(&DOUBT_TEXT) = w;
+            note_main(NOTE_DOUBT);
+        }
+        // есть вопросы, которым ещё не пора, или окно не впереди — заглянуть позже
+        let later = (items.len() < all.len()).then_some(if active { 200 } else { 500 });
+        if let Some(ms) = [t.next, later].into_iter().flatten().min() {
+            self.doubt_soon(ms);
+        }
+    }
+
+    fn doubt_do(&mut self, hit: crate::doubt::Hit) {
+        match hit {
+            crate::doubt::Hit::Pick(id, j) => self.doubt_pick(id, j),
+            crate::doubt::Hit::Cross(id) => {
+                let word = lock(&BUF).doubts.iter().find(|d| d.id == id).map(|d| d.word.to_lowercase());
+                if let Some(w) = word {
+                    learn(w); // третий раз — запомнить навсегда
+                }
+                let mut b = lock(&BUF);
+                for d in &mut b.doubts {
+                    d.off |= d.id == id || kept(&d.word);
+                }
+            }
+        }
+        self.doubt_tick();
+    }
+
+    /// Выбрали вариант: курсором дойти до слова, заменить его и вернуться. Соседний текст
+    /// не перепечатываем: в нём может быть оформление, да и заметно это.
+    fn doubt_pick(&mut self, id: u64, j: usize) {
+        let mut g = Guard::new();
+        let mut b = lock(&BUF);
+        let Some(d) = b.doubts.iter().find(|d| d.id == id && !d.off).cloned() else { return };
+        let Some(text) = d.opts.get(j).cloned() else { return };
+        let len = d.end() - d.start;
+        let fg = b.fg as HWND;
+        let now: String = b.keys.get(d.start..d.end()).map(|k| k.iter().map(|k| k.ch()).collect()).unwrap_or_default();
+        if now != d.word || unsafe { GetForegroundWindow() } != fg {
+            return;
+        }
+        let rest = b.keys.len() - d.end();
+        let keys = b.keys[d.start].lang.and_then(|l| keys_for(&text, l));
+        let tap = |vk: u16, n: usize, inputs: &mut Vec<INPUT>| {
+            for _ in 0..n {
+                for up in [false, true] {
+                    let mut i = vk_input(vk, up);
+                    if vk != VK_BACK {
+                        unsafe { i.Anonymous.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY };
+                    }
+                    inputs.push(i);
+                }
+            }
+        };
+        let mut inputs: Vec<INPUT> = Vec::new();
+        tap(VK_LEFT, rest, &mut inputs);
+        tap(VK_BACK, len, &mut inputs);
+        push_text(&mut inputs, &text);
+        tap(VK_RIGHT, rest, &mut inputs);
+        match keys {
+            Some(nk) => {
+                let new = nk.len();
+                b.keys.splice(d.start..d.end(), nk);
+                b.doubts_moved(d.start, len, new);
+            }
+            None => {
+                b.keys.clear();
+                b.forget_doubts();
+            }
+        }
+        b.chain.clear();
+        b.fixed = None;
+        b.undo = None;
+        b.gen += 1;
+        let (n, left) = (b.keys.len(), b.doubts.iter().any(|d| !d.off));
+        g.send(&mut inputs);
+        drop(b);
+        drop(g);
+        if !left && crate::doubt::on_cat() {
+            *lock(&DOUBT_TEXT) = format!("{} → {text}", d.word);
+            note_main(NOTE_DONE);
+        }
+        self.doubt.changed(n, &d.word, &text);
+        self.fx_start(fg, &text, rest);
+    }
+
     fn show(&mut self, fg: HWND, label: &str, ms: u32) {
         let was = PAW.swap(true, Ordering::Relaxed);
         if !was {
@@ -1327,6 +1554,7 @@ impl Work {
         let seg: Vec<Key> = b.keys.get(r.start..).map(|s| s.to_vec()).unwrap_or_default();
         let fg = b.fg as HWND;
         b.keys.clear();
+        b.forget_doubts();
         b.gen += 1;
         if seg.is_empty() {
             return;
@@ -1463,6 +1691,9 @@ impl Work {
     /// Выключили — всё забыть; сочетание для выделенного занять или отпустить.
     fn sync(&mut self) {
         let on = ON.load(Ordering::Relaxed);
+        if !ASK.load(Ordering::Relaxed) {
+            lock(&BUF).forget_doubts();
+        }
         if !on {
             self.hide();
             self.speller = None;
@@ -1503,6 +1734,35 @@ impl Work {
             }
         }
     }
+}
+
+/// Последнее сомнительное слово — для облачка котика.
+static DOUBT_TEXT: Mutex<String> = Mutex::new(String::new());
+
+pub fn doubt_text() -> String {
+    lock(&DOUBT_TEXT).clone()
+}
+
+/// Щёлкнули по котику на панели задач: открыть (или закрыть) список.
+pub fn open_doubts() {
+    post(&WORK_THREAD, M_OPEN);
+}
+
+/// Щелчок по окнам сомнений (зовёт их оконная процедура, в рабочем потоке).
+pub(crate) fn doubt_click(h: HWND, at: (i32, i32)) {
+    with_work(|w| match w.doubt.click(h, at, || caret_rect(unsafe { GetForegroundWindow() }).map(|c| c.2)) {
+        crate::doubt::Act::None => {}
+        crate::doubt::Act::Open => w.doubt_tick(),
+        crate::doubt::Act::Do(hit) => w.doubt_do(hit),
+    });
+}
+
+pub(crate) fn doubt_mouse(h: HWND, at: Option<(i32, i32)>) {
+    with_work(|w| {
+        if w.doubt.mouse(h, at) {
+            w.doubt_tick();
+        }
+    });
 }
 
 /// Что напечатать вместо неправильного: клавиши из «чужой» раскладки — в нужную.
@@ -1760,6 +2020,11 @@ fn sys_caret(fg: HWND) -> Option<(i32, i32, i32, u32)> {
 /// курсора: Chromium, Electron, VS Code, Windows Terminal, WPF): от `from` букв
 /// до курсора до `to` букв до курсора. Рамки — (x, y, ширина, высота), по строкам.
 fn uia_rects(_fg: HWND, from: usize, to: usize) -> Option<(Vec<(f64, f64, f64, f64)>, String)> {
+    range_rects(&uia_caret_range()?, from, to)
+}
+
+/// Курсор ввода у поля, где сейчас печатают (пустой отрезок текста).
+fn uia_caret_range() -> Option<windows::Win32::UI::Accessibility::IUIAutomationTextRange> {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Accessibility::*;
     unsafe {
@@ -1782,6 +2047,14 @@ fn uia_rects(_fg: HWND, from: usize, to: usize) -> Option<(Vec<(f64, f64, f64, f
                 r
             }
         };
+        Some(caret)
+    }
+}
+
+/// Рамки и текст от `from` букв до курсора до `to` букв до курсора.
+fn range_rects(caret: &windows::Win32::UI::Accessibility::IUIAutomationTextRange, from: usize, to: usize) -> Option<(Vec<(f64, f64, f64, f64)>, String)> {
+    use windows::Win32::UI::Accessibility::*;
+    unsafe {
         let r = caret.Clone().ok()?;
         let _ = r.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -(from as i32));
         if to > 0 {
@@ -1862,6 +2135,63 @@ fn uia_box(fg: HWND, from: usize, to: usize, want: &str) -> Option<(i32, i32, i3
     }
     let (top, bottom) = (f.1.min(l.1), (f.1 + f.3).max(l.1 + l.3));
     Some((f.0.round() as i32, top.round() as i32, (l.0 + l.2).round() as i32, bottom.round() as i32))
+}
+
+/// Где на экране слова из списка сомнений. Правила те же, что у искорок: показываем, только
+/// если программа отдаёт ровно это слово и рамка похожа на буквы; иначе — `None`.
+fn word_spots(fg: HWND, items: &[crate::doubt::Item]) -> Vec<Option<(i32, i32, i32, i32)>> {
+    let mut out = uia_spots(fg, items).unwrap_or_else(|| vec![None; items.len()]);
+    // поле, где печатают: слово, которое прокрутили за его край, не показываем
+    let mut f = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let field = focused(fg);
+    unsafe { GetWindowRect(if field.is_null() { fg } else { field }, &mut f) };
+    for (o, it) in out.iter_mut().zip(items) {
+        if o.is_none() {
+            *o = edit_box(fg, it.from - it.to, it.to, &it.word);
+        }
+        *o = o.filter(|r| r.2 > r.0 && r.3 > r.1 && r.0 >= f.left - 2 && r.2 <= f.right + 2 && r.1 >= f.top - 4 && r.3 <= f.bottom + 4);
+    }
+    out
+}
+
+fn uia_spots(fg: HWND, items: &[crate::doubt::Item]) -> Option<Vec<Option<(i32, i32, i32, i32)>>> {
+    let range = uia_caret_range()?;
+    // рамки в своих точках (WPF без поддержки масштаба) — пересчитываем от курсора Windows
+    let mut scale = None;
+    if let Some((cx, ctop, cbot, dpi)) = sys_caret(fg) {
+        let c = *range_rects(&range, 1, 0)?.0.last()?;
+        let (end, low) = (c.0 + c.2, c.1 + c.3);
+        let near = (c.3 / 2.0).max(6.0);
+        if (end - cx as f64).abs() > near || (cbot as f64 - low).abs() > near {
+            let k = (cbot - ctop) as f64 / c.3.max(1.0);
+            let s = [1.0, dpi as f64 / 96.0].into_iter().find(|v| (k - v).abs() < 0.15)?;
+            scale = Some((end, low, cx as f64, cbot as f64, s));
+        }
+    }
+    let spot = |it: &crate::doubt::Item| {
+        let (v, text) = range_rects(&range, it.from, it.to)?;
+        if text.to_lowercase() != it.word.to_lowercase() {
+            return None;
+        }
+        let f = *v.first()?;
+        let (mut l, mut t, mut r, mut b) = (f.0, f.1, f.0 + f.2, f.1 + f.3);
+        for x in &v {
+            if (x.1 - f.1).abs() > f.3 / 2.0 {
+                return None; // слово на двух строках
+            }
+            (l, t, r, b) = (l.min(x.0), t.min(x.1), r.max(x.0 + x.2), b.max(x.1 + x.3));
+        }
+        let (h, n) = (b - t, it.word.chars().count() as f64);
+        if !(6.0..=300.0).contains(&h) || r - l < h * 0.2 * n || r - l > h * 1.5 * n {
+            return None;
+        }
+        if let Some((end, low, cx, cy, s)) = scale {
+            (l, r) = (cx - (end - l) * s, cx - (end - r) * s);
+            (t, b) = (cy - (low - t) * s, cy - (low - b) * s);
+        }
+        Some((l.round() as i32, t.round() as i32, r.round() as i32, b.round() as i32))
+    };
+    Some(items.iter().map(spot).collect())
 }
 
 /// Рамка слова в обычном поле Windows (Edit, поле WinForms): места букв спрашиваем у
@@ -2159,6 +2489,18 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                     return 1;
                 }
             }
+            // Esc закрывает список вариантов, а не окно программы
+            static ESC_EATEN: AtomicBool = AtomicBool::new(false);
+            if k.vkCode == VK_ESCAPE as u32 {
+                if down && crate::doubt::list_open() {
+                    ESC_EATEN.store(true, Ordering::Relaxed);
+                    post(&WORK_THREAD, M_CLOSE);
+                    return 1;
+                }
+                if !down && ESC_EATEN.swap(false, Ordering::Relaxed) {
+                    return 1;
+                }
+            }
             if down {
                 if let Some(mut b) = buf_now() {
                     b.key(k.vkCode);
@@ -2193,7 +2535,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                 _ => {}
             }
         }
-        if ON.load(Ordering::Relaxed) && matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        if ON.load(Ordering::Relaxed) && matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && !crate::doubt::owns(m.pt.x, m.pt.y) {
             // клик переносит курсор ввода — прошлые нажатия уже не про это место
             match buf_now() {
                 Some(mut b) => b.reset(),
@@ -2273,6 +2615,8 @@ unsafe extern "system" fn paw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_work(|w| w.watch());
         } else if wp == T_FX {
             with_work(|w| w.fx_tick());
+        } else if wp == T_DOUBT {
+            with_work(|w| w.doubt_tick());
         } else if wp == T_IDLE {
             with_work(|w| {
                 if w.speller.as_ref().is_some_and(|sp| sp.used.elapsed() > SPELLER_IDLE) {
@@ -2319,7 +2663,7 @@ fn work_main() {
         let fx = CreateWindowExW(ex, cls.as_ptr(), fx_title.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null());
         SetTimer(paw, T_IDLE, 30_000, None);
         SetTimer(paw, T_WATCH, 3000, None);
-        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None, ping: None, rehooked: None, logged: [None; 2], fix_hotkey: None, fx, fx_surface: None, fx_anim: None }));
+        WORK.with(|s| *s.borrow_mut() = Some(Work { speller: None, paw, surface: None, hotkey: None, ping: None, rehooked: None, logged: [None; 2], fix_hotkey: None, fx, fx_surface: None, fx_anim: None, doubt: Default::default() }));
         with_work(|w| w.sync());
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -2336,6 +2680,21 @@ fn work_main() {
                     }
                     M_CONFIG => {
                         with_work(|w| w.sync());
+                    }
+                    M_DOUBT => {
+                        with_work(|w| w.doubt_tick());
+                    }
+                    M_OPEN => {
+                        with_work(|w| {
+                            w.doubt.open_from_cat();
+                            w.doubt_tick();
+                        });
+                    }
+                    M_CLOSE => {
+                        with_work(|w| {
+                            w.doubt.close();
+                            w.doubt_tick();
+                        });
                     }
                     WM_HOTKEY if m.wParam as i32 == HOTKEY_ID => convert_selection(),
                     WM_HOTKEY if m.wParam as i32 == FIX_HOTKEY_ID => {
@@ -2387,6 +2746,98 @@ mod tests {
         assert_eq!(undone("етеб дела", "тебе дела"), ["етеб"]);
         assert_eq!(undone("приве т", "привет"), ["приве т"]);
         assert_eq!(undone("ютуба", "клуба"), ["ютуба"]);
+    }
+
+    #[test]
+    fn doubts_follow_the_text() {
+        let keys = |t: &str| keys_for(t, Lang::Ru).unwrap();
+        let mut b = Buf { keys: keys("скинул етеб фото экраан там "), fg: 0, caps: false, chain: Chain::NEW, undo: None, undo_now: None, no_layout: false, fixed: None, doubts: Vec::new(), gen: 0 };
+        let o = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        b.doubt(17, "экраан", o(&["экран"]), false);
+        b.doubt(7, "етеб", o(&["тебе", "тебя"]), true);
+        b.doubt(0, "скинул", Vec::new(), true); // вариантов нет — не спрашиваем
+        assert_eq!(b.doubts.iter().map(|d| (d.start, d.word.as_str())).collect::<Vec<_>>(), [(7, "етеб"), (17, "экраан")]);
+        // то же слово ещё раз — не второй вопрос, а новые варианты
+        let id = b.doubts[1].id;
+        b.doubt(17, "экраан", o(&["экрана", "экран"]), true);
+        assert!(b.doubts.len() == 2 && b.doubts[1].id == id && b.doubts[1].ripe && b.doubts[1].opts[0] == "экрана");
+        // «скинул» → «скинули»: вопросы после него сдвинулись; сами слова на месте
+        b.keys.splice(0..6, keys("скинули"));
+        b.doubts_moved(0, 6, 7);
+        for d in &b.doubts {
+            assert_eq!(b.keys[d.start..d.end()].iter().map(|k| k.ch()).collect::<String>(), d.word);
+        }
+        // заменили само слово — вопроса о нём больше нет
+        b.doubts_moved(8, 4, 4);
+        assert_eq!(b.doubts.len(), 1);
+        // варианты пропали (стало понятно по соседу) — тоже
+        b.doubt(18, "экраан", Vec::new(), true);
+        assert!(b.doubts.is_empty());
+        for i in 0..12 {
+            b.doubt(i * 5, "етеб", o(&["тебе"]), true);
+        }
+        assert!(b.doubts.len() == DOUBTS_MAX && b.doubts[0].start == 20);
+        b.reset();
+        assert!(b.doubts.is_empty());
+    }
+
+    /// Вопросы котика: не пристаёт ли к сленгу и есть ли в вариантах нужное слово.
+    /// `SW_CLEAN` — файл с фразами без ошибок.
+    #[test]
+    #[ignore]
+    fn live_ask() {
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(null(), 2) };
+        let mut sp = Speller::new().expect("словари Windows");
+        let slang = "докер гитхаб пулл реквест коммит коммитить деплой деплоить фронтенд бэкенд апишка юзер юзать кринж кринжово рофл рофлить токен промпт \
+            нейронка релиз баг фича фичу скрин скриншот линк чекнуть пушнуть мерж мерджить логи дебаг дебажить геймплей стрим стримить донат скин лут \
+            катка катку тиммейт агрится нерф нерфанули апнуть рандом изи хайп кек лол пруф пруфы оффтоп оффлайн онлайн гуглить загуглить \
+            ютуб ютубе телега телеге дискорд дискорде вайб вайбово чатик нормис зашквар хейтер краш лайк лайкать репост сторис рилс \
+            котик котика котейка мурчит мяукает питон джава раст растик скрипт скриптик прога проги софт софтина винда винде линукс \
+            сабж имба имбовый ачивка ачивку квест квесты босс боссы данж данжи крафт крафтить фармить фарм гринд гриндить";
+        let mut asked = Vec::new();
+        let total = slang.split_whitespace().count();
+        for w in slang.split_whitespace() {
+            if sp.ok(Lang::Ru, w) { continue; }
+            let (_, m) = crate::typo::weigh(w, Lang::Ru, &sp.suggest(Lang::Ru, w), Default::default());
+            if !m.is_empty() { asked.push(format!("{w} → {}", m.join("/"))); }
+        }
+        println!("сленг: спросил зря {} из {total}: {asked:?}", asked.len());
+        let Ok(path) = std::env::var("SW_CLEAN") else { return };
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut seed = 777u64;
+        let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed as usize };
+        let (mut n, mut auto_ok, mut auto_bad, mut silent, mut at) = (0, 0, 0, 0, [0; 4]);
+        for line in text.lines() {
+            let words: Vec<&str> = line.split_whitespace().map(|w| crate::typo::split(w).1).collect();
+            for (i, w) in words.iter().enumerate() {
+                let c: Vec<char> = w.chars().collect();
+                if c.len() < 4 || c[0].is_uppercase() { continue; }
+                for kind in 0..3 {
+                    let (mut t, p) = (c.clone(), rnd() % (c.len() - 1));
+                    match kind {
+                        0 => t.swap(p, p + 1),
+                        1 => { t.remove(p); }
+                        _ => t.insert(p, c[p]),
+                    }
+                    let t: String = t.iter().collect();
+                    if t == *w || t.chars().count() < 4 || sp.ok(Lang::Ru, &t) { continue; }
+                    n += 1;
+                    let ctx = crate::typo::Ctx { prev: i.checked_sub(1).map(|j| words[j]), next: words.get(i + 1).copied() };
+                    let (sure, m) = crate::typo::weigh(&t, Lang::Ru, &sp.suggest(Lang::Ru, &t), ctx);
+                    match sure {
+                        Some(r) if r == *w => auto_ok += 1,
+                        Some(_) => auto_bad += 1,
+                        None if m.is_empty() => { silent += 1; println!("промолчал: {t} (надо {w})"); }
+                        None => {
+                            let k = m.iter().position(|x| x == w);
+                            at[k.unwrap_or(3)] += 1;
+                            println!("спросил: {t} → {} (надо {w}){}", m.join("/"), if k.is_none() { " НЕТ" } else { "" });
+                        }
+                    }
+                }
+            }
+        }
+        println!("ошибок {n}: сам верно {auto_ok}, сам неверно {auto_bad}, промолчал {silent}, спросил — нужное 1-е {}, 2-е {}, 3-е {}, нет среди вариантов {}", at[0], at[1], at[2], at[3]);
     }
 
     #[test]
