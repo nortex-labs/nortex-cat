@@ -10,6 +10,8 @@
   <img src="https://img.shields.io/badge/Windows-11-0078D4" alt="Windows 11">
 </p>
 
+<p align="center"><b>Сайт:</b> <a href="https://nortex-labs.github.io/cat/">nortex-labs.github.io/cat</a></p>
+
 <p align="center"><img src="docs/images/meter.png" width="900" alt="Кошкин дом: Мурометр"></p>
 
 ## Скачать
