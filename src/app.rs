@@ -2515,7 +2515,7 @@ fn sensors_tick() {
             }
         }
         // в игре и в кино на весь экран лапка не нужна
-        crate::switcher::set_game(a.mood.dnd() && !a.mood.in_call());
+        crate::switcher::set_game(if a.mood.in_call() { 0 } else { a.mood.game_fg() });
         // модель докачалась — занимаем клавишу
         a.sync_voice_key();
         let mut alerts = vec![a.mood.on_clock(clock, idle, now), a.mood.on_net(online, now)];

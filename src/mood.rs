@@ -261,6 +261,7 @@ pub struct Mood {
     movie: Option<Instant>,
     /// Игра или видео на весь экран, или звонок: котик не шумит и не болтает.
     dnd: bool,
+    game_fg: usize,
     /// Твой день рождения (день, месяц) и когда котик поселился у тебя (ГГГГММДД).
     pub birthday: Option<(u8, u8)>,
     pub cat_born: u32,
@@ -307,6 +308,7 @@ impl Mood {
             installers: HashSet::new(),
             movie: None,
             dnd: false,
+            game_fg: 0,
             birthday: None,
             cat_born: 0,
             holidays: false,
@@ -770,6 +772,11 @@ impl Mood {
         self.dnd
     }
 
+    /// Окно игры или видео во весь экран (0 — нет такого).
+    pub fn game_fg(&self) -> usize {
+        self.game_fg
+    }
+
     /// Идёт звонок: даже уведомления Claude без звука.
     pub fn in_call(&self) -> bool {
         self.call.is_some()
@@ -850,7 +857,8 @@ impl Mood {
             }
         }
 
-        self.dnd = self.call.is_some() || w.fg.as_ref().is_some_and(|f| f.game || f.fullscreen);
+        self.game_fg = w.fg.as_ref().filter(|f| f.game || f.fullscreen).map_or(0, |f| f.hwnd);
+        self.dnd = self.call.is_some() || self.game_fg != 0;
         if !warm {
             return None;
         }
@@ -1223,7 +1231,7 @@ mod tests {
         let game = Fg { pid: 7, hwnd: 1, name: "Terraria".into(), game: true, fullscreen: true, ..Default::default() };
         m.on_world(&world(Some(game.clone()), &[7]), t);
         assert_eq!(m.current(t).unwrap().line2, "Terraria");
-        assert!(m.dnd(), "игра на весь экран — не мешаем");
+        assert!(m.dnd() && m.game_fg() == 1, "игра на весь экран — не мешаем");
         m.cur = None;
         m.on_world(&world(Some(game), &[7]), t + Duration::from_secs(5));
         assert!(m.current(t + Duration::from_secs(5)).is_none(), "та же игра — молчим");
@@ -1231,7 +1239,7 @@ mod tests {
         m.on_world(&world(None, &[]), end);
         let r = m.current(end).unwrap();
         assert_eq!((r.key, r.line2.as_str()), ("gameover", "Terraria · 1 ч 10 мин"));
-        assert!(!m.dnd());
+        assert!(!m.dnd() && m.game_fg() == 0);
     }
 
     #[test]

@@ -427,7 +427,7 @@ static MOUSE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 static KEY_HELD: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static PAW: AtomicBool = AtomicBool::new(false);
 static TAB_EATEN: AtomicBool = AtomicBool::new(false);
-static GAME: AtomicBool = AtomicBool::new(false);
+static GAME: AtomicUsize = AtomicUsize::new(0);
 static TEST: AtomicBool = AtomicBool::new(false);
 /// Поток перехвата (только слушает клавиши) и рабочий поток (словари, лапка, исправление).
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
@@ -564,9 +564,14 @@ fn hooked() -> bool {
     ON.load(Ordering::Relaxed) || COUNT.load(Ordering::Relaxed)
 }
 
-/// Идёт игра или видео во весь экран — лапку не показываем.
-pub fn set_game(on: bool) {
-    GAME.store(on, Ordering::Relaxed);
+/// Окно игры или видео во весь экран (0 — нет) — там не мешаем. Именно окно: смотрим на него
+/// раз в несколько секунд, а перейти в другое и печатать могут сразу.
+pub fn set_game(hwnd: usize) {
+    GAME.store(hwnd, Ordering::Relaxed);
+}
+
+fn in_game(fg: HWND) -> bool {
+    !fg.is_null() && GAME.load(Ordering::Relaxed) == fg as usize
 }
 
 /// Где появлялась лапка (для страницы).
@@ -1028,7 +1033,7 @@ fn learned_path() -> std::path::PathBuf {
     crate::config::data_dir().join("switcher-learned.txt")
 }
 
-/// Первая строка файла: возвраты посчитаны по-новому. До 1.6 Backspace, которым просто
+/// Первая строка файла: возвраты посчитаны по-новому. До 1.5.2 Backspace, которым просто
 /// убирали пробел, тоже считался возвратом — такие начатые счета выкидываем.
 const LEARN_V2: &str = "#2";
 
@@ -1531,7 +1536,7 @@ impl Work {
     fn doubt_tick(&mut self) {
         unsafe { KillTimer(self.paw, T_DOUBT) };
         self.net_answers();
-        let front = |fg: HWND| !GAME.load(Ordering::Relaxed) && unsafe { GetForegroundWindow() } == fg;
+        let front = |fg: HWND| !in_game(fg) && unsafe { GetForegroundWindow() } == fg;
         let fix = {
             let b = lock(&BUF);
             let quiet = later(tick(), LAST_KEY.load(Ordering::Relaxed), NET_PAUSE);
@@ -1951,7 +1956,7 @@ fn fixed_text(seg: &[Key], to: Lang) -> String {
 
 /// Здесь можно показывать лапку: не пароль, не игра, не исключение.
 fn may_show(fg: HWND) -> bool {
-    if GAME.load(Ordering::Relaxed) {
+    if in_game(fg) {
         return false;
     }
     let quiet = QUIET.load(Ordering::Relaxed);
@@ -2490,7 +2495,7 @@ fn convert_selection() {
 fn with_selection(f: impl FnOnce(&str) -> Option<(String, Option<Lang>)>) {
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
     let fg = unsafe { GetForegroundWindow() };
-    if GAME.load(Ordering::Relaxed) || focused_password(fg) {
+    if in_game(fg) || focused_password(fg) {
         return;
     }
     let saved = clipboard_get();
