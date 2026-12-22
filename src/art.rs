@@ -214,10 +214,12 @@ impl Anim {
         }
     }
 
-    /// Сон тикает реже: там только дыхание и буквы Z.
+    /// Сон тикает реже: там только дыхание и буквы Z. Ходьба — чаще: котик едет по панели
+    /// плавно, а лапы переставляет с прежней скоростью (`pose`).
     pub fn frame_ms(self) -> u32 {
         match self {
             Anim::Sleep => 150,
+            Anim::Walk => 30,
             _ => 75,
         }
     }
@@ -282,6 +284,7 @@ impl Anim {
     /// Кадр и подскок (доля роста кота) на тике `t`. Шаг длиной 0 — «стоять
     /// на этом кадре до конца» (просыпание играет один раз).
     pub fn pose(self, t: u32) -> (usize, f32) {
+        let t = if self == Anim::Walk { t * 2 / 5 } else { t };
         let steps = self.steps();
         let total: u32 = steps.iter().map(|s| s.1 as u32).sum();
         let mut t = if steps.iter().any(|s| s.1 == 0) { t } else { t % total.max(1) };

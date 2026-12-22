@@ -2,6 +2,8 @@
 //! Слова — FrequencyWords (Hermit Dave, субтитры OpenSubtitles 2018, CC BY-SA 4.0),
 //! пары соседних слов посчитаны по тем же субтитрам (OPUS OpenSubtitles 2018).
 //! Почищены словарями Windows: `cargo test make_words -- --ignored`.
+//! Русских слов мало для сегодняшней переписки, поэтому добавлены (`add_words`) слова из
+//! wordfreq (Robyn Speer, CC BY-SA 4.0) и свои — «нейросеть», «видеокарта», «промт»: `words/own.tsv`.
 //! Строка — слово, по убыванию частоты. `*слово` — словарь Windows его не знает,
 //! но так часто пишут («щас», «норм», имена): не исправлять, но и не предлагать.
 //! Пары (`*.bi`): число первых слов (4 байта), затем по каждому первому слову — его номер (3)
@@ -176,19 +178,155 @@ mod tests {
                 }
             }
             println!("{out}: {known} слов, {odd} со звёздочкой, {typos} опечаток выкинуто");
-            std::fs::write(out, lines.join("\n") + "\n").unwrap();
-            // указатель по алфавиту (как сравнивает Rust — по байтам)
-            let mut order: Vec<usize> = (0..lines.len()).collect();
-            order.sort_by(|&a, &b| lines[a].trim_start_matches('*').cmp(lines[b].trim_start_matches('*')));
-            order.dedup_by(|a, b| lines[*a].trim_start_matches('*') == lines[*b].trim_start_matches('*'));
-            let mut off = vec![0u32; lines.len()];
-            for i in 1..lines.len() {
-                off[i] = off[i - 1] + lines[i - 1].len() as u32 + 1;
-            }
-            let ix: Vec<u8> = order.iter().flat_map(|&i| [off[i].to_be_bytes()[1..].to_vec(), (i as u32).to_be_bytes()[1..].to_vec()].concat()).collect();
-            std::fs::write(out.replace(".txt", ".ix"), ix).unwrap();
+            save(&lines, out);
             pairs(&dir, lang, &lines, out);
         }
+    }
+
+    /// Место своих частых слов: про нейросети и видеокарты сейчас пишут чаще, чем в кино.
+    const LIVELY: usize = 12_000;
+
+    /// Добавить русские слова, которых не было в субтитрах: `CLAUDECAT_FREQ` — папка с `wf.txt`
+    /// (слова wordfreq от частых) и `own.tsv` (свои: «1<Tab>нейросеть», 1 — частое, 2 — реже).
+    /// `CLAUDECAT_MORE` — сколько брать из wordfreq: они идут в конец. Если ставить их по
+    /// частоте, старые слова сдвигаются и редкие начинают спорить с частыми — верных
+    /// правок меньше (проверено `dump_ask`). На своё место — только свои слова.
+    /// Пары соседних слов остаются: меняются только номера.
+    #[test]
+    #[ignore]
+    fn add_words() {
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 2) };
+        let dir = std::path::PathBuf::from(std::env::var("CLAUDECAT_FREQ").expect("CLAUDECAT_FREQ"));
+        let most: usize = std::env::var("CLAUDECAT_MORE").ok().and_then(|x| x.parse().ok()).unwrap_or(30_000);
+        let mut d = crate::switcher::test_speller();
+        let mut ok = |w: &str| crate::typo::Dict::ok(&mut d, Lang::Ru, w);
+        let old: Vec<String> = RU.lines().map(String::from).collect();
+        let have: std::collections::HashSet<&str> = old.iter().map(|l| l.trim_start_matches('*')).collect();
+        let freq: Vec<(u32, &str, bool)> = all(Lang::Ru).take(60_000).collect();
+        let wf = std::fs::read_to_string(dir.join("wf.txt")).unwrap();
+        let own = std::fs::read_to_string(dir.join("own.tsv")).unwrap();
+        // формы идут подряд, первая — главная; «клавиатурам» и «клавиатур» пишут реже
+        let mut place: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut first = "";
+        for (_, w) in own.lines().filter_map(|l| l.split_once('\t')).filter(|x| x.0 == "1") {
+            let same = first.chars().zip(w.chars()).take_while(|(a, b)| a == b).count();
+            if same < 3 || same + 2 < first.chars().count().min(w.chars().count()) {
+                first = w;
+            }
+            let rare = w != first && (w.chars().count() < first.chars().count() || ["ам", "ами", "ах", "ям", "ями", "ях"].iter().any(|e| w.ends_with(e)));
+            place.entry(w).or_insert(if rare { LIVELY * 3 } else { LIVELY });
+        }
+        let mut own: Vec<(&str, &str)> = own.lines().filter_map(|l| l.split_once('\t')).map(|(t, w)| (w, t)).collect();
+        own.sort_by(|a, b| b.cmp(a)); // слово записано дважды — считаем частым
+        let own: std::collections::HashMap<&str, &str> = own.into_iter().collect();
+        let seen: std::collections::HashSet<&str> = wf.lines().collect();
+        // своё слово можно предлагать, если его и правда пишут или оно из частых; остальные формы — только не трогать
+        let offer = |w: &str| own.get(w).is_some_and(|t| *t == "1" || seen.contains(w));
+        let cap = |w: &str| w.chars().next().into_iter().flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect::<String>();
+        // (после какого места, строка)
+        let mut new: Vec<(usize, String)> = Vec::new();
+        let (mut at, mut plain, mut star, mut typos) = (0, 0, 0, 0);
+        for w in wf.lines() {
+            if have.contains(w) {
+                at += 1;
+                continue;
+            }
+            let good = w.chars().count() >= 4 && w.chars().all(|c| matches!(c, 'а'..='я' | 'ё' | '-')) && !w.starts_with('-') && !w.ends_with('-');
+            if !good || (plain + star >= most && !own.contains_key(w)) {
+                continue;
+            }
+            if !rude(w) && (offer(w) || ok(w)) {
+                plain += 1;
+                new.push((match own.get(w) {
+                    Some(&"1") => at.min(place[w]),
+                    Some(_) => at,
+                    None => old.len(),
+                }, w.to_string()));
+            } else if rude(w) || own.contains_key(w) || ok(&cap(w)) || crate::typo::typo_of(w, at as u32, &freq, 4).is_none() {
+                star += 1;
+                new.push((old.len(), format!("*{w}")));
+            } else {
+                typos += 1;
+            }
+        }
+        let (mut more, mut opened) = (0, 0);
+        let mut rest: Vec<(&&str, &&str)> = own.iter().filter(|(w, _)| !have.contains(**w) && !seen.contains(**w)).collect();
+        rest.sort();
+        for (w, t) in rest {
+            more += 1;
+            let (at, line) = if *t == "1" { (place[*w], w.to_string()) } else { (old.len(), if ok(w) { w.to_string() } else { format!("*{w}") }) };
+            new.push((at, line));
+        }
+        // своё частое слово лежит далеко (субтитры 2018 года): «нейросеть», «*гитхаб» — ближе
+        let mut moved: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (i, l) in old.iter().enumerate().skip(LIVELY) {
+            let w = l.trim_start_matches('*');
+            if own.get(w) == Some(&"1") {
+                new.push((place[w].min(i), w.to_string()));
+                moved.insert(i);
+            }
+        }
+        // главная форма (она короче) — раньше прочих
+        new.sort_by_key(|x| (x.0, if x.0 % LIVELY == 0 { x.1.chars().count() } else { 0 }));
+        // вставить на свои места; `to[i]` — новый номер старого слова i (с единицы)
+        let (mut lines, mut to, mut k) = (Vec::with_capacity(old.len() + new.len()), vec![0u32; old.len() + 1], 0);
+        for (i, l) in old.iter().enumerate() {
+            while k < new.len() && new[k].0 <= i {
+                lines.push(new[k].1.clone());
+                k += 1;
+            }
+            if moved.contains(&i) {
+                continue;
+            }
+            let bare = l.trim_start_matches('*');
+            let open = l.starts_with('*') && offer(bare);
+            opened += usize::from(open);
+            lines.push(if open { bare.to_string() } else { l.clone() });
+            to[i + 1] = lines.len() as u32;
+        }
+        lines.extend(new[k..].iter().map(|x| x.1.clone()));
+        // пары: те же, с новыми номерами — и снова по порядку номеров
+        let id: std::collections::HashMap<&str, u32> = lines.iter().enumerate().map(|(i, l)| (l.trim_start_matches('*'), i as u32 + 1)).collect();
+        moved.iter().for_each(|&i| to[i + 1] = id[old[i].trim_start_matches('*')]);
+        let n3 = |i: usize| ((RU_BI[i] as usize) << 16) | ((RU_BI[i + 1] as usize) << 8) | RU_BI[i + 2] as usize;
+        let count = u32::from_be_bytes([RU_BI[0], RU_BI[1], RU_BI[2], RU_BI[3]]) as usize;
+        let base = 4 + count * 6;
+        let total = (RU_BI.len() - base) / 4;
+        let mut heads: Vec<(u32, Vec<(u32, u8)>)> = (0..count)
+            .map(|h| {
+                let end = if h + 1 < count { n3(4 + (h + 1) * 6 + 3) } else { total };
+                let mut v: Vec<(u32, u8)> = (n3(4 + h * 6 + 3)..end).map(|k| (to[n3(base + k * 4)], RU_BI[base + k * 4 + 3])).collect();
+                v.sort();
+                (to[n3(4 + h * 6)], v)
+            })
+            .collect();
+        heads.sort();
+        let (mut bi, mut tail, mut at) = (RU_BI[..4].to_vec(), Vec::new(), 0u32);
+        for (h, v) in &heads {
+            bi.extend_from_slice(&h.to_be_bytes()[1..]);
+            bi.extend_from_slice(&at.to_be_bytes()[1..]);
+            at += v.len() as u32;
+            v.iter().for_each(|(w, c)| tail.extend_from_slice(&[w.to_be_bytes()[1..].to_vec(), vec![*c]].concat()));
+        }
+        bi.extend(tail);
+        assert_eq!(bi.len(), RU_BI.len());
+        std::fs::write("words/ru.bi", bi).unwrap();
+        save(&lines, "words/ru.txt");
+        println!("из wordfreq: {plain} слов, {star} со звёздочкой, {typos} опечаток мимо; своих сверх того {more}, открыто {opened}, на место {}; всего {} → {}", moved.len(), old.len(), lines.len());
+    }
+
+    /// Список и указатель по алфавиту (как сравнивает Rust — по байтам).
+    fn save(lines: &[String], out: &str) {
+        std::fs::write(out, lines.join("\n") + "\n").unwrap();
+        let mut order: Vec<usize> = (0..lines.len()).collect();
+        order.sort_by(|&a, &b| lines[a].trim_start_matches('*').cmp(lines[b].trim_start_matches('*')));
+        order.dedup_by(|a, b| lines[*a].trim_start_matches('*') == lines[*b].trim_start_matches('*'));
+        let mut off = vec![0u32; lines.len()];
+        for i in 1..lines.len() {
+            off[i] = off[i - 1] + lines[i - 1].len() as u32 + 1;
+        }
+        let ix: Vec<u8> = order.iter().flat_map(|&i| [off[i].to_be_bytes()[1..].to_vec(), (i as u32).to_be_bytes()[1..].to_vec()].concat()).collect();
+        std::fs::write(out.replace(".txt", ".ix"), ix).unwrap();
     }
 
     /// Пары соседних слов → `words/xx.bi`: для каждого первого слова — какие слова

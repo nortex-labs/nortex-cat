@@ -67,6 +67,10 @@ pub struct Pose {
 const AWAY_SLEEP: u64 = 180;
 /// Скорость ходьбы, логических пикселей в секунду.
 const WALK_SPEED: f32 = 26.0;
+/// С места трогается и к месту подходит медленнее: такая доля скорости и столько пикселей
+/// (или полсекунды) на разгон и торможение.
+const WALK_SLOW: f32 = 0.35;
+const WALK_EASE: f32 = 12.0;
 /// Дальше этого от своего места котик не уходит.
 const WANDER_MAX: i32 = 160;
 /// Короче этого не гуляет.
@@ -81,6 +85,8 @@ pub struct Life {
     /// Сдвиг от своего места (плюс — влево), дробный — для плавной ходьбы.
     wander: f32,
     target: f32,
+    /// Сколько секунд уже идёт.
+    walked: f32,
     rng: u64,
 }
 
@@ -91,12 +97,17 @@ impl Life {
     }
 
     pub fn with_seed(now: Instant, seed: u64) -> Life {
-        Life { act: Act::Sit, until: now + Duration::from_secs(20), last_tick: now, wander: 0.0, target: 0.0, rng: seed | 1 }
+        Life { act: Act::Sit, until: now + Duration::from_secs(20), last_tick: now, wander: 0.0, target: 0.0, walked: 0.0, rng: seed | 1 }
     }
 
     /// Сдвиг от своего места, логические пиксели (плюс — влево).
     pub fn wander(&self) -> i32 {
         self.wander.round() as i32
+    }
+
+    /// То же без округления: на экране 125–150 % шаг мельче логического пикселя.
+    pub fn wander_exact(&self) -> f32 {
+        self.wander
     }
 
     /// Котика взяли мышкой: место теперь там, где он стоит.
@@ -148,8 +159,10 @@ impl Life {
             Act::Sleep if !away => self.set(Act::Wake, now, Duration::from_millis(1300)),
             Act::Sleep => self.until = now + Duration::from_secs(3600),
             Act::Walk => {
-                let step = WALK_SPEED * dt;
                 let d = self.target - self.wander;
+                let ease = (self.walked * 2.0).min(d.abs() / WALK_EASE).min(1.0);
+                let step = WALK_SPEED * (WALK_SLOW + (1.0 - WALK_SLOW) * ease) * dt;
+                self.walked += dt;
                 if d.abs() <= step || ctx.room.is_none() {
                     self.wander = if ctx.room.is_some() { self.target } else { 0.0 };
                     self.until = now; // дошёл
@@ -168,6 +181,7 @@ impl Life {
     fn set(&mut self, act: Act, now: Instant, dur: Duration) {
         self.act = act;
         self.until = now + dur;
+        self.walked = 0.0;
     }
 
     fn rand(&mut self) -> u64 {

@@ -369,6 +369,9 @@ enum Hit {
     SwAuto,
     SwLayoutAuto,
     SwAsk,
+    SwNet,
+    /// «Что исправил»: больше не трогать это слово.
+    SwFixKeep(u16),
     SwFixKey,
     SwKey,
     SwSkip(u16),
@@ -825,7 +828,9 @@ struct Home {
     /// какие программы в списке (для кнопок), ждём ли сочетание для него (а не для голоса).
     sw: (bool, Vec<String>, crate::keys::Combo),
     /// (опечатки, мелочи, раскладка без Tab).
-    sw_opts: (bool, bool, bool, bool),
+    sw_opts: [bool; 5],
+    /// Последние правки, новые — первыми.
+    sw_fixes: Vec<crate::switcher::Fixed>,
     sw_seen: Vec<(String, u32)>,
     sw_note: (String, bool),
     sw_rows: Vec<String>,
@@ -1790,7 +1795,8 @@ pub fn open(page: Option<Page>) {
             marks: Vec::new(),
             tg_confirm: None,
             sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
-            sw_opts: (true, false, false, true),
+            sw_opts: [true, false, false, true, false],
+            sw_fixes: Vec::new(),
             sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
             sw_note: (String::new(), false),
             sw_rows: Vec::new(),
@@ -2577,14 +2583,15 @@ fn click(hit: Hit) {
                 h.invalidate();
             });
         }
-        Hit::SwTypos | Hit::SwAuto | Hit::SwLayoutAuto | Hit::SwAsk => {
+        Hit::SwTypos | Hit::SwAuto | Hit::SwLayoutAuto | Hit::SwAsk | Hit::SwNet => {
             let which = match hit {
                 Hit::SwTypos => 0,
                 Hit::SwAuto => 1,
                 Hit::SwAsk => 3,
+                Hit::SwNet => 4,
                 _ => 2,
             };
-            if let Some(on) = with_home(|h| ![h.sw_opts.0, h.sw_opts.1, h.sw_opts.2, h.sw_opts.3][which as usize]) {
+            if let Some(on) = with_home(|h| !h.sw_opts[which as usize]) {
                 crate::app::sw_set_opt(which, on);
             }
             with_home(|h| {
@@ -2624,6 +2631,15 @@ fn click(hit: Hit) {
         }
         Hit::SwWordAdd => {
             with_home(|h| h.add_word());
+        }
+        Hit::SwFixKeep(i) => {
+            if let Some(f) = with_home(|h| h.sw_fixes.get(i as usize).cloned()).flatten() {
+                crate::switcher::keep_add(&f.was);
+            }
+            with_home(|h| {
+                h.refresh_switch();
+                h.invalidate();
+            });
         }
         Hit::SwWordDel(i) => {
             if let Some((w, _)) = with_home(|h| h.sw_words.get(i as usize).cloned()).flatten() {
@@ -2950,7 +2966,13 @@ pub fn render_page(
         marks: Vec::new(),
         tg_confirm: None,
         sw: (true, Vec::new(), crate::keys::Combo::parse(crate::config::DEFAULT_SWITCH_KEY).expect("сочетание")),
-            sw_opts: (true, false, false, true),
+            sw_opts: [true, false, false, true, true],
+        sw_fixes: {
+            use crate::switcher::{Fixed, How};
+            [("етеб", "тебе", How::Net), ("вопрсо", "вопрос", How::Typo), ("ghbdtn rfr ltkf", "привет как дела", How::Layout), ("молко", "молоко", How::You), ("Приве т", "Привет", How::Typo), ("здравству", "здравствуй", How::Net), ("преподователь", "преподаватель", How::Typo)]
+                .map(|(a, b, how)| Fixed { was: a.into(), now: b.into(), how })
+                .to_vec()
+        },
         sw_seen: vec![("telegram.exe".into(), 3), ("chrome.exe".into(), 1)],
         sw_note: (String::new(), false),
         sw_rows: Vec::new(),

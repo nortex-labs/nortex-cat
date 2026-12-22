@@ -322,8 +322,15 @@ fn options(core: &str, lang: Lang, windows: &[String], ctx: Ctx) -> Vec<Cand> {
     }
     for s in windows {
         let low = s.to_lowercase();
-        if low.is_empty() || low == a.c.iter().collect::<String>() || out.iter().any(|o| o.word == low) {
+        if low.is_empty() || low == a.c.iter().collect::<String>() {
             continue; // «котейка» → «Котейка» — не исправление
+        }
+        if let Some(o) = out.iter_mut().find(|o| o.word.to_lowercase() == low) {
+            // то же слово; заглавные внутри — как у Windows: «ГитХаб», «США»
+            if s.chars().skip(1).any(char::is_uppercase) {
+                o.word = s.clone();
+            }
+            continue;
         }
         // на два слова — только на частые: «alot» → «a lot», но не «сторис» → «сто рис»
         let rank = phrase_rank(lang, &low);
@@ -382,6 +389,12 @@ fn speed() {
     }
 }
 
+/// Для замера: 12 лучших вариантов с ценой опечатки и общей.
+#[cfg(test)]
+pub fn costs(core: &str, lang: Lang, windows: &[String], ctx: Ctx) -> Vec<(String, u32, i32)> {
+    options(core, lang, windows, ctx).iter().take(12).map(|c| (match_case(core, &c.word), c.typo, c.score)).collect()
+}
+
 /// Для замера: пять лучших вариантов.
 #[cfg(test)]
 pub fn debug(core: &str, lang: Lang, windows: &[String], ctx: Ctx) {
@@ -398,20 +411,33 @@ pub fn best(core: &str, lang: Lang, windows: &[String]) -> Option<String> {
 
 /// То же с соседними словами: «скажи как етеб» → «тебе», а не «тебя».
 pub fn best_in(core: &str, lang: Lang, windows: &[String], ctx: Ctx) -> Option<String> {
-    weigh(core, lang, windows, ctx).0
+    weigh(core, lang, windows, ctx).sure
 }
 
-/// Исправить самому или спросить: (уверенный вариант, варианты для вопроса). Есть первый —
-/// второго нет. Оба пустые — слово похоже не на опечатку, а на своё (сленг, название).
-pub fn weigh(core: &str, lang: Lang, windows: &[String], ctx: Ctx) -> (Option<String>, Vec<String>) {
+/// Что делать с незнакомым словом. Всё пустое — оно похоже не на опечатку, а на своё
+/// (сленг, название).
+#[derive(Default)]
+pub struct Guess {
+    /// Уверенный вариант: ставить самому.
+    pub sure: Option<String>,
+    /// Не уверен: варианты для вопроса.
+    pub ask: Vec<String>,
+    /// То же, но больше вариантов и с ценами — для нейросети.
+    pub wide: Vec<crate::brain::Opt>,
+}
+
+/// Исправить самому или спросить.
+pub fn weigh(core: &str, lang: Lang, windows: &[String], ctx: Ctx) -> Guess {
     if core.chars().count() < 4 || crate::words::rank(lang, core).is_some() {
-        return (None, Vec::new()); // так пишут: «щас», «норм», «гошан» и т.п.
+        return Guess::default(); // так пишут: «щас», «норм», «гошан» и т.п.
     }
     let opts = options(core, lang, windows, ctx);
-    match decide(core, &opts) {
-        Some(w) => (Some(w), Vec::new()),
-        None => (None, unsure(core, &opts)),
+    if let Some(w) = decide(core, &opts) {
+        return Guess { sure: Some(w), ..Default::default() };
     }
+    let ask = unsure(core, &opts);
+    let wide = if ask.is_empty() { Vec::new() } else { opts.iter().take(12).map(|c| crate::brain::Opt { word: match_case(core, &c.word), typo: c.typo, score: c.score }).collect() };
+    Guess { sure: None, ask, wide }
 }
 
 /// Сколько вариантов показывать: правильного нет среди трёх — быстрее перепечатать.
@@ -441,6 +467,9 @@ fn unsure(core: &str, opts: &[Cand]) -> Vec<String> {
     v
 }
 
+/// Насколько проще должна быть ошибка в соседнем слове и насколько реже оно может быть,
+/// чтобы котик засомневался.
+const CLOSER: (u32, i32) = (5, 14);
 /// Вариант, который можно поставить без вопроса.
 fn decide(core: &str, opts: &[Cand]) -> Option<String> {
     let n = core.chars().count();
@@ -457,6 +486,10 @@ fn decide(core: &str, opts: &[Cand]) -> Option<String> {
     // соперник — вариант с ошибками не намного больше (как у Norvig: одна ошибка важнее частоты,
     // «процесора» — «процессора», а не «профессора»)
     let gap = opts.iter().skip(1).filter(|o| o.typo < first.typo + 6).map(|o| o.score - first.score).min().unwrap_or(i32::MAX);
+    // рядом слово, где ошибка гораздо проще, пусть оно и реже: «вакум» — «вакуум», а не «вам»
+    if opts.iter().any(|o| o.typo + CLOSER.0 <= first.typo && o.score <= first.score + CLOSER.1) {
+        return None;
+    }
     // вариант один и намного лучше остальных — можно и больше ошибок («ыбтсо» → «быстро»)
     let extra = if gap >= 10 && n >= 5 { 8 } else { 0 };
     let rare_ok = match gap {
@@ -895,6 +928,15 @@ mod tests {
         // редкое слово, которого нет в частотном списке, — от Windows, с её заглавными
         assert_eq!(best("клавиатрура", Lang::Ru, &["клавиатура".to_string()]).as_deref(), Some("клавиатура"));
         assert_eq!(best("гитхабб", Lang::Ru, &["ГитХаб".to_string()]).as_deref(), Some("ГитХаб"));
+    }
+
+    /// Для разбора: `W=гитхабб cargo test show_costs -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn show_costs() {
+        for w in std::env::var("W").unwrap_or_default().split_whitespace() {
+            println!("{w}: {:?} {:?}", best(w, Lang::Ru, &[]), costs(w, Lang::Ru, &[], Ctx::default()));
+        }
     }
 
     #[test]

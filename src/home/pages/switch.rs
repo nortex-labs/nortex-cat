@@ -10,6 +10,7 @@ impl Home {
             self.sw_opts = crate::app::sw_opts().unwrap_or(self.sw_opts);
             self.sw_seen = crate::switcher::seen();
             self.sw_words = crate::switcher::kept_words();
+            self.sw_fixes = crate::switcher::fixes();
         }
     }
 
@@ -54,6 +55,53 @@ impl Home {
         cy + h - y
     }
 
+    /// «Что исправил»: последние правки «было → стало» и кто их сделал; нажатие — больше
+    /// не трогать слово. Правок нет — карточки нет. Возвращает высоту.
+    fn fixes_card(&mut self, c: &mut Canvas, x0: i32, y: i32, cw: i32, wide: bool) -> i32 {
+        use crate::switcher::How;
+        let dpi = self.dpi;
+        let p = move |v: i32| px(v, dpi);
+        let list: Vec<(usize, crate::switcher::Fixed)> = self.sw_fixes.iter().cloned().enumerate().take(if wide { 12 } else { 8 }).collect();
+        if list.is_empty() {
+            return 0;
+        }
+        let (pad, gap, rh, small) = (p(16), p(20), p(34), self.fonts.small);
+        let cols = if wide { 2 } else { 1 };
+        let rows = (list.len() as i32 + cols - 1) / cols;
+        let h = pad + p(30) + rows * rh + p(10);
+        card(c, &self.pal, x0, y, cw, h, dpi);
+        text(c, "Что исправил", self.fonts.bold, x0 + pad, y + pad, self.pal.text);
+        text_r(c, "нажми — больше не тронет это слово", small, x0 + cw - pad, y + pad + p(1), self.pal.sub);
+        let w = (cw - 2 * pad - (cols - 1) * gap) / cols;
+        for (k, (i, f)) in list.iter().enumerate() {
+            let (col, row) = (k as i32 / rows, k as i32 % rows);
+            let (x, ry) = (x0 + pad + col * (w + gap), y + pad + p(30) + row * rh);
+            if row > 0 {
+                c.fill_rect(x, ry, w, 1, self.pal.border);
+            }
+            let can = crate::switcher::can_keep(f);
+            let hot = can && self.hit(x - p(8), ry + p(2), w + p(16), rh - p(4), Hit::SwFixKeep(*i as u16));
+            if hot {
+                c.round_rect(x - p(8), ry + p(2), w + p(16), rh - p(4), p(8) as f32, self.pal.hover);
+            }
+            let who = match f.how {
+                _ if hot => "не исправлять",
+                How::Typo => "опечатка",
+                How::Layout => "раскладка",
+                How::Net => "нейросеть",
+                How::You => "выбрал ты",
+            };
+            let ww = mask_of(who, small, 4000).w;
+            text(c, who, small, x + w - ww, ry + p(9), if hot || f.how == How::Net { self.pal.accent } else { self.pal.sub });
+            let room = w - ww - p(14);
+            let was = format!("{} → ", f.was);
+            let aw = mask_of(&was, self.fonts.body, room * 3 / 5).w;
+            text_w(c, &was, self.fonts.body, x, ry + p(8), room * 3 / 5, self.pal.sub);
+            text_w(c, &f.now, self.fonts.bold, x + aw, ry + p(8), room - aw, self.pal.text);
+        }
+        h
+    }
+
     /// Сочетание клавиш «как клавиша» и кнопка «Сменить». Возвращает высоту строки.
     #[allow(clippy::too_many_arguments)]
     fn key_row(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, title: &str, sub: &str, combo: &str, capture: bool, what: Hit, note: Option<(String, u32)>, draw: bool) -> i32 {
@@ -94,8 +142,9 @@ impl Home {
         let inner = half - 2 * pad;
 
         // ---- «Попробуй»
-        let how = if self.sw_opts.2 {
-            "Напечатай «ghbdtn» — котик сам исправит на «привет». Не то — Backspace сразу после"
+        let [typos, tidy, no_tab, ask, net] = self.sw_opts;
+        let how = if no_tab {
+            "Напечатай «ghbdtn» — котик сам исправит на «привет». Не то — Backspace два раза"
         } else {
             "Напечатай «ghbdtn» — у курсора появится лапка с Tab. Нажми Tab — будет «привет»"
         };
@@ -105,12 +154,20 @@ impl Home {
         let h_try = pad + p(28) + p(52) + p(12) + para_h(how, small, inner) + dict_h + pad;
 
         // ---- правила
+        use crate::voice::Model;
+        let net_sub = match crate::brain::state() {
+            Model::Downloading { done, total } if net => format!("скачивается: {} из {} МБ", done >> 20, total >> 20),
+            Model::Failed(e) if net => format!("не скачалась: {e}. Выключи и включи ещё раз"),
+            Model::Ready => "не ответил за 5 секунд — решит сама, без интернета".into(),
+            _ => "за тебя через 5 секунд; скачать раз — 137 МБ".into(),
+        };
         let rules = [
             (Hit::SwOn, "Раскладка", "русский ↔ английский", "ghbdtn", "привет", on, true),
-            (Hit::SwTypos, "Опечатки — сами", "короткие слова и имена не трогает", "приет", "привет", self.sw_opts.0, on),
-            (Hit::SwAsk, "Не уверен — спросит", "мордочка над словом, щелчок — варианты", "етеб", "тебе?", self.sw_opts.3, on && self.sw_opts.0),
-            (Hit::SwAuto, "Мелочи — сами", "пробел после запятой, заглавная, тире", ",а", ", а", self.sw_opts.1, on),
-            (Hit::SwLayoutAuto, "Раскладка без Tab", "проба: сразу, без лапки", "руддщ", "hello", self.sw_opts.2, on),
+            (Hit::SwTypos, "Опечатки — сами", "короткие слова и имена не трогает", "приет", "привет", typos, on),
+            (Hit::SwAsk, "Не уверен — спросит", "жёлтая цифра на котике, щелчок — варианты", "етеб", "тебе?", ask, on && typos),
+            (Hit::SwNet, "Нейросеть решит", net_sub.as_str(), "как етеб", "тебе", net, on && typos),
+            (Hit::SwAuto, "Мелочи — сами", "пробел после запятой, заглавная, тире", ",а", ", а", tidy, on),
+            (Hit::SwLayoutAuto, "Раскладка без Tab", "проба: сразу, без лапки", "руддщ", "hello", no_tab, on),
         ];
         let rr = p(62);
         let h_rules_min = pad + rules.len() as i32 * rr + p(4);
@@ -208,7 +265,9 @@ impl Home {
             self.switch(c, rx + half - pad - p(44), iy + (rr - p(24)) / 2, val && enabled);
         }
         // ---- где не работает и что помнит
-        let yw = if wide { y + h_rules + gap } else { ry + h_rules + gap };
+        let yf = if wide { y + h_rules + gap } else { ry + h_rules + gap };
+        let h_fixes = self.fixes_card(c, x0, yf, cw, wide);
+        let yw = if h_fixes > 0 { yf + h_fixes + gap } else { yf };
 
         // ---- «Не исправлять»: вписанные слова и те, что котик запомнил сам
         let full = cw - 2 * pad;
@@ -239,7 +298,7 @@ impl Home {
             self.button(c, x0 + cw - pad - bw, yy + p(7), bw, p(28), "Забыть все", false, Hit::SwForget);
             self.word_chips(c, x0 + pad, yy + p(40), full, false, true);
         } else {
-            text_w(c, "Пока пусто. Вернуть слово — Backspace сразу после исправления", small, x0 + pad, yy + p(36), full, self.pal.sub);
+            text_w(c, "Пока пусто. Вернуть слово — Backspace два раза сразу после исправления", small, x0 + pad, yy + p(36), full, self.pal.sub);
         }
         let y2 = yw + h_words + gap;
         let mut rows: Vec<(String, u32, bool)> = self.sw_seen.iter().map(|(e, n)| (e.clone(), *n, skip.contains(e))).collect();
@@ -252,7 +311,7 @@ impl Home {
         self.sw_rows = rows.iter().map(|r| r.0.clone()).collect();
         let rh = p(50);
         let h_apps = pad + p(28) + if rows.is_empty() { p(30) } else { rows.len() as i32 * rh } + p(4);
-        let privacy = "Котик держит в памяти только последние слова в текущем поле — до клика мышью, Enter или смены окна. На диск пишет только слова, которые ты вернул, отметил крестиком или вписал в «Не исправлять». Никуда не отправляет. Слова проверяет словарями Windows, без интернета.";
+        let privacy = "Котик держит в памяти только последние слова в текущем поле — до клика мышью, Enter или смены окна — и последние 40 правок, пока включён. На диск пишет только слова, которые ты вернул, отметил крестиком или вписал в «Не исправлять». Никуда не отправляет: и словари, и нейросеть работают на этом компьютере, без интернета.";
         let h_priv = pad + p(28) + para_h(privacy, small, inner) + pad;
         let hrow = if wide { h_apps.max(h_priv) } else { h_apps };
         card(c, &self.pal, x0, y2, half, hrow, dpi);

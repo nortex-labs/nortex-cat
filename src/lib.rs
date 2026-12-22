@@ -12,6 +12,7 @@ pub mod media;
 pub mod autorun;
 pub mod art;
 pub mod awake;
+pub mod brain;
 pub mod bright;
 pub mod browser;
 pub mod canvas;

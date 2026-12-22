@@ -1,8 +1,8 @@
 //! Настроение котика: реакции на компьютер, время суток и на тебя.
 //!
 //! Раз в 5 секунд котик смотрит на датчики, сеть и «Загрузки», раз в секунду —
-//! на часы и на то, трогал ли ты мышь или клавиатуру, а клики, поглаживания
-//! и перетаскивание замечает сразу. Реакция — анимация и короткая реплика
+//! на часы и на то, трогал ли ты мышь или клавиатуру, а клики и перетаскивание
+//! замечает сразу. Реакция — анимация и короткая реплика
 //! на плашке на несколько секунд. Важное (диск, интернет, батарея) ещё и
 //! всплывает уведомлением.
 //!
@@ -24,7 +24,7 @@ pub struct Reaction {
     pub line1: String,
     pub line2: String,
     pub until: Instant,
-    /// Это сделал ты сам (погладил, тыкнул, потащил): показываем даже поверх работы Claude.
+    /// Это сделал ты сам (тыкнул, потащил): показываем даже поверх работы Claude.
     pub user: bool,
 }
 
@@ -80,7 +80,7 @@ const KINDS: &[Kind] = &[
     k("night", Anim::Yawn, 8, 0, &["Иди спать, герой", "Уже ночь…", "Спать пора!"]),
     k("friday", Anim::Dance, 8, 0, &["Пятница!", "Танцуем, пятница!", "Выходные близко!"]),
     k("newyear", Anim::NewYear, 8, 7200, &["Хо-хо-мяу!", "Скоро Новый год!", "Где мой подарок?"]),
-    k("chatter", Anim::Confused, 6, 1800, &["Скучно…", "Погладь меня", "Мяу?", "Чем займёмся?"]),
+    k("chatter", Anim::Confused, 6, 1800, &["Скучно…", "Мяу?", "Поиграем?", "Чем займёмся?"]),
     // пачка 2: что ты делаешь
     k("game", Anim::Game, 7, 0, &["Во что играем?", "Я болею за тебя!", "Дай поиграть!", "Удачи, игрок!"]),
     k("gameover", Anim::Happy, 7, 0, &["Ну как, победил?", "Наигрался?", "Теперь моя очередь!", "Хорошая катка!"]),
@@ -122,7 +122,6 @@ const KINDS: &[Kind] = &[
     k("summer", Anim::Sun, 7, 0, &["Лето! Ура!", "Лето пришло!", "Каникулы, мур!"]),
     k("autumn", Anim::Umbrella, 7, 0, &["Осень пришла", "Листья падают", "Пора в плед"]),
     k("winter", Anim::Cold, 7, 0, &["Зима пришла!", "Скоро снег!", "Пора в тёплый дом"]),
-    user(k("pet", Anim::Purr, 4, 15, &["Мрррр", "Ещё, ещё…", "Мур-мур"])),
     user(k("poke", Anim::Angry, 4, 0, &["Ещё раз — укушу!", "Хватит тыкать!", "Шшшш!"])),
     user(k("drag", Anim::Shock, 3, 0, &["Куда меня?!", "Аккуратнее!", "Я сам дойду!"])),
 ];
@@ -131,7 +130,7 @@ const KINDS: &[Kind] = &[
 fn fresh(key: &str) -> Duration {
     let secs = match key {
         // жесты и болтовню не откладываем вовсе
-        "pet" | "poke" | "drag" | "chatter" => 0,
+        "poke" | "drag" | "chatter" => 0,
         // важное
         "disk" | "netlost" | "battery" => 10 * 60,
         // погода и блохи
@@ -175,10 +174,6 @@ struct Pending {
 /// После того как Claude закончил, котик даёт увидеть «Готово», а потом
 /// рассказывает отложенное.
 const GRACE: Duration = Duration::from_secs(4);
-/// После клика или перетаскивания движения мыши — не поглаживание.
-const CALM: Duration = Duration::from_millis(1500);
-/// Сколько котик обижается после тычков: мышкой не погладить, только зажать.
-const GRUDGE: Duration = Duration::from_secs(10);
 /// Меньше этого прерванное не досматриваем.
 const MIN_LEFT: Duration = Duration::from_secs(2);
 
@@ -246,8 +241,6 @@ pub struct Mood {
     download: Option<SystemTime>,
     away: bool,
     pokes: VecDeque<Instant>,
-    pet: i32,
-    pet_x: Option<(i32, i32, Instant)>,
     /// Ключ → дата, когда уже говорил («раз в день»).
     daily: HashMap<&'static str, u32>,
     /// Реакции, которые ждут, пока закончится текущая (или пока котик освободится).
@@ -256,10 +249,6 @@ pub struct Mood {
     free: bool,
     free_since: Option<Instant>,
     busy_since: Option<Instant>,
-    /// До какого момента движения мыши не считаем поглаживанием.
-    calm_until: Option<Instant>,
-    /// До какого момента котик обижен после тычков.
-    grudge_until: Option<Instant>,
     /// Что котик решил сказать с последнего раза: (ключ, фраза, вторая строка). Забирает Telegram.
     pub said_now: Vec<(&'static str, String, String)>,
     /// Пачка 2: игры (процесс → название и с какого момента), звонок, кино.
@@ -305,15 +294,11 @@ impl Mood {
             download: None,
             away: false,
             pokes: VecDeque::new(),
-            pet: 0,
-            pet_x: None,
             daily: HashMap::new(),
             queue: VecDeque::new(),
             free: true,
             free_since: None,
             busy_since: None,
-            calm_until: None,
-            grudge_until: None,
             said_now: Vec::new(),
             games: HashMap::new(),
             call: None,
@@ -883,66 +868,12 @@ impl Mood {
         while self.pokes.front().is_some_and(|&t| now.duration_since(t) > Duration::from_secs(4)) {
             self.pokes.pop_front();
         }
-        self.calm_until = Some(now + CALM);
-        // тыкнули — мурчать перестал
-        if self.cur.as_ref().is_some_and(|r| r.key == "pet") {
-            self.cur = None;
-        }
         if self.pokes.len() >= 5 {
             self.pokes.clear();
             self.fire("poke", String::new(), now);
-            let angry = self.current(now).is_some_and(|r| r.key == "poke");
-            if angry {
-                self.grudge_until = Some(now + GRUDGE);
-            }
-            return angry;
+            return self.current(now).is_some_and(|r| r.key == "poke");
         }
         false
-    }
-
-    /// Котика отпустили после перетаскивания.
-    pub fn on_drop(&mut self, now: Instant) {
-        self.calm_until = Some(now + CALM);
-    }
-
-    /// Мышь водит над котиком без кнопки: набрали две с половиной ширины кота — погладили.
-    pub fn on_hover(&mut self, x: i32, y: i32, cat_w: i32, now: Instant) {
-        // сразу после кликов и перетаскивания, и пока обижен, — не гладят
-        let angry = self.cur.as_ref().is_some_and(|r| r.key == "poke");
-        let calm = self.calm_until.is_some_and(|t| now < t);
-        let grudge = self.grudge_until.is_some_and(|t| now < t);
-        if angry || calm || grudge {
-            self.pet = 0;
-            self.pet_x = None;
-            return;
-        }
-        match self.pet_x {
-            Some((px, py, t)) if now.duration_since(t) < Duration::from_millis(800) => {
-                self.pet += (x - px).abs() + (y - py).abs()
-            }
-            _ => self.pet = 0,
-        }
-        self.pet_x = Some((x, y, now));
-        if self.pet >= cat_w.max(8) * 5 / 2 {
-            self.pet = 0;
-            if self.current(now).is_some_and(|r| r.key == "pet") {
-                self.stroke(now);
-            } else {
-                self.fire("pet", String::new(), now);
-            }
-        }
-    }
-
-    /// Кнопку зажали на котике и держат: мурчит, пока держат. Так можно и помириться.
-    pub fn stroke(&mut self, now: Instant) {
-        self.grudge_until = None;
-        match self.cur.as_mut() {
-            Some(r) if r.key == "pet" => r.until = r.until.max(now + Duration::from_millis(1500)),
-            _ => {
-                self.last.remove("pet");
-                self.fire("pet", String::new(), now);
-            }
-        }
     }
 
     /// Котика потащили.
@@ -1081,7 +1012,7 @@ mod tests {
         let mut prev = String::new();
         for _ in 0..30 {
             t += Duration::from_secs(30);
-            m.fire("pet", String::new(), t);
+            m.fire("drag", String::new(), t);
             let p = m.current(t).unwrap().line1.clone();
             assert_ne!(p, prev);
             prev = p;
@@ -1117,7 +1048,7 @@ mod tests {
         };
         let a = m.on_snapshot(&s, t).unwrap();
         assert_eq!(a.sub, "C: свободно 2,0 ГБ");
-        assert!(m.fire("pet", String::new(), t).is_none() && m.current(t).unwrap().key == "disk", "молчун не мурчит");
+        assert!(m.fire("drag", String::new(), t).is_none() && m.current(t).unwrap().key == "disk", "молчун не кричит");
     }
 
     #[test]
@@ -1137,19 +1068,13 @@ mod tests {
     }
 
     #[test]
-    fn pokes_pets_and_clock() {
+    fn pokes_and_clock() {
         let (mut m, t) = warm_mood();
         for i in 0..4 {
             assert!(!m.on_poke(t + Duration::from_millis(i * 300)));
         }
         m.on_poke(t + Duration::from_millis(1300));
         assert_eq!(m.current(t + Duration::from_millis(1300)).unwrap().key, "poke");
-
-        let (mut m, t) = warm_mood();
-        for i in 0..4 {
-            m.on_hover(if i % 2 == 0 { 0 } else { 40 }, 10, 40, t + Duration::from_millis(i * 100));
-        }
-        assert_eq!(m.current(t + Duration::from_secs(1)).unwrap().key, "pet");
 
         let (mut m, t) = warm_mood();
         let fri = Clock { year: 2026, month: 11, day: 27, weekday: 5, hour: 18 };
@@ -1171,8 +1096,8 @@ mod tests {
         assert_eq!(m.current(t + Duration::from_secs(2)).unwrap().key, "usb", "флешку не перебили");
         assert_eq!(m.current(t + Duration::from_secs(8)).unwrap().key, "download", "загрузка — следом");
         // твой жест перебивает, прерванное досматриваем потом
-        m.fire("pet", String::new(), t + Duration::from_secs(9));
-        assert_eq!(m.current(t + Duration::from_secs(9)).unwrap().key, "pet");
+        m.fire("drag", String::new(), t + Duration::from_secs(9));
+        assert_eq!(m.current(t + Duration::from_secs(9)).unwrap().key, "drag");
         assert_eq!(m.current(t + Duration::from_secs(14)).unwrap().key, "download");
         // важное перебивает обычное
         let (mut m, t) = warm_mood();
@@ -1195,15 +1120,6 @@ mod tests {
         assert_eq!(m.current(t + Duration::from_secs(25)).unwrap().key, "charging", "подключили снова — снова ест");
     }
 
-    #[test]
-    fn holding_keeps_purring() {
-        let (mut m, t) = warm_mood();
-        m.stroke(t);
-        m.stroke(t + Duration::from_secs(3));
-        assert_eq!(m.current(t + Duration::from_secs(4)).unwrap().key, "pet", "пока держат — мурчит");
-        assert!(m.current(t + Duration::from_secs(6)).is_none());
-    }
-
     fn sec(t: Instant, s: u64) -> Instant {
         t + Duration::from_secs(s)
     }
@@ -1215,47 +1131,16 @@ mod tests {
     #[test]
     fn gestures_replace_each_other_at_once() {
         let (mut m, t) = warm_mood();
-        m.stroke(t);
-        assert_eq!(key(&mut m, t), Some("pet"));
-        m.on_drag(sec(t, 1));
-        assert_eq!(key(&mut m, sec(t, 1)), Some("drag"), "схватили — сразу орёт, а не домурчивает");
-        assert_eq!(key(&mut m, sec(t, 5)), None, "мурчание после крика не возвращается");
-        // перетаскивание снова — снова кричит, без ожидания
-        m.on_drag(sec(t, 6));
-        assert_eq!(key(&mut m, sec(t, 6)), Some("drag"));
-    }
-
-    #[test]
-    fn poking_stops_purring_and_cat_holds_a_grudge() {
-        let (mut m, t) = warm_mood();
-        let wiggle = |m: &mut Mood, t: Instant| {
-            for i in 0..6 {
-                m.on_hover(if i % 2 == 0 { 0 } else { 40 }, 10, 40, t + Duration::from_millis(i * 100));
-            }
-        };
-        wiggle(&mut m, t);
-        assert_eq!(key(&mut m, sec(t, 1)), Some("pet"));
-        m.on_poke(sec(t, 2));
-        assert_eq!(key(&mut m, sec(t, 2)), None, "тыкнули — мурчать перестал");
-        // между тычками мышь ёрзает по котику — это не поглаживание
         for i in 0..5 {
-            let at = sec(t, 3) + Duration::from_millis(i * 400);
-            m.on_poke(at);
-            wiggle(&mut m, at + Duration::from_millis(50));
+            m.on_poke(t + Duration::from_millis(i * 300));
         }
-        assert_eq!(key(&mut m, sec(t, 5)), Some("poke"));
-        // злость прошла, но обида осталась: мышкой не погладить
-        wiggle(&mut m, sec(t, 9));
-        assert_eq!(key(&mut m, sec(t, 10)), None, "после тычков не мурчит");
-        // зажал кнопку — помирились
-        m.stroke(sec(t, 10));
-        assert_eq!(key(&mut m, sec(t, 10)), Some("pet"));
-        // после перетаскивания мышь над котиком — тоже не поглаживание
-        let (mut m, t) = warm_mood();
-        m.on_drag(t);
-        m.on_drop(sec(t, 1));
-        wiggle(&mut m, sec(t, 1));
-        assert_eq!(key(&mut m, sec(t, 4)), None);
+        assert_eq!(key(&mut m, sec(t, 2)), Some("poke"));
+        m.on_drag(sec(t, 2));
+        assert_eq!(key(&mut m, sec(t, 2)), Some("drag"), "схватили — сразу орёт");
+        assert_eq!(key(&mut m, sec(t, 6)), None, "злость после крика не возвращается");
+        // перетаскивание снова — снова кричит, без ожидания
+        m.on_drag(sec(t, 7));
+        assert_eq!(key(&mut m, sec(t, 7)), Some("drag"));
     }
 
     #[test]
@@ -1267,8 +1152,8 @@ mod tests {
         m.fire("chatter", String::new(), t);
         assert_eq!(key(&mut m, t), None, "пока Claude работает — молчит");
         // твой жест — даже сейчас
-        m.fire("pet", String::new(), sec(t, 1));
-        assert_eq!(key(&mut m, sec(t, 1)), Some("pet"));
+        m.fire("drag", String::new(), sec(t, 1));
+        assert_eq!(key(&mut m, sec(t, 1)), Some("drag"));
         // Claude закончил через 2 минуты: сначала дать увидеть «Готово»
         m.set_free(true, sec(t, 120));
         assert_eq!(key(&mut m, sec(t, 121)), None);

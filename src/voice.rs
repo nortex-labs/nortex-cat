@@ -44,14 +44,25 @@ pub enum Model {
     Failed(String),
 }
 
+/// Сколько скачано и сколько всего.
+pub struct Progress {
+    pub done: AtomicU64,
+    pub total: AtomicU64,
+}
+
+impl Progress {
+    pub const fn new() -> Progress {
+        Progress { done: AtomicU64::new(0), total: AtomicU64::new(0) }
+    }
+}
+
 static DL_ON: AtomicBool = AtomicBool::new(false);
-static DL_DONE: AtomicU64 = AtomicU64::new(0);
-static DL_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DL: Progress = Progress::new();
 static DL_ERR: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn model_state() -> Model {
     if DL_ON.load(Ordering::Relaxed) {
-        return Model::Downloading { done: DL_DONE.load(Ordering::Relaxed), total: DL_TOTAL.load(Ordering::Relaxed) };
+        return Model::Downloading { done: DL.done.load(Ordering::Relaxed), total: DL.total.load(Ordering::Relaxed) };
     }
     if model_ready() {
         return Model::Ready;
@@ -67,8 +78,8 @@ pub fn download() {
     if model_ready() || DL_ON.swap(true, Ordering::Relaxed) {
         return;
     }
-    DL_DONE.store(0, Ordering::Relaxed);
-    DL_TOTAL.store(0, Ordering::Relaxed);
+    DL.done.store(0, Ordering::Relaxed);
+    DL.total.store(0, Ordering::Relaxed);
     if let Ok(mut g) = DL_ERR.lock() {
         *g = None;
     }
@@ -79,7 +90,7 @@ pub fn download() {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(15));
             }
-            r = fetch(MODEL_URL, &model_path());
+            r = fetch(MODEL_URL, &model_path(), MODEL_MIN, &DL);
             if r.is_ok() {
                 break;
             }
@@ -102,7 +113,8 @@ pub fn delete_model() {
     let _ = std::fs::remove_file(model_path());
 }
 
-fn fetch(url: &str, to: &std::path::Path) -> Result<(), String> {
+/// Скачать файл; меньше `min` байт — не он.
+pub fn fetch(url: &str, to: &std::path::Path, min: u64, pr: &Progress) -> Result<(), String> {
     use std::io::Write;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Networking::WinHttp::*;
@@ -158,7 +170,7 @@ fn fetch(url: &str, to: &std::path::Path) -> Result<(), String> {
         if status != 200 {
             return Err(format!("сайт ответил {status}"));
         }
-        DL_TOTAL.store(query(WINHTTP_QUERY_CONTENT_LENGTH), Ordering::Relaxed);
+        pr.total.store(query(WINHTTP_QUERY_CONTENT_LENGTH), Ordering::Relaxed);
         let mut file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&part).map_err(|e| e.to_string())?);
         let mut buf = vec![0u8; 1 << 16];
         let mut done = 0u64;
@@ -177,13 +189,13 @@ fn fetch(url: &str, to: &std::path::Path) -> Result<(), String> {
                 break;
             }
             done += n as u64;
-            DL_DONE.store(done, Ordering::Relaxed);
+            pr.done.store(done, Ordering::Relaxed);
         }
         let flushed = file.flush().map_err(|e| e.to_string());
         drop(file);
-        let total = DL_TOTAL.load(Ordering::Relaxed);
+        let total = pr.total.load(Ordering::Relaxed);
         let res = res.and(flushed).and_then(|_| {
-            if done < MODEL_MIN || (total > 0 && done != total) {
+            if done < min || (total > 0 && done != total) {
                 Err("скачалось не целиком".into())
             } else {
                 std::fs::rename(&part, to).map_err(|e| e.to_string())

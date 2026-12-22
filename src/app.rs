@@ -182,7 +182,7 @@ fn child(parent: HWND, class: &str) -> HWND {
 
 /// `grow` — на сколько (логических пикселей) расширить котика влево,
 /// чтобы фраза влезла целиком.
-fn compute_layout(cfg: &Config, grow: i32, wander: i32) -> Option<Layout> {
+fn compute_layout(cfg: &Config, grow: i32, wander: f32) -> Option<Layout> {
     unsafe {
         let cls = wide("Shell_TrayWnd");
         let tb = FindWindowW(cls.as_ptr(), null());
@@ -237,7 +237,7 @@ fn compute_layout(cfg: &Config, grow: i32, wander: i32) -> Option<Layout> {
         .filter(|&l| l > r.left)
         .map(|l| l - px(8, dpi))
         .filter(|&hi| hi - left_lo >= base_w);
-        let want = base_right - px(cfg.offset + wander, dpi);
+        let want = base_right - px(cfg.offset, dpi) - (wander * dpi as f32 / 96.0).round() as i32;
         // (левый край зоны, правый край зоны, правый край котика)
         let (lo, hi, right) = match left_hi {
             Some(hi) if want - base_w < min_x => {
@@ -334,9 +334,6 @@ struct Drag {
     start_x: i32,
     start_off: i32,
     moved: bool,
-    /// Когда нажали: держат дольше 0,6 с на месте — гладят.
-    since: Instant,
-    petted: bool,
 }
 
 /// Что делает кнопка в облачке.
@@ -425,8 +422,6 @@ struct App {
     drop_label: String,
     /// Облачко «Где ты живёшь?»: клик открывает страницу «Котик».
     bubble_city: bool,
-    /// Облачко «Тут ошибка»: щелчок открывает список вариантов.
-    bubble_doubt: bool,
     /// Что делает кнопка в облачке, если она есть.
     bubble_act: BubbleAct,
     /// Первое знакомство: какую подсказку показать следующей (0 — всё показано) и когда.
@@ -686,7 +681,7 @@ impl App {
     /// Котик виден ровно тогда, когда видна панель задач: прячется вместе
     /// с автоскрытой панелью и под полноэкранными окнами. Зовётся каждый кадр.
     fn check_taskbar(&mut self, now: Instant) {
-        let layout = compute_layout(&self.cfg, self.grow, self.life.wander());
+        let layout = compute_layout(&self.cfg, self.grow, self.life.wander_exact());
         let covered = layout.as_ref().is_some_and(|l| taskbar_covered(l, self.pid));
         self.covered = if covered { self.covered.saturating_add(1) } else { 0 };
         let show = layout.is_some() && self.covered < COVERED_CHECKS;
@@ -702,8 +697,9 @@ impl App {
             self.last_hash = 0;
         }
         self.layout = layout;
-        let cat_w = self.layout.map_or(0, |l| px(2, l.dpi) + art_size(l.h).1);
-        crate::doubt::set_cat(self.hwnd as usize, self.bubble_hwnd as usize, show, cat_w);
+        if !show {
+            crate::doubt::set_badge(None);
+        }
         // плашка плеера стоит на панели рядом с котиком и прячется вместе с ним
         if self.cfg.toys.has(Toy::Player) {
             let spot = self.layout.filter(|_| show).map(|l| crate::plate::Spot {
@@ -1027,7 +1023,7 @@ impl App {
         self.bubble_week = false;
         let secs = 9;
         match self.hello {
-            1 => self.show_bubble("Мяу! Теперь я живу у тебя", "Зажми на мне мышку — помурчу", Face::Happy, secs),
+            1 => self.show_bubble("Мяу! Теперь я живу у тебя", "Перетащи меня, куда удобно", Face::Happy, secs),
             2 => self.show_bubble("Правый клик по мне — меню", "Там Кошкин дом и Магазин игрушек", Face::Happy, secs),
             _ => {
                 if self.cfg.city.is_none() && self.cfg.toys.has(Toy::Weather) {
@@ -1045,7 +1041,10 @@ impl App {
     /// Передать настройки Мяу-свитчера его потокам.
     fn sync_switcher(&self) {
         let combo = crate::keys::Combo::parse(&self.cfg.sw_hotkey);
-        let auto = crate::switcher::Auto { typos: self.cfg.sw_typos, tidy: self.cfg.sw_auto, layout: self.cfg.sw_layout_auto, ask: self.cfg.sw_ask };
+        let auto = crate::switcher::Auto { typos: self.cfg.sw_typos, tidy: self.cfg.sw_auto, layout: self.cfg.sw_layout_auto, ask: self.cfg.sw_ask, net: self.cfg.sw_net };
+        if self.cfg.sw_on && self.cfg.sw_net {
+            crate::brain::download(); // уже есть — ничего не делает
+        }
         let fix = crate::keys::Combo::parse(&self.cfg.sw_fix_hotkey);
         crate::switcher::configure(self.cfg.sw_on && self.cfg.toys.has(Toy::Switch), auto, &self.cfg.sw_skip, combo, fix);
     }
@@ -1103,13 +1102,6 @@ impl App {
 
     fn on_frame(&mut self) {
         let now = Instant::now();
-        // кнопку держат на котике — гладят
-        if let Some(d) = self.drag.as_mut() {
-            if !d.moved && now.duration_since(d.since) >= Duration::from_millis(600) {
-                d.petted = true;
-                self.mood.stroke(now);
-            }
-        }
         self.check_taskbar(now);
         if now.duration_since(self.last_house) >= Duration::from_secs(1) {
             self.housekeeping(now);
@@ -1169,11 +1161,15 @@ impl App {
         let grow = self.grow_for(&d, &l);
         if grow != self.grow {
             self.grow = grow;
-            self.layout = compute_layout(&self.cfg, grow, self.life.wander());
+            self.layout = compute_layout(&self.cfg, grow, self.life.wander_exact());
         }
         let Some(l) = self.layout else { return };
         let (Some(fonts), Some(sprites)) = (self.fonts.as_ref(), self.sprites.as_ref()) else { return };
-        let canvas = scene::widget(&d, self.anim, self.tick, self.flip && self.anim == Anim::Walk, l.w, l.h, self.light, fonts, &mut self.cache, sprites, &world);
+        let mut canvas = scene::widget(&d, self.anim, self.tick, self.flip && self.anim == Anim::Walk, l.w, l.h, self.light, fonts, &mut self.cache, sprites, &world);
+        // жёлтая цифра: сколько слов Мяу-свитчер не решился исправить сам
+        let cat = px(2, l.dpi) + sprites.box_w;
+        let badge = crate::doubt::draw_badge(&mut canvas, cat, l.dpi);
+        crate::doubt::set_badge(badge.map(|r| ((l.x + r.0, l.y + r.1, l.x + r.2, l.y + r.3), (l.x, l.y, l.x + cat, l.y + l.h))));
         let hash = canvas.hash() ^ ((l.x as u64) << 40) ^ ((l.y as u64) << 20);
         if hash == self.last_hash {
             return;
@@ -1335,7 +1331,6 @@ impl App {
     /// Облачко с кнопкой справа (`button` — её надпись).
     fn show_bubble_btn(&mut self, title: &str, sub: &str, face: Face, secs: u64, button: Option<&str>) {
         self.bubble_city = false;
-        self.bubble_doubt = false;
         self.bubble_act = BubbleAct::None;
         let (Some(l), true) = (self.layout, self.visible) else { return };
         self.ensure_sprites(&l);
@@ -1446,7 +1441,7 @@ impl App {
     }
 
     fn relayout(&mut self) {
-        self.layout = compute_layout(&self.cfg, self.grow, self.life.wander());
+        self.layout = compute_layout(&self.cfg, self.grow, self.life.wander_exact());
         self.last_hash = 0;
         self.render(Instant::now());
     }
@@ -1462,20 +1457,13 @@ impl App {
         self.cfg.offset = (self.cfg.offset + self.life.wander()).clamp(0, max);
         self.life.settle();
         self.life.poke(Instant::now());
-        self.drag = Some(Drag { start_x: cursor().x, start_off: self.cfg.offset, moved: false, since: Instant::now(), petted: false });
+        self.drag = Some(Drag { start_x: cursor().x, start_off: self.cfg.offset, moved: false });
         unsafe { SetCapture(self.hwnd) };
     }
 
     fn drag_move(&mut self) {
         let Some(l) = self.layout else { return };
         let Some(d) = self.drag.as_mut() else {
-            // мышь водит над котиком — гладит
-            let now = Instant::now();
-            let c = cursor();
-            self.mood.on_hover(c.x, c.y, art_size(l.h).1, now);
-            if self.mood.current(now).is_some() {
-                self.render(now);
-            }
             return;
         };
         let dx = cursor().x - d.start_x;
@@ -1498,10 +1486,7 @@ impl App {
     fn drag_end(&mut self) {
         if let Some(d) = self.drag.take() {
             if d.moved {
-                self.mood.on_drop(Instant::now());
                 self.cfg.save();
-            } else if d.petted {
-                // гладили — никуда не переключаемся
             } else {
                 let now = Instant::now();
                 // котик принёс газету — открываем её
@@ -2238,13 +2223,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 0;
         }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
-        // котик кричал про ошибку: щелчок по нему (или по этому облачку) — список вариантов
-        WM_LBUTTONDOWN if crate::doubt::on_cat() && (!is_bubble || with_app(|a| a.bubble_doubt) == Some(true)) => {
-            with_app(|a| {
-                if a.bubble_doubt {
-                    a.hide_bubble();
-                }
-            });
+        // жёлтая цифра на котике — список слов, в которых он не уверен
+        WM_LBUTTONDOWN if !is_bubble && crate::doubt::on_badge(cursor().x, cursor().y) => {
             crate::switcher::open_doubts();
             return 0;
         }
@@ -2378,21 +2358,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_SWITCH => {
             with_app(|a| {
                 let now = Instant::now();
-                if wp == crate::switcher::NOTE_DOUBT || wp == crate::switcher::NOTE_DONE {
-                    // долгая работа с кнопкой «Отмена» важнее: число на котике всё равно видно
-                    if a.bubble.as_ref().is_some_and(|b| b.btn_x.is_some()) {
-                        return;
-                    }
-                    let t = crate::switcher::doubt_text();
-                    a.bubble_claude = false;
-                    a.bubble_week = false;
-                    if wp == crate::switcher::NOTE_DONE {
-                        a.show_bubble("Готово!", &t, Face::Happy, 3);
-                    } else if crate::doubt::on_cat() {
-                        a.show_bubble(&format!("Мяу! Тут ошибка: «{t}»"), "Не знаю, как поправить. Нажми на меня", Face::Alert, 7);
-                        a.bubble_doubt = true;
-                    }
-                    a.render(now);
+                if wp == crate::switcher::NOTE_DOUBT {
+                    a.render(now); // цифра на котике изменилась
                     return;
                 }
                 if wp == crate::switcher::NOTE_PAW {
@@ -3729,18 +3696,19 @@ pub(crate) fn sw_state() -> Option<(bool, Vec<String>, crate::keys::Combo)> {
     })
 }
 
-/// Для страницы: (опечатки, мелочи, раскладка сама, спрашивать).
-pub(crate) fn sw_opts() -> Option<(bool, bool, bool, bool)> {
-    with_app(|a| (a.cfg.sw_typos, a.cfg.sw_auto, a.cfg.sw_layout_auto, a.cfg.sw_ask))
+/// Для страницы: (опечатки, мелочи, раскладка сама, спрашивать, нейросеть).
+pub(crate) fn sw_opts() -> Option<[bool; 5]> {
+    with_app(|a| [a.cfg.sw_typos, a.cfg.sw_auto, a.cfg.sw_layout_auto, a.cfg.sw_ask, a.cfg.sw_net])
 }
 
-/// Включить или выключить: 0 — опечатки, 1 — мелочи, 2 — раскладку без Tab, 3 — спрашивать.
+/// Включить или выключить: 0 — опечатки, 1 — мелочи, 2 — раскладку без Tab, 3 — спрашивать, 4 — нейросеть.
 pub(crate) fn sw_set_opt(which: u8, on: bool) {
     with_app(|a| {
         match which {
             0 => a.cfg.sw_typos = on,
             1 => a.cfg.sw_auto = on,
             3 => a.cfg.sw_ask = on,
+            4 => a.cfg.sw_net = on,
             _ => a.cfg.sw_layout_auto = on,
         }
         a.cfg.save();
@@ -4227,7 +4195,6 @@ pub fn run_with(demo: bool, open_home: bool) {
             bubble_week: false,
             drop_label: String::new(),
             bubble_city: false,
-            bubble_doubt: false,
             bubble_act: BubbleAct::None,
             hello: if fresh || std::env::var_os("CLAUDECAT_HELLO").is_some() { 1 } else { 0 },
             hello_at: now + Duration::from_secs(4),

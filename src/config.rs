@@ -103,6 +103,8 @@ pub struct Config {
     pub sw_layout_auto: bool,
     /// Не уверен, как исправить, — спросить.
     pub sw_ask: bool,
+    /// Не уверен и не ответили — решает нейросеть на этом компьютере (модель скачивается).
+    pub sw_net: bool,
     pub sw_fix_hotkey: String,
     pub sw_skip: Vec<String>,
     pub sw_hotkey: String,
@@ -493,6 +495,7 @@ impl Config {
             sw_auto: v["sw_auto"].as_bool().unwrap_or(false),
             sw_layout_auto: v["sw_layout_auto"].as_bool().unwrap_or(false),
             sw_ask: v["sw_ask"].as_bool().unwrap_or(true),
+            sw_net: v["sw_net"].as_bool().unwrap_or(false),
             sw_fix_hotkey: v["sw_fix_hotkey"].as_str().and_then(crate::keys::Combo::parse).map_or_else(|| DEFAULT_FIX_KEY.to_string(), |c| c.code()),
             sw_skip: v["sw_skip"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             sw_hotkey: v["sw_hotkey"]
@@ -589,6 +592,7 @@ impl Config {
             "sw_auto": self.sw_auto,
             "sw_layout_auto": self.sw_layout_auto,
             "sw_ask": self.sw_ask,
+            "sw_net": self.sw_net,
             "sw_fix_hotkey": self.sw_fix_hotkey,
             "sw_skip": self.sw_skip,
             "sw_hotkey": self.sw_hotkey,
